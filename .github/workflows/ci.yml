@@ -27,6 +27,7 @@ jobs:
       - name: Validate training scripts & zero-overlap shards
         run: |
           python3 -m py_compile training/*.py
+          bash -n install.sh
           bash -n training/run_colab_l4.sh
           python3 training/build_dataset.py --dry-run
           python3 training/build_lanes_and_merge.py --dry-run

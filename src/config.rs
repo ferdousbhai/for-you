@@ -41,16 +41,18 @@ pub struct SourceConfig {
     pub dry_run: bool,
 }
 
-/// Optional For you thresholds in `config.json` (`forYou`).
+/// Optional For you settings in `config.json` (`forYou`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForYouConfig {
     pub auto_review_at: Option<usize>,
     pub auto_review_cooldown: Duration,
+    /// Whether to watch and surface due local Markdown reminders in `~/Documents/Reminders/*.md`.
+    pub reminders: bool,
 }
 
 impl Default for ForYouConfig {
     fn default() -> Self {
-        Self { auto_review_at: None, auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS) }
+        Self { auto_review_at: None, auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS), reminders: true }
     }
 }
 
@@ -239,7 +241,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String> {
     let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
-    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours"], "forYou.", path)?;
+    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours", "reminders"], "forYou.", path)?;
     let mut cfg = ForYouConfig::default();
     if let Some(at) = obj.get("autoReviewAt") {
         let count = at.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (MIN_AUTO_REVIEW_AT..=MAX_AUTO_REVIEW_AT).contains(n));
@@ -256,6 +258,9 @@ fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String>
             )
         })?;
         cfg.auto_review_cooldown = Duration::from_secs(valid * 3600);
+    }
+    if let Some(rem) = obj.get("reminders") {
+        cfg.reminders = rem.as_bool().ok_or_else(|| format!("{path}: \"forYou.reminders\" must be a boolean."))?;
     }
     Ok(cfg)
 }
@@ -465,6 +470,60 @@ pub fn remove_events_and_sources(env: &Env, home: &Path, event_names: &[&str], s
     Ok((removed_events, removed_sources))
 }
 
+pub fn save_reminders_enabled(env: &Env, home: &Path, enabled: bool) -> Result<(), String> {
+    update_config_document(env, home, |keys| {
+        if enabled {
+            if let Some(fy) = keys.get_mut("forYou").and_then(Value::as_object_mut)
+                && fy.shift_remove("reminders").is_some()
+            {
+                if fy.is_empty() {
+                    keys.shift_remove("forYou");
+                }
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let entry = keys.entry("forYou".to_string()).or_insert_with(|| Value::Object(Default::default()));
+        let map = entry.as_object_mut().ok_or_else(|| "\"forYou\" must be a JSON object.".to_string())?;
+        if map.get("reminders") == Some(&Value::Bool(false)) {
+            return Ok(false);
+        }
+        map.insert("reminders".to_string(), Value::Bool(false));
+        Ok(true)
+    })
+}
+
+/// Preview which keys in `~/.config/ghost/config.json` are not yet present in `~/.config/foryou/config.json`.
+pub fn ghost_config_importable_keys(env: &Env, home: &Path) -> Vec<String> {
+    let ghost_cfg = base_dir(env, Base::Config, home).join("ghost").join("config.json");
+    let Ok(Some(text)) = crate::private_file::read_text(&ghost_cfg) else { return Vec::new() };
+    let Ok(Value::Object(ghost_obj)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
+    let dst_path = config_path(env, home);
+    let dst_obj = crate::private_file::read_text(&dst_path)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut keys = Vec::new();
+    for key in ["decisionModel", "forYou"] {
+        if ghost_obj.contains_key(key) && !dst_obj.contains_key(key) {
+            keys.push(key.to_string());
+        }
+    }
+    for key in ["events", "sources"] {
+        if let Some(src_map) = ghost_obj.get(key).and_then(Value::as_object) {
+            let dst_map = dst_obj.get(key).and_then(Value::as_object);
+            for name in src_map.keys() {
+                if !dst_map.is_some_and(|m| m.contains_key(name)) {
+                    keys.push(format!("{key}.{name}"));
+                }
+            }
+        }
+    }
+    keys
+}
+
 /// Import `events`, `sources`, `decisionModel`, and `forYou` from an existing `~/.config/ghost/config.json`
 /// without overwriting already-configured keys in `~/.config/foryou/config.json`.
 pub fn import_from_ghost_config(env: &Env, home: &Path) -> Result<Vec<String>, String> {
@@ -548,7 +607,7 @@ mod tests {
             dir.join(".config/ghost/config.json"),
             json!({
                 "model": "agy",
-                "decisionModel": "google/gemini-decision-1",
+                "decisionModel": "google/gemini-decision-2",
                 "events": { "whatsapp": ["wacli", "watch"] },
                 "sources": { "mail": { "command": ["cloudmail", "inbox", "--json"] } },
                 "forYou": { "autoReviewAt": 10 }
@@ -556,15 +615,23 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        assert!(!ghost_config_importable_keys(&env, &dir).is_empty());
         let imported = import_from_ghost_config(&env, &dir).unwrap();
         assert!(imported.iter().any(|k| k == "decisionModel"));
         assert!(imported.iter().any(|k| k == "events.whatsapp"));
         assert!(imported.iter().any(|k| k == "sources.mail"));
+        assert!(ghost_config_importable_keys(&env, &dir).is_empty());
 
         let loaded = load_config(&Overrides::default(), &env, &dir).unwrap();
-        assert_eq!(loaded.decision_model.as_deref(), Some("google/gemini-decision-1"));
+        assert_eq!(loaded.decision_model.as_deref(), Some("google/gemini-decision-2"));
         assert_eq!(read_events(&loaded.config_path).unwrap().len(), 1);
         assert_eq!(read_sources(&loaded.config_path).unwrap().len(), 1);
+        assert!(read_for_you_config(&loaded.config_path).unwrap().reminders);
+
+        save_reminders_enabled(&env, &dir, false).unwrap();
+        assert!(!read_for_you_config(&loaded.config_path).unwrap().reminders);
+        save_reminders_enabled(&env, &dir, true).unwrap();
+        assert!(read_for_you_config(&loaded.config_path).unwrap().reminders);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

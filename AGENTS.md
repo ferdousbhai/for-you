@@ -11,6 +11,7 @@ Standalone local-first attention and decision daemon (`foryoud`), CLI (`foryou`)
 | `src/for_you.rs`, `src/sources_poll.rs`, `src/inbox.rs` | Cross-app snapshot pollers, event watchers, `Reminders/` inotify, decision triage, reversible action & Undo ledger |
 | `src/decision.rs`, `src/decision_client.rs`, `src/setup.rs` | Decision API (`llama-server` `/v1/systemone` + Google `/v1beta/decisions`), model install/update/rollback |
 | `src/cli/` | `foryou` CLI (`list`, `open`, `done`, `snooze`, `dismiss`, `act`, `undo`, `actions`, `post`, `inbox`, `context`, `wake`, `decide`, `setup`, `skill`, `status`) |
+| `install.sh` | One-command installer for humans (launches guided `foryou setup`) and AI agents (`--non-interactive --status --json`) |
 | `plugin/` | Omarchy bar widget `ferdousbhai.foryou` (reads `$XDG_RUNTIME_DIR/foryou/state.json` + calls `foryou` CLI) |
 | `skills/foryou/SKILL.md` | Agent skill installed by `foryou skill install` |
 | `training/` | Reproducible synthetic shards, Google teacher distillation, owner-override `--extra-shard` merging, LoRA training, 200-case eval |

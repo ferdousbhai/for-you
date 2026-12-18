@@ -43,12 +43,12 @@ python3 training/build_dataset.py --dry-run
 
 # Distill base shards with the latest Google decision model and merge your overrides:
 python3 training/build_dataset.py \
-  --teacher-model gemini-decision-1 \
+  --teacher-model gemini-decision-2 \
   --extra-shard ~/.local/state/foryou/feedback.jsonl \
   --override-weight 2
 
 # Distill lanes/privacy routing shards and merge into training/data_v3/:
-python3 training/build_lanes_and_merge.py --teacher-model gemini-decision-1
+python3 training/build_lanes_and_merge.py --teacher-model gemini-decision-2
 ```
 
 Pass `--no-cache` when re-distilling against an updated Google decision model that shares the same model ID.

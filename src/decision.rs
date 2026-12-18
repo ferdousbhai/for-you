@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 pub const MAX_DECIDE_BODY_BYTES: usize = 4 * 1_048_576;
 
 /// What a decision request fails with when neither a local nor a cloud decision model is available.
-pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: run `foryou setup` to install the local decision model (default, port 9932) or configure `GEMINI_API_KEY` for `google/gemini-decision-1` (`foryou decide model list` shows them).";
+pub const NO_DECISION_MODEL: &str = "No decision model is available on this machine: run `foryou setup` to install the local decision model (port 9932) or use cloud `google/gemini-decision-2` (`foryou decide model list` shows available models).";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecisionItem {

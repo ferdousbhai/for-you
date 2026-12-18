@@ -1,16 +1,18 @@
-//! `foryou setup`: guided wizard and one-command setup for the local 0.8B
-//! decision model (or Google API), model updates/rollback, ghost config import,
-//! and selective app integrations for For you.
+//! `foryou setup`: guided wizard and one-command setup for the decision model
+//! (local 0.8B CPU or cloud Gemini Decision 2), optional app CLIs, local
+//! Reminders, model updates/rollback, and Ghost config import.
 use super::common::{read_argument_file, typed_line};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
 use crate::config;
+use crate::decision_client::GOOGLE_MODEL_SPEC;
 use crate::env::{Env, which};
 use crate::setup::{
-    self, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, InstallPlan, build_install_plan,
-    default_events_for, default_sources_for, ensure_foryoud_running, ensure_llama_runtime, install_and_start_decision_service,
-    install_local_model_file, model_download_spec, model_path, parse_app_selection, probe_apps, probe_decision, remove_local_decision,
-    rollback_decision_model, save_gemini_api_key, update_decision_model,
+    self, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, GOOGLE_AI_STUDIO_KEY_URL,
+    GWSCLI_OAUTH_URL, InstallPlan, build_install_plan, default_events_for, default_sources_for, ensure_foryoud_running, ensure_llama_runtime,
+    find_latest_google_oauth_client, install_and_start_decision_service, install_local_model_file, model_download_spec, model_path,
+    open_url_in_browser, parse_app_selection, probe_apps, probe_decision, probe_integrations, probe_local_files, remove_local_decision,
+    rollback_decision_model, save_gemini_api_key, update_decision_model, wrap_terminal_command,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -22,21 +24,26 @@ const SETUP_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 const SETUP_SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIG_RELOAD_WAIT: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_millis(2_500) };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DecisionChoice {
     Local,
-    Google,
+    Google(String),
     None,
     Remove,
 }
 
 impl DecisionChoice {
     fn parse(raw: &str) -> Result<Self, CliError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
             "local" | "1" | "ghost-decision" | "ghost-decision-0.8b" => Ok(Self::Local),
-            "google" | "cloud" | "gemini" | "google/gemini-decision-1" | "2" => Ok(Self::Google),
+            "google" | "cloud" | "gemini" | "gemini-2" | "gemini-decision-2" | "google/gemini-decision-2" | "2" => {
+                Ok(Self::Google(GOOGLE_MODEL_SPEC.to_string()))
+            }
+            "gemini-1" | "gemini-decision-1" | "google/gemini-decision-1" => Ok(Self::Google("google/gemini-decision-1".to_string())),
             "none" | "skip" | "keep" | "3" => Ok(Self::None),
             "remove" | "off" | "uninstall" => Ok(Self::Remove),
+            other if crate::decision_client::parse_google_decision_model(other).is_some() => Ok(Self::Google(other.to_string())),
             other => Err(CliError::usage(format!("Unknown --decision \"{other}\": use local, google, none, or remove."))),
         }
     }
@@ -149,6 +156,9 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
     let cfg_path = config::config_path(ctx.runtime.env, ctx.runtime.home);
     let configured_events: Vec<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
     let configured_sources: Vec<String> = config::read_sources(&cfg_path).unwrap_or_default().into_keys().collect();
+    let ghost_import_keys = config::ghost_config_importable_keys(ctx.runtime.env, ctx.runtime.home);
+    let local_files = probe_local_files(ctx.runtime.env, ctx.runtime.home);
+    let integrations = probe_integrations(ctx.runtime.env, ctx.runtime.home);
 
     let active_decision = about.as_ref().and_then(|a| a.get("decisionModel")).cloned().unwrap_or(Value::Bool(false));
     let has_active_decision = active_decision.is_object();
@@ -159,8 +169,14 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
     if !daemon_reachable {
         next_steps.push("Start foryoud: systemctl --user enable --now foryoud.service".to_string());
     }
+    if !ghost_import_keys.is_empty() {
+        next_steps.push("Import existing Ghost watchers/sources: foryou setup --import-ghost".to_string());
+    }
     if !has_active_decision {
-        next_steps.push("Enable local decision model (default): foryou setup --decision local --yes".to_string());
+        next_steps.push(
+            "Choose a decision model: `foryou setup --decision local --yes` (private 774 MiB CPU) OR `foryou setup --decision google --yes` (cloud Gemini Decision 2, zero download)"
+                .to_string(),
+        );
     }
     if !ready_unconfigured.is_empty() {
         next_steps.push(format!("Wire ready apps into For you: foryou setup --apps {} --yes", ready_unconfigured.join(",")));
@@ -168,24 +184,72 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
     if !installed_unauthed.is_empty() {
         next_steps.push(format!("Sign in to installed apps: {}", installed_unauthed.join(", ")));
     }
+    if integrations["agentSkill"]["installed"] != Value::Bool(true) {
+        next_steps.push("Install agent skill for agy / Claude Code / Codex / Ghost: foryou skill install".to_string());
+    }
+
+    let decision_options = json!([
+        {
+            "id": "local",
+            "model": DECISION_MODEL_ALIAS,
+            "where": "local",
+            "downloadSize": DECISION_MODEL_SIZE,
+            "privacy": "Runs privately on your CPU (127.0.0.1:9932); nothing leaves your machine and works offline.",
+            "ready": decision.local_reachable,
+            "command": "foryou setup --decision local --yes",
+        },
+        {
+            "id": "google",
+            "model": GOOGLE_MODEL_SPEC,
+            "where": "cloud",
+            "downloadSize": "0 B",
+            "privacy": "Sends item previews to Google's Decisions API (~$0.10/1M input tokens, free tier in AI Studio). Great low-effort alternative if you already trust Google with Gmail/Calendar.",
+            "keyPresent": decision.google_key_present,
+            "keyUrl": GOOGLE_AI_STUDIO_KEY_URL,
+            "keyPath": setup::gemini_key_path(ctx.runtime.env, ctx.runtime.home).display().to_string(),
+            "ready": decision.google_key_present,
+            "command": "foryou setup --decision google --yes",
+        },
+        {
+            "id": "none",
+            "where": "none",
+            "privacy": "Skip for now; For you still surfaces items unfiltered.",
+            "command": "foryou setup --decision none --yes",
+        }
+    ]);
 
     json!({
         "daemon": {
             "reachable": daemon_reachable,
             "serviceActive": setup::systemd_unit_active("foryoud.service", ctx.runtime.env),
         },
+        "ghostImportAvailable": {
+            "available": !ghost_import_keys.is_empty(),
+            "keys": ghost_import_keys,
+            "command": "foryou setup --import-ghost",
+        },
         "decision": {
             "active": active_decision,
             "probe": decision.to_json(ctx.runtime.env, ctx.runtime.home),
+            "options": decision_options,
         },
-        "apps": apps.iter().map(AppStatus::to_json).collect::<Vec<_>>(),
+        "apps": apps.iter().map(|a| a.to_json(ctx.runtime.env)).collect::<Vec<_>>(),
+        "localFiles": local_files,
+        "integrations": integrations,
         "forYou": {
             "configuredEvents": configured_events,
             "configuredSources": configured_sources,
+            "remindersEnabled": local_files["reminders"]["enabled"],
             "filtered": for_you.as_ref().and_then(|f| f["filtered"].as_bool()).unwrap_or(false),
             "itemCount": for_you.as_ref().and_then(|f| f["items"].as_array()).map_or(0, Vec::len),
             "filteredCount": for_you.as_ref().and_then(|f| f["filteredCount"].as_u64()).unwrap_or(0),
         },
+        "agentGuide": [
+            "Every app is optional. Ask the user which apps they actually use (mail/calendar, chats, GitHub, local Markdown Reminders) and whether they prefer the local private 0.8B CPU model or cloud Gemini Decision 2 (zero download, great if they already trust Google).",
+            "Preview the exact batched install & auth plan first: `foryou setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`.",
+            "Execute non-interactive steps with `foryou setup --apps <csv|ready|none> --decision <local|google|none> --yes --json` (pass `--no-reminders` if they do not use ~/Documents/Reminders/*.md).",
+            "For any returned `pendingInstallCommand` needing sudo or `needsAuth` sign-ins (or Google API key entry), launch `terminalCommand` in a terminal window so the user enters credentials directly; never ask for passwords, QR codes, or API keys in chat. Re-run `foryou setup --apps <csv> --yes --json` afterward to wire newly signed-in apps."
+        ],
         "recommendedNextSteps": next_steps,
     })
 }
@@ -202,17 +266,25 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
     } else if body["decision"]["probe"]["localModelPresent"] == Value::Bool(true) {
         "installed locally, service stopped".to_string()
     } else {
-        "not configured (optional — local default or Google API)".to_string()
+        "not configured (local 0.8B CPU or cloud Gemini Decision 2)".to_string()
     };
     lines.push(format!("Decision model  {dm_line}"));
     let ev_n = body["forYou"]["configuredEvents"].as_array().map_or(0, Vec::len);
     let src_n = body["forYou"]["configuredSources"].as_array().map_or(0, Vec::len);
+    let rem_note = if body["localFiles"]["reminders"]["enabled"] == Value::Bool(true) { "+ Reminders" } else { "Reminders off" };
     let fy_items = body["forYou"]["itemCount"].as_u64().unwrap_or(0);
     let fy_filt = body["forYou"]["filteredCount"].as_u64().unwrap_or(0);
-    lines.push(format!("For you         {ev_n} watchers, {src_n} polled sources (+ Reminders) · {fy_items} surfaced, {fy_filt} filtered"));
+    lines.push(format!("For you         {ev_n} watchers, {src_n} polled sources ({rem_note}) · {fy_items} surfaced, {fy_filt} filtered"));
+    let skill_ok = body["integrations"]["agentSkill"]["installed"] == Value::Bool(true);
+    let plugin_ok = body["integrations"]["barPlugin"]["installed"] == Value::Bool(true);
+    lines.push(format!(
+        "Integrations    bar plugin: {} · agent skill: {}",
+        if plugin_ok { "installed" } else { "not installed" },
+        if skill_ok { "installed" } else { "not installed (`foryou skill install`)" }
+    ));
     lines.push(String::new());
 
-    let rows: Vec<Vec<String>> = apps
+    let mut rows: Vec<Vec<String>> = apps
         .iter()
         .enumerate()
         .map(|(i, a)| {
@@ -221,6 +293,22 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
             vec![format!("{}", i + 1), a.spec.id.to_string(), a.spec.group.to_string(), state, wired.to_string()]
         })
         .collect();
+    let rem_exists = body["localFiles"]["reminders"]["exists"] == Value::Bool(true);
+    let rem_enabled = body["localFiles"]["reminders"]["enabled"] == Value::Bool(true);
+    rows.push(vec![
+        "—".to_string(),
+        "reminders".to_string(),
+        "local".to_string(),
+        if rem_exists { "built-in (~/Documents/Reminders)".to_string() } else { "optional (no folder yet)".to_string() },
+        if rem_enabled { "enabled".to_string() } else { "disabled".to_string() },
+    ]);
+    rows.push(vec![
+        "—".to_string(),
+        "notes".to_string(),
+        "local".to_string(),
+        "never auto-scanned (private)".to_string(),
+        "opt-in via icloud".to_string(),
+    ]);
     lines.push(table(&rows, Some(&["#", "APP", "GROUP", "STATUS", "FOR YOU"])));
 
     if let Some(steps) = body["recommendedNextSteps"].as_array().filter(|s| !s.is_empty()) {
@@ -233,7 +321,7 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
     if show_non_tty_hint {
         lines.push(String::new());
         lines.push(
-            "Run `foryou setup` in a terminal for the interactive wizard, or pass `--decision local|google|none --apps <list|ready|none> --yes` (add `--plan` to preview)."
+            "Run `foryou setup` in a terminal for the interactive wizard, or pass `--decision local|google|none --apps <list|ready|none> --yes` (add `--plan --json` to preview)."
                 .to_string(),
         );
     }
@@ -408,10 +496,12 @@ fn collect_config_entries(selected: &[&AppSpec]) -> (BTreeMap<String, Vec<String
 }
 
 fn build_plan_response(
-    decision_choice: Option<DecisionChoice>,
+    decision_choice: Option<&DecisionChoice>,
     decision_probe: &DecisionProbe,
     selected: &[&AppSpec],
     apps: &[AppStatus],
+    reminders_enabled: bool,
+    env: &Env,
 ) -> (Value, InstallPlan) {
     let missing: Vec<&AppSpec> = selected.iter().copied().filter(|spec| !apps.iter().any(|a| a.spec.id == spec.id && a.installed)).collect();
     let install_plan = build_install_plan(&missing);
@@ -419,34 +509,41 @@ fn build_plan_response(
     let needs_auth: Vec<Value> = selected
         .iter()
         .filter(|spec| !apps.iter().any(|a| a.spec.id == spec.id && a.authenticated))
-        .map(|spec| json!({ "app": spec.id, "cli": spec.cli, "authCommand": spec.auth_hint }))
+        .map(|spec| {
+            json!({
+                "app": spec.id,
+                "cli": spec.cli,
+                "authCommand": spec.auth_hint,
+                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, env),
+                "oauthUrl": spec.oauth_url,
+            })
+        })
         .collect();
-    let decision_action = match decision_choice {
-        Some(DecisionChoice::Local) => {
-            if decision_probe.local_reachable {
-                "use_existing_local"
-            } else {
-                "download_and_start_local"
-            }
-        }
-        Some(DecisionChoice::Google) => {
-            if decision_probe.google_key_present {
-                "enable_google_existing_key"
-            } else {
-                "configure_google_api_key"
-            }
-        }
-        Some(DecisionChoice::Remove) => "remove_local",
-        Some(DecisionChoice::None) | None => "skip",
+    let (decision_action, decision_model_label, decision_size) = match decision_choice {
+        Some(DecisionChoice::Local) => (
+            if decision_probe.local_reachable { "use_existing_local" } else { "download_and_start_local" },
+            DECISION_MODEL_REPO.to_string(),
+            DECISION_MODEL_SIZE.to_string(),
+        ),
+        Some(DecisionChoice::Google(spec)) => (
+            if decision_probe.google_key_present { "enable_google_existing_key" } else { "configure_google_api_key" },
+            spec.clone(),
+            "0 B".to_string(),
+        ),
+        Some(DecisionChoice::Remove) => ("remove_local", DECISION_MODEL_REPO.to_string(), "0 B".to_string()),
+        Some(DecisionChoice::None) | None => ("skip", String::new(), "0 B".to_string()),
     };
     let plan = json!({
         "plan": true,
         "decisionAction": decision_action,
-        "decisionModel": DECISION_MODEL_REPO,
-        "decisionSize": DECISION_MODEL_SIZE,
+        "decisionModel": decision_model_label,
+        "decisionSize": decision_size,
+        "googleKeyUrl": matches!(decision_choice, Some(DecisionChoice::Google(_))).then_some(GOOGLE_AI_STUDIO_KEY_URL),
         "selectedApps": selected.iter().map(|a| a.id).collect::<Vec<_>>(),
+        "remindersEnabled": reminders_enabled,
         "missingApps": install_plan.apps,
         "oneCommandInstall": install_plan.command,
+        "terminalInstallCommand": install_plan.command.as_deref().map(|c| wrap_terminal_command(c, env)),
         "installNeedsSudo": install_plan.needs_sudo,
         "needsAuth": needs_auth,
         "eventsToConfigure": events.keys().cloned().collect::<Vec<_>>(),
@@ -499,7 +596,13 @@ fn setup_local_decision(ctx: &mut Context, show_progress: bool, quiet_logs: bool
     }))
 }
 
-fn setup_google_decision(ctx: &mut Context, interactive: bool, quiet_logs: bool, key_file: Option<&str>) -> Result<Value, CliError> {
+fn setup_google_decision(
+    ctx: &mut Context,
+    model_spec: &str,
+    interactive: bool,
+    quiet_logs: bool,
+    key_file: Option<&str>,
+) -> Result<Value, CliError> {
     let mut key_saved_path: Option<String> = None;
     if let Some(path) = key_file {
         let raw = read_argument_file(path)?;
@@ -507,11 +610,17 @@ fn setup_google_decision(ctx: &mut Context, interactive: bool, quiet_logs: bool,
         key_saved_path = Some(saved.display().to_string());
     } else if crate::decision_client::resolve_google_api_key(ctx.runtime.env, ctx.runtime.home).is_none() {
         if !interactive {
-            return Err(CliError::usage(
-                "No Google API key found. Set GEMINI_API_KEY, pass --gemini-key-file <path>, or write ~/.config/foryou/gemini-api-key (mode 0600).",
-            ));
+            return Err(CliError::usage(format!(
+                "No Google API key found for {model_spec}. Create one at {GOOGLE_AI_STUDIO_KEY_URL}, then set GEMINI_API_KEY, pass --gemini-key-file <path>, or save it mode 0600 at ~/.config/foryou/gemini-api-key."
+            )));
         }
-        ctx.out("Paste your Google Gemini API key (input hidden, saved mode 0600 to ~/.config/foryou/gemini-api-key): ");
+        ctx.out(&format!("  Get a Google AI Studio API key (free tier available): {GOOGLE_AI_STUDIO_KEY_URL}\n"));
+        ctx.out("  Open in browser now? [Y/n]: ");
+        let open_ans = typed_line(&mut ctx.runtime.stdin.reader);
+        if open_ans.is_empty() || open_ans.eq_ignore_ascii_case("y") || open_ans.eq_ignore_ascii_case("yes") {
+            let _ = open_url_in_browser(GOOGLE_AI_STUDIO_KEY_URL, ctx.runtime.env);
+        }
+        ctx.out("  Paste your Google Gemini API key (input hidden, saved mode 0600 to ~/.config/foryou/gemini-api-key): ");
         let typed = read_secret_line(ctx);
         if typed.is_empty() {
             return Err(CliError::usage("No Google API key entered."));
@@ -522,24 +631,83 @@ fn setup_google_decision(ctx: &mut Context, interactive: bool, quiet_logs: bool,
         ctx.out("Using existing Google API key.\n");
     }
 
-    if try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "google/gemini-decision-1" })).is_err() {
-        config::save_decision_model(ctx.runtime.env, ctx.runtime.home, Some("google/gemini-decision-1")).map_err(CliError::failure)?;
+    if try_daemon_put(ctx, "/api/decision-model", &json!({ "model": model_spec })).is_err() {
+        config::save_decision_model(ctx.runtime.env, ctx.runtime.home, Some(model_spec)).map_err(CliError::failure)?;
     }
     let smoke = verify_decision_smoke(ctx);
     let verified = smoke.is_ok();
     if !quiet_logs {
         match &smoke {
             Ok((model, _)) => ctx.out(&format!("Decision model ready: {model} (cloud).\n")),
-            Err(err) => ctx.out(&format!("Configured google/gemini-decision-1 (live check note: {err}).\n")),
+            Err(err) => ctx.out(&format!("Configured {model_spec} (live check note: {err}).\n")),
         }
     }
     Ok(json!({
         "mode": "google",
-        "model": "google/gemini-decision-1",
+        "model": model_spec,
         "keyFile": key_saved_path,
         "verified": verified,
         "verifyError": smoke.err(),
     }))
+}
+
+fn run_interactive_gmail_auth(ctx: &mut Context) -> Result<bool, String> {
+    ctx.out("  Gmail & Google Calendar use a Google OAuth Desktop client JSON from:\n");
+    ctx.out(&format!("    {GWSCLI_OAUTH_URL}\n"));
+    ctx.out("  Open Google Cloud Console in your browser? [Y/n]: ");
+    let open_ans = typed_line(&mut ctx.runtime.stdin.reader);
+    if open_ans.is_empty() || open_ans.eq_ignore_ascii_case("y") || open_ans.eq_ignore_ascii_case("yes") {
+        let _ = open_url_in_browser(GWSCLI_OAUTH_URL, ctx.runtime.env);
+    }
+    let detected = find_latest_google_oauth_client(ctx.runtime.home);
+    let client_path = if let Some(found) = &detected {
+        ctx.out(&format!("  Found {}. Press Enter to use it, paste another path, or type 'skip': ", found.display()));
+        let ans = typed_line(&mut ctx.runtime.stdin.reader);
+        if ans.eq_ignore_ascii_case("skip") || ans.eq_ignore_ascii_case("s") || ans.eq_ignore_ascii_case("n") {
+            return Ok(false);
+        } else if ans.is_empty() {
+            found.display().to_string()
+        } else {
+            ans
+        }
+    } else {
+        ctx.out("  Paste path to downloaded client_secret_*.json (or press Enter to skip for now): ");
+        let ans = typed_line(&mut ctx.runtime.stdin.reader);
+        if ans.is_empty() || ans.eq_ignore_ascii_case("skip") {
+            return Ok(false);
+        }
+        ans
+    };
+    let expanded = crate::xdg::expand_home(&client_path, ctx.runtime.home);
+    if !expanded.is_file() {
+        return Err(format!("OAuth client file not found: {}", expanded.display()));
+    }
+    let gwscli = which("gwscli", ctx.runtime.env).ok_or_else(|| "gwscli is not on PATH.".to_string())?;
+    let setup_status = Command::new(&gwscli)
+        .args(["auth", "setup", &format!("--oauth_client_file={}", expanded.display())])
+        .env_clear()
+        .envs(ctx.runtime.env.iter())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to launch gwscli auth setup: {e}"))?;
+    if !setup_status.success() {
+        return Err(format!("gwscli auth setup exited with status {}.", setup_status.code().unwrap_or(1)));
+    }
+    let login_status = Command::new(&gwscli)
+        .args(["auth", "login", "gmail", "calendar"])
+        .env_clear()
+        .envs(ctx.runtime.env.iter())
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("Failed to launch gwscli auth login: {e}"))?;
+    if !login_status.success() {
+        return Err(format!("gwscli auth login exited with status {}.", login_status.code().unwrap_or(1)));
+    }
+    Ok(true)
 }
 
 pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
@@ -551,6 +719,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let flag_force = ctx.parsed.boolean("force");
     let flag_no_install = ctx.parsed.boolean("no-install");
     let flag_no_auth = ctx.parsed.boolean("no-auth");
+    let flag_reminders = ctx.parsed.boolean("reminders");
+    let flag_no_reminders = ctx.parsed.boolean("no-reminders");
     let flag_remove_decision = ctx.parsed.boolean("remove-decision");
     let flag_import_ghost = ctx.parsed.boolean("import-ghost");
     let flag_update_decision = ctx.parsed.boolean("update-decision");
@@ -560,6 +730,17 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let apps_arg = ctx.parsed.string("apps").map(str::to_string);
     let disconnect_arg = ctx.parsed.string("disconnect").map(str::to_string);
     let gemini_key_file = ctx.parsed.string("gemini-key-file").map(str::to_string);
+
+    if flag_reminders && flag_no_reminders {
+        return Err(CliError::usage("Choose either --reminders or --no-reminders, not both."));
+    }
+    let reminders_override: Option<bool> = if flag_reminders {
+        Some(true)
+    } else if flag_no_reminders {
+        Some(false)
+    } else {
+        None
+    };
 
     if flag_remove_decision {
         return handle_remove_decision(ctx);
@@ -598,7 +779,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let ready_ids: Vec<String> = apps.iter().filter(|a| a.authenticated).map(|a| a.spec.id.to_string()).collect();
 
     // Read-only status mode (or non-interactive invocation with no action flags).
-    let no_action_flags = explicit_decision.is_none() && apps_arg.is_none() && !flag_plan && !flag_yes && gemini_key_file.is_none();
+    let no_action_flags =
+        explicit_decision.is_none() && apps_arg.is_none() && reminders_override.is_none() && !flag_plan && !flag_yes && gemini_key_file.is_none();
     if flag_status || (!interactive && no_action_flags) {
         let body = build_status_report(ctx, &decision_probe, &apps);
         let show_hint = !flag_status && !interactive;
@@ -616,11 +798,19 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             None => parse_app_selection("ready", &ready_ids).map_err(CliError::usage)?,
         };
         let decision_choice = explicit_decision.or(Some(if decision_probe.local_reachable { DecisionChoice::None } else { DecisionChoice::Local }));
-        let (plan_json, install_plan) = build_plan_response(decision_choice, &decision_probe, &selected, &apps);
+        let reminders_enabled = reminders_override
+            .unwrap_or_else(|| config::read_for_you_config(&config::config_path(ctx.runtime.env, ctx.runtime.home)).map_or(true, |c| c.reminders));
+        let (plan_json, install_plan) =
+            build_plan_response(decision_choice.as_ref(), &decision_probe, &selected, &apps, reminders_enabled, ctx.runtime.env);
         ctx.emit(&plan_json, || {
-            let mut lines = vec![format!("Decision model  {}", plan_json["decisionAction"].as_str().unwrap_or("skip"))];
+            let mut lines = vec![format!(
+                "Decision model  {} ({})",
+                plan_json["decisionAction"].as_str().unwrap_or("skip"),
+                plan_json["decisionModel"].as_str().unwrap_or("none")
+            )];
             let sel: Vec<&str> = selected.iter().map(|a| a.id).collect();
-            lines.push(format!("Selected apps   {}", if sel.is_empty() { "(none — Reminders & Notes only)".to_string() } else { sel.join(", ") }));
+            let rem_suffix = if reminders_enabled { "+ local Reminders" } else { "local Reminders off" };
+            lines.push(format!("Selected apps   {} ({rem_suffix})", if sel.is_empty() { "(none)".to_string() } else { sel.join(", ") }));
             if let Some(cmd) = &install_plan.command {
                 lines.push(format!("Install command {cmd}"));
             } else {
@@ -664,10 +854,29 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let active_dm = about.as_ref().and_then(|a| a.get("decisionModel")).filter(|v| v.is_object()).cloned();
 
     if !quiet_logs && interactive {
-        ctx.out("\nFor you setup — local decision model & app integrations\n\n");
+        ctx.out("\nFor you setup — decision model & optional app integrations\n\n");
+        let ghost_keys = config::ghost_config_importable_keys(ctx.runtime.env, ctx.runtime.home);
+        if !ghost_keys.is_empty() {
+            ctx.out(&format!(
+                "Found {} in ~/.config/ghost/config.json ({}).\n",
+                plural(ghost_keys.len(), "setting", "settings"),
+                ghost_keys.join(", ")
+            ));
+            ctx.out("Import them into ~/.config/foryou/config.json now? [Y/n]: ");
+            let ans = typed_line(&mut ctx.runtime.stdin.reader);
+            if ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+                match config::import_from_ghost_config(ctx.runtime.env, ctx.runtime.home) {
+                    Ok(imported) => {
+                        ctx.out(&format!("Imported {} into foryou.\n\n", plural(imported.len(), "entry", "entries")));
+                        apps = probe_apps(ctx.runtime.env, ctx.runtime.home);
+                    }
+                    Err(err) => ctx.out(&format!("Could not import Ghost config ({err}); continuing.\n\n")),
+                }
+            }
+        }
     }
 
-    // ── Step 1: Decision model (local default, Google API alternative, or skip) ──
+    // ── Step 1: Decision model (local private CPU or cloud Gemini Decision 2, or skip) ──
     let chosen_decision = if let Some(explicit) = explicit_decision {
         explicit
     } else if interactive {
@@ -675,38 +884,43 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             let name = dm["name"].as_str().or_else(|| dm["chosen"].as_str()).unwrap_or("active");
             let where_str = dm["where"].as_str().unwrap_or("local");
             ctx.out(&format!("Step 1/3 · Decision model\n  Active: {name} ({where_str})\n"));
-            ctx.out("  Keep active model? [Enter=keep, 1=local, 2=google, 3=remove]: ");
+            ctx.out("  Keep active model? [Enter=keep, 1=local 0.8B, 2=cloud Gemini Decision 2, 3=remove local]: ");
             let ans = typed_line(&mut ctx.runtime.stdin.reader);
             match ans.as_str() {
                 "" => DecisionChoice::None,
                 "1" | "local" => DecisionChoice::Local,
-                "2" | "google" => DecisionChoice::Google,
+                "2" | "google" | "cloud" | "gemini" => DecisionChoice::Google(GOOGLE_MODEL_SPEC.to_string()),
                 "3" | "remove" => DecisionChoice::Remove,
                 other => return Err(CliError::usage(format!("Unknown choice \"{other}\"."))),
             }
         } else {
-            ctx.out("Step 1/3 · Decision model (optional — filters For you & routes private turns locally)\n");
+            ctx.out("Step 1/3 · Decision model (optional — filters noise & ranks For you items)\n");
             let size_note =
                 if decision_probe.local_model_present { "already downloaded".to_string() } else { format!("{DECISION_MODEL_SIZE} download") };
-            ctx.out(&format!("  [1] Local {DECISION_MODEL_ALIAS} (default · private · {size_note} · CPU)\n"));
-            let key_note = if decision_probe.google_key_present { "key detected" } else { "Google API key" };
-            ctx.out(&format!("  [2] Cloud google/gemini-decision-1 ({key_note} · zero download · sends data to Google)\n"));
+            ctx.out(&format!("  [1] Local {DECISION_MODEL_ALIAS} — private on CPU · {size_note} · free · works offline\n"));
+            let key_note = if decision_probe.google_key_present { "API key detected" } else { "Google AI Studio key" };
+            ctx.out(&format!(
+                "  [2] Cloud Gemini Decision 2 ({GOOGLE_MODEL_SPEC}) — zero download · frontier accuracy · {key_note}\n      (sends item previews to Google · ~$0.10/1M tokens / free tier · great if you already use Gmail)\n"
+            ));
             ctx.out("  [3] Skip for now (For you still works, unfiltered)\n");
-            ctx.out("Choice [1]: ");
+            let default_choice =
+                if decision_probe.google_key_present && !decision_probe.local_model_present && !decision_probe.local_reachable { "2" } else { "1" };
+            ctx.out(&format!("Choice [{default_choice}]: "));
             let ans = typed_line(&mut ctx.runtime.stdin.reader);
-            if ans.is_empty() { DecisionChoice::Local } else { DecisionChoice::parse(&ans)? }
+            let picked = if ans.is_empty() { default_choice } else { ans.as_str() };
+            DecisionChoice::parse(picked)?
         }
     } else if active_dm.is_some() {
         DecisionChoice::None
     } else if gemini_key_file.is_some() {
-        DecisionChoice::Google
+        DecisionChoice::Google(GOOGLE_MODEL_SPEC.to_string())
     } else {
         DecisionChoice::None
     };
 
-    let decision_result = match chosen_decision {
+    let decision_result = match &chosen_decision {
         DecisionChoice::Local => setup_local_decision(ctx, interactive && !quiet_logs, quiet_logs)?,
-        DecisionChoice::Google => setup_google_decision(ctx, interactive, quiet_logs, gemini_key_file.as_deref())?,
+        DecisionChoice::Google(model_spec) => setup_google_decision(ctx, model_spec, interactive, quiet_logs, gemini_key_file.as_deref())?,
         DecisionChoice::Remove => {
             let removed = remove_local_decision(ctx.runtime.env, ctx.runtime.home).map_err(CliError::failure)?;
             let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
@@ -717,27 +931,32 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         DecisionChoice::None => {
             if !quiet_logs && interactive && active_dm.is_none() {
-                ctx.out("Skipped decision model (run `foryou setup --decision local` anytime).\n");
+                ctx.out("Skipped decision model (run `foryou setup --decision local` or `--decision google` anytime).\n");
             }
             json!({ "mode": if active_dm.is_some() { "kept" } else { "skipped" } })
         }
     };
 
-    // ── Step 2: Select ONLY the apps the user uses + one-command selective install ──
+    // ── Step 2: Select ONLY the optional apps the user uses + one-command selective install ──
+    let current_reminders = config::read_for_you_config(&config::config_path(ctx.runtime.env, ctx.runtime.home)).map_or(true, |c| c.reminders);
+    let mut final_reminders = reminders_override.unwrap_or(current_reminders);
+
     let selected_apps: Vec<&'static AppSpec> = if let Some(raw) = apps_arg.as_deref() {
         parse_app_selection(raw, &ready_ids).map_err(CliError::usage)?
     } else if interactive {
-        ctx.out("\nStep 2/3 · Connect your apps for For you (all optional — Reminders & Notes always work)\n");
+        ctx.out("\nStep 2/3 · Optional apps & tools (pick only what you use)\n");
         let rows: Vec<Vec<String>> = apps
             .iter()
             .enumerate()
             .map(|(i, a)| {
                 let status = format_app_state(a);
                 let tag = if a.configured { "connected" } else { "" };
-                vec![format!("[{}]", i + 1), a.spec.id.to_string(), a.spec.label.to_string(), status, tag.to_string()]
+                vec![format!("[{}]", i + 1), a.spec.id.to_string(), a.spec.group.to_string(), a.spec.label.to_string(), status, tag.to_string()]
             })
             .collect();
-        ctx.out(&format!("{}\n", table(&rows, None)));
+        ctx.out(&format!("{}\n", table(&rows, Some(&["#", "APP", "GROUP", "TOOL", "STATUS", "FOR YOU"]))));
+        let rem_state = if final_reminders { "enabled" } else { "disabled" };
+        ctx.out(&format!("  Local files: ~/Documents/Reminders/*.md ({rem_state}, optional) · ~/Documents/Notes/ (private, never auto-scanned)\n"));
         let all_ready_connected = !ready_ids.is_empty() && apps.iter().filter(|a| a.authenticated).all(|a| a.configured);
         let default_hint = if ready_ids.is_empty() {
             "Enter to skip".to_string()
@@ -746,18 +965,32 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         } else {
             format!("Enter for ready apps [{}]", ready_ids.join(", "))
         };
-        ctx.out(&format!("Pick apps (numbers/names like 1,4,8, \"all\", \"none\", or {default_hint}): "));
+        ctx.out(&format!("Pick apps (numbers/names like 1,4,5, \"all\", \"none\", or {default_hint}): "));
         let typed = typed_line(&mut ctx.runtime.stdin.reader);
-        if typed.is_empty() {
+        let picked = if typed.is_empty() {
             if ready_ids.is_empty() { Vec::new() } else { parse_app_selection("ready", &ready_ids).map_err(CliError::usage)? }
         } else {
             parse_app_selection(&typed, &ready_ids).map_err(CliError::usage)?
+        };
+        if reminders_override.is_none() {
+            let rem_prompt = if final_reminders { "[Y/n]" } else { "[y/N]" };
+            ctx.out(&format!("Watch local Markdown reminders in ~/Documents/Reminders/*.md? {rem_prompt}: "));
+            let rem_ans = typed_line(&mut ctx.runtime.stdin.reader);
+            if !rem_ans.is_empty() {
+                final_reminders = rem_ans.eq_ignore_ascii_case("y") || rem_ans.eq_ignore_ascii_case("yes");
+            }
         }
+        picked
     } else if !ready_ids.is_empty() {
         parse_app_selection("ready", &ready_ids).map_err(CliError::usage)?
     } else {
         Vec::new()
     };
+
+    let reminders_changed = final_reminders != current_reminders;
+    if reminders_changed {
+        config::save_reminders_enabled(ctx.runtime.env, ctx.runtime.home, final_reminders).map_err(CliError::failure)?;
+    }
 
     let missing_apps: Vec<&AppSpec> =
         selected_apps.iter().copied().filter(|spec| !apps.iter().any(|a| a.spec.id == spec.id && a.installed)).collect();
@@ -799,7 +1032,14 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     for spec in &selected_apps {
         let Some(status) = apps.iter().find(|a| a.spec.id == spec.id).cloned() else { continue };
         if !status.installed {
-            needs_auth.push(json!({ "app": spec.id, "cli": spec.cli, "reason": "not_installed", "authCommand": spec.auth_hint }));
+            needs_auth.push(json!({
+                "app": spec.id,
+                "cli": spec.cli,
+                "reason": "not_installed",
+                "authCommand": spec.auth_hint,
+                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                "oauthUrl": spec.oauth_url,
+            }));
             continue;
         }
         if status.authenticated {
@@ -812,15 +1052,41 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             continue;
         }
         if flag_no_auth || !interactive {
-            needs_auth.push(json!({ "app": spec.id, "cli": spec.cli, "reason": "needs_sign_in", "authCommand": spec.auth_hint }));
+            needs_auth.push(json!({
+                "app": spec.id,
+                "cli": spec.cli,
+                "reason": "needs_sign_in",
+                "authCommand": spec.auth_hint,
+                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                "oauthUrl": spec.oauth_url,
+            }));
             continue;
         }
         if spec.id == "gmail" {
-            ctx.out("  Gmail / Google Calendar requires an OAuth Desktop client JSON from:\n");
-            ctx.out("    https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true\n");
-            ctx.out("  Then run:\n");
-            ctx.out(&format!("    {}\n", spec.auth_hint));
-            needs_auth.push(json!({ "app": spec.id, "cli": spec.cli, "reason": "needs_sign_in", "authCommand": spec.auth_hint }));
+            match run_interactive_gmail_auth(ctx) {
+                Ok(true) => {}
+                Ok(false) => {
+                    needs_auth.push(json!({
+                        "app": spec.id,
+                        "cli": spec.cli,
+                        "reason": "skipped_sign_in",
+                        "authCommand": spec.auth_hint,
+                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                        "oauthUrl": spec.oauth_url,
+                    }));
+                }
+                Err(err) => {
+                    ctx.out(&format!("  Gmail sign-in did not finish ({err}); skipping for now.\n"));
+                    needs_auth.push(json!({
+                        "app": spec.id,
+                        "cli": spec.cli,
+                        "reason": "auth_incomplete",
+                        "authCommand": spec.auth_hint,
+                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                        "oauthUrl": spec.oauth_url,
+                    }));
+                }
+            }
             continue;
         }
         ctx.out(&format!("  {} is not signed in yet. Run `{}` now? [Y/n]: ", spec.label, spec.auth_hint));
@@ -836,11 +1102,23 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 }
                 Err(err) => {
                     ctx.out(&format!("  Sign-in did not finish ({err}); skipping for now.\n"));
-                    needs_auth.push(json!({ "app": spec.id, "cli": spec.cli, "reason": "auth_incomplete", "authCommand": spec.auth_hint }));
+                    needs_auth.push(json!({
+                        "app": spec.id,
+                        "cli": spec.cli,
+                        "reason": "auth_incomplete",
+                        "authCommand": spec.auth_hint,
+                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                    }));
                 }
             }
         } else {
-            needs_auth.push(json!({ "app": spec.id, "cli": spec.cli, "reason": "skipped_sign_in", "authCommand": spec.auth_hint }));
+            needs_auth.push(json!({
+                "app": spec.id,
+                "cli": spec.cli,
+                "reason": "skipped_sign_in",
+                "authCommand": spec.auth_hint,
+                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+            }));
         }
     }
 
@@ -865,7 +1143,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         (Vec::new(), Vec::new())
     };
 
-    let config_changed = !added_events.is_empty() || !added_sources.is_empty();
+    let config_changed = !added_events.is_empty() || !added_sources.is_empty() || reminders_changed;
     let mut for_you_snapshot: Option<Value> = None;
     let mut for_you_error: Option<String> = None;
     let daemon_now = try_daemon_get(ctx, "/api/config");
@@ -893,9 +1171,14 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     result.insert("daemonReachable".to_string(), json!(daemon_now.is_some()));
     result.insert("decision".to_string(), decision_result);
     result.insert("selectedApps".to_string(), json!(selected_apps.iter().map(|a| a.id).collect::<Vec<_>>()));
+    result.insert("remindersEnabled".to_string(), json!(final_reminders));
     result.insert("wiredApps".to_string(), json!(apps_to_wire.iter().map(|a| a.id).collect::<Vec<_>>()));
     result.insert("installedAppsNow".to_string(), json!(installed_now));
     result.insert("pendingInstallCommand".to_string(), json!(pending_install_command));
+    result.insert(
+        "pendingInstallTerminalCommand".to_string(),
+        json!(pending_install_command.as_deref().map(|c| wrap_terminal_command(c, ctx.runtime.env))),
+    );
     result.insert("startedSyncServices".to_string(), json!(started_sync));
     result.insert("addedEvents".to_string(), json!(added_events));
     result.insert("addedSources".to_string(), json!(added_sources));
@@ -915,8 +1198,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(err) = &for_you_error {
         result.insert("forYouError".to_string(), json!(err));
     }
-    let has_chat_model = daemon_now.as_ref().and_then(|a| a.get("model")).is_some_and(Value::is_object);
-    result.insert("chatModelActive".to_string(), json!(has_chat_model));
+    result.insert("integrations".to_string(), probe_integrations(ctx.runtime.env, ctx.runtime.home));
 
     let body = Value::Object(result);
     ctx.emit(&body, || {
@@ -932,6 +1214,9 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 plural(added_events.len(), "watcher", "watchers"),
                 plural(added_sources.len(), "source", "sources"),
             ));
+        }
+        if reminders_changed {
+            lines.push(format!("  Local Reminders (~/Documents/Reminders/*.md): {}", if final_reminders { "enabled" } else { "disabled" }));
         }
         if !started_sync.is_empty() {
             lines.push(format!("  Started sync services: {}", started_sync.join(", ")));

@@ -818,7 +818,7 @@ def run_eval(args):
 
     ok_n = sum(r["passed"] for r in rows)
     med_ms = sorted(r["ms"] for r in rows)[len(rows) // 2]
-    label = f"google/gemini-decision-1 ({'audited' if args.audited else 'live lanes.rs'})" if args.google else args.model
+    label = f"google/{os.environ.get('GOOGLE_DECISION_MODEL', 'gemini-decision-2')} ({'audited' if args.audited else 'live lanes.rs'})" if args.google else args.model
     print(f"\n================ LANES+ROUTE 60-CASE SUMMARY: {label} ================")
     print(f"  TOTAL: {ok_n}/{len(rows)} | privacy_leaks={leaks} | median={med_ms:.0f}ms | elapsed={time.perf_counter()-t_all:.1f}s | toks={tot_tok:,} (~${tot_tok/1e6*0.10:.4f})")
     for g, (ok, n) in by_grp.items():

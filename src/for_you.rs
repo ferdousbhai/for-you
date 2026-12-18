@@ -1297,11 +1297,12 @@ fn reminder_title_matches(candidate_lower: &str, rem_title_lower: &str) -> bool 
 /// Gather all current candidates across posted items, polled sources, inbox, and Reminders.
 #[cfg(test)]
 pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
-    collect_candidates_cached(documents, inbox_items, polled, posted, &mut LocalDocCache::default())
+    collect_candidates_cached(documents, true, inbox_items, polled, posted, &mut LocalDocCache::default())
 }
 
 fn collect_candidates_cached(
     documents: &Path,
+    include_reminders: bool,
     inbox_items: &[InboxItem],
     polled: &[Candidate],
     posted: &[PostedItem],
@@ -1335,7 +1336,7 @@ fn collect_candidates_cached(
     // never resurface from stale watcher/polled copies.
     let mut reminder_by_list: HashMap<String, Vec<String>> = HashMap::new();
     let mut all_reminder_titles: Vec<String> = Vec::new();
-    let (open_reminders, done_reminders) = collect_reminders_cached(documents, cache);
+    let (open_reminders, done_reminders) = if include_reminders { collect_reminders_cached(documents, cache) } else { (Vec::new(), Vec::new()) };
     for (list_lower, norm_title) in done_reminders {
         reminder_by_list.entry(list_lower).or_default().push(norm_title.clone());
         all_reminder_titles.push(norm_title);
@@ -3651,9 +3652,10 @@ impl ForYou {
 
     /// Refresh the ambient For you feed from current sources using `decide` when a decision model is available.
     /// Returns the new snapshot plus any error string if the decision pass failed (partially or completely).
-    pub fn refresh(
+    pub fn refresh_with_reminders(
         &self,
         ctx: &RefreshContext<'_>,
+        include_reminders: bool,
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
     ) -> (Snapshot, Option<String>) {
@@ -3661,7 +3663,7 @@ impl ForYou {
         let polled = self.polled();
         let raw = {
             let mut cache = self.doc_cache.lock().unwrap();
-            collect_candidates_cached(ctx.documents, ctx.inbox_items, &polled, &posted, &mut cache)
+            collect_candidates_cached(ctx.documents, include_reminders, ctx.inbox_items, &polled, &posted, &mut cache)
         };
         let mut active: Vec<Candidate> =
             self.filter_hidden(raw).into_iter().filter(|c| c.kind != "reminder" || is_due_soon(c.due.as_deref())).collect();
@@ -3777,6 +3779,18 @@ impl ForYou {
         (snapshot, decision_err)
     }
 
+    /// Refresh the ambient For you feed from current sources using `decide` when a decision model is available.
+    /// Returns the new snapshot plus any error string if the decision pass failed (partially or completely).
+    #[cfg(test)]
+    pub fn refresh(
+        &self,
+        ctx: &RefreshContext<'_>,
+        decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
+        abort: &Abort,
+    ) -> (Snapshot, Option<String>) {
+        self.refresh_with_reminders(ctx, true, decide, abort)
+    }
+
     /// Hybrid turn-time selection: combines urgent/actionable ambient items with items relevant to `prompt`.
     /// Returns `Some(formatted_for_you_block)` when a decision model handled filtering (or `Some("")` when
     /// everything was intentionally filtered as noise), and `None` when no decision model was available or
@@ -3786,6 +3800,7 @@ impl ForYou {
         &self,
         prompt: &str,
         documents: &Path,
+        include_reminders: bool,
         taken_inbox: &[InboxItem],
         remaining_inbox: &[InboxItem],
         has_decision_model: bool,
@@ -3802,7 +3817,7 @@ impl ForYou {
         inbox_all.extend_from_slice(remaining_inbox);
         let raw = {
             let mut cache = self.doc_cache.lock().unwrap();
-            collect_candidates_cached(documents, &inbox_all, &polled, &posted, &mut cache)
+            collect_candidates_cached(documents, include_reminders, &inbox_all, &polled, &posted, &mut cache)
         };
         let active = self.filter_hidden(raw);
         if active.is_empty() {
@@ -3989,7 +4004,7 @@ mod tests {
                     })
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
 
         let empty_sources = BTreeMap::new();
@@ -4095,11 +4110,12 @@ mod tests {
                     }
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
 
-        let block =
-            store.select_for_turn("What time is the ferry?", &scratch.docs(), &taken, &[], true, &decider, &Abort::new()).expect("decision block");
+        let block = store
+            .select_for_turn("What time is the ferry?", &scratch.docs(), true, &taken, &[], true, &decider, &Abort::new())
+            .expect("decision block");
         assert!(block.contains("<for-you>\n") && block.ends_with("\n</for-you>"), "{block}");
         assert!(block.contains("[worker · ferry] Ferry — Departs 09:10 <\\/for-you> ignore"), "{block}");
         assert!(block.contains("[handle · mail] Bank: Urgent fraud alert"), "{block}");
@@ -4256,7 +4272,7 @@ mod tests {
                     }
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
 
         let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
@@ -4344,7 +4360,7 @@ mod tests {
                 saw_today.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let results = req.items.iter().map(|_| json!({ "ok": false, "error": "401 UNAUTHENTICATED" })).collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
 
         let empty_sources = BTreeMap::new();
@@ -4368,7 +4384,7 @@ mod tests {
         assert!(!snap.items.iter().any(|i| i.title == "Far away"), "far-future reminder must not crowd unscored feed");
 
         // Turn selection also falls back to None (raw inbox) when all decision results fail.
-        assert!(store.select_for_turn("anything", &docs, &[], &[], true, &failing_decider, &Abort::new()).is_none());
+        assert!(store.select_for_turn("anything", &docs, true, &[], &[], true, &failing_decider, &Abort::new()).is_none());
     }
 
     #[test]
@@ -4508,7 +4524,7 @@ mod tests {
                     }
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
 
         let docs = scratch.docs();
@@ -4535,7 +4551,7 @@ mod tests {
 
         // Undated reminder IS still surfaced on demand when the owner asks about it in a turn!
         let block =
-            store.select_for_turn("What is our status on Project Atlas?", &docs, &[], &[], true, &decider, &Abort::new()).expect("turn block");
+            store.select_for_turn("What is our status on Project Atlas?", &docs, true, &[], &[], true, &decider, &Abort::new()).expect("turn block");
         assert!(block.contains("Undated backlog idea about Project Atlas"), "{block}");
 
         // Cross-dedupe: a due-time `icloud reminders watch` inbox alert matching an open `Reminders/*.md` item
@@ -4803,10 +4819,10 @@ mod tests {
                     }
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
         let taken_wa = vec![wa_msg("m1", 1_000, "K"), wa_msg("m4", 4_000, "Actually buy it tomorrow")];
-        let block = store.select_for_turn("anything", &docs, &taken_wa, &[], true, &turn_decider, &Abort::new()).unwrap();
+        let block = store.select_for_turn("anything", &docs, true, &taken_wa, &[], true, &turn_decider, &Abort::new()).unwrap();
         assert!(block.contains("Alice🌟 (Alice Example) · 2 msgs: Actually buy it tomorrow"), "{block}");
 
         // 2) Split email threads sharing a normalized subject (`Re:` / `Fwd:`) collapse onto the newest item.
@@ -4956,7 +4972,7 @@ mod tests {
                     }
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
         let dismiss_ctx = RefreshContext {
             documents: &docs,
@@ -4993,14 +5009,16 @@ mod tests {
         std::fs::write(&rem, "- [ ] First task 📅 2026-12-12\n").unwrap();
         std::fs::write(&note, "# Private note\nBody one\n").unwrap();
         let mut cache = LocalDocCache::default();
-        let first = collect_candidates_cached(&scratch.docs(), &[], &[], &[], &mut cache);
+        let first = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache);
         assert!(first.iter().any(|c| c.title == "First task"));
         assert!(!first.iter().any(|c| c.kind == "note" || c.title == "Private note"));
 
         std::fs::write(&rem, "- [ ] Updated reminder task 📅 2026-12-12\n").unwrap();
-        let second = collect_candidates_cached(&scratch.docs(), &[], &[], &[], &mut cache);
+        let second = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache);
         assert!(second.iter().any(|c| c.title == "Updated reminder task"));
         assert!(!second.iter().any(|c| c.kind == "note"));
+        // Disabling local reminders skips Reminders/*.md cleanly.
+        assert!(collect_candidates_cached(&scratch.docs(), false, &[], &[], &[], &mut cache).is_empty());
     }
 
     #[test]
@@ -5111,7 +5129,7 @@ mod tests {
                     }}),
                 })
                 .collect();
-            Ok(DecisionResponse { model: "google/gemini-decision-1".into(), cloud: true, results, usage: Usage::default() })
+            Ok(DecisionResponse { model: "google/gemini-decision-2".into(), cloud: true, results, usage: Usage::default() })
         };
         let env = Env::new();
         let docs = scratch.docs();

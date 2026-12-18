@@ -1,36 +1,52 @@
 # foryou
 
-Local-first cross-app attention and decision hub for Linux/Omarchy — usable standalone, from the Omarchy bar (`ferdousbhai.foryou`), or by any coding agent (`ghost`, `agy`, Claude Code, Codex) via CLI or skill.
+Cross-app attention and decision hub for Linux/Omarchy — usable standalone, from the Omarchy bar (`ferdousbhai.foryou`), or by any coding agent (`ghost`, `agy`, Claude Code, Codex) via CLI or skill.
 
 ## What it does
 
-- Watches local message/calendar/mail CLIs (`wacli`, `tgcli`, `sigcli`, `cloudmail`, `hey`, `icloud`, `gwscli`, `gh`) and `~/Documents/Reminders/*.md` (`inotify`).
-- Triages everything locally with a fine-tuned `0.8B` decision model (`llama-server` on `127.0.0.1:9932`, or optional `google/gemini-decision-1`) into a single ranked **For you** feed.
-- Executes reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full **Undo** ledger (`foryou actions`, `foryou undo <id>`).
+- Connects **only the optional apps you use**: Gmail & Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY Mail (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Triages everything into one ranked **For you** feed using your choice of decision model:
+  - **Local `ghost-decision-0.8b`** (`llama-server` on `127.0.0.1:9932`, `774 MiB` CPU, private & offline), **or**
+  - **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** (zero download, zero local RAM, frontier accuracy, ~$0.10/1M input tokens with free AI Studio tier — a great low-effort choice if you already trust Google with Gmail/Calendar).
+- Executes reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full **Undo** ledger (`foryou log`, `foryou undo <id>`).
 - Exposes a general-purpose `foryou decide` classifier CLI + `POST /api/decide` HTTP API for any script or agent.
-- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google teacher shadow labels (`foryou decide audit --export`) so you can update or retrain the local `0.8B` decision model over time.
+- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Gemini Decision 2 teacher labels (`foryou decide audit --teacher --export`) so you can retrain or update the local `0.8B` model over time.
 
-## Quick start
+## Install & guided setup
+
+### Human (interactive — one command)
 
 ```sh
-cargo build --release --locked
-install -Dm755 target/release/foryou target/release/foryoud ~/.local/bin/
-install -Dm644 contrib/foryoud.service ~/.config/systemd/user/foryoud.service
-systemctl --user daemon-reload && systemctl --user enable --now foryoud.service
-
-# First-time setup (installs local 0.8B decision model + discovers installed CLIs):
-foryou setup
-
-# Migrating from an older Ghost install:
-foryou setup --import-ghost
-
-# Install the agent skill for agy / Claude Code / Codex / Ghost:
-foryou skill install
+curl -fsSL https://raw.githubusercontent.com/ferdousbhai/foryou/main/install.sh | bash
 ```
 
-### Bar plugin (Omarchy)
+Or from a local clone:
 
-Copy or symlink `plugin/` into `~/.config/omarchy/plugins/ferdousbhai.foryou` and add it via `omarchy bar`.
+```sh
+bash install.sh
+```
+
+`install.sh` builds and installs `foryou` & `foryoud`, enables `foryoud.service`, installs the Omarchy bar plugin (`ferdousbhai.foryou`) and agent skill (`~/.agents/skills/foryou/SKILL.md`), and launches the guided `foryou setup` wizard right away:
+1. Choose **Local `ghost-decision-0.8b`** or **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** (or skip).
+2. Pick **only the optional apps you use** (already signed-in apps connect in one Enter; missing selected apps install in one batched command).
+3. Sign in only to the apps you picked (including auto-detecting `~/Downloads/client_secret*.json` for Google) and verify For you live.
+
+Migrating from an older Ghost install? `foryou setup` detects `~/.config/ghost/config.json` automatically, or run `foryou setup --import-ghost`.
+
+### AI agent / scripted (non-interactive JSON)
+
+```sh
+# 1. Install and inspect status, decision options, and optional app catalog:
+bash install.sh --non-interactive --status --json
+
+# 2. Preview exact batched install + auth commands without mutating anything:
+foryou setup --decision google --apps gmail,whatsapp,github --plan --json
+
+# 3. Apply non-interactive steps (or `--decision local`, `--apps ready`, `--no-reminders`):
+foryou setup --decision local --apps ready --yes --json
+```
+
+`foryou setup --status --json` is self-describing (`decision.options`, per-app `installCommand` / `terminalInstallCommand` / `authCommand` / `terminalAuthCommand`, `localFiles`, `agentGuide`, and `recommendedNextSteps`) and never blocks on stdin in non-interactive mode.
 
 ## Updating the local decision model
 
@@ -39,7 +55,7 @@ Copy or symlink `plugin/` into `~/.config/omarchy/plugins/ferdousbhai.foryou` an
   foryou setup --update-decision
   foryou setup --rollback-decision
   ```
-- **Install a custom GGUF** (from retraining on your overrides and/or the latest Google decision model):
+- **Install a custom GGUF** (from retraining on your overrides and/or Gemini Decision 2 labels):
   ```sh
   foryou decide audit --teacher --export ~/.local/state/foryou/feedback.jsonl
   # Rebuild dataset + fine-tune (see training/README.md), then install:
@@ -50,5 +66,5 @@ Copy or symlink `plugin/` into `~/.config/omarchy/plugins/ferdousbhai.foryou` an
 
 - `foryoud` binds `127.0.0.1` only (`7719` by default) and refuses browser cross-origin requests.
 - Every `/api/*` request requires the mode-`0600` bearer token at `$XDG_STATE_HOME/foryou/api-token`.
-- Never scans `~/Documents/Notes/` (only `~/Documents/Reminders/*.md`).
-- Never silently falls back from local to cloud decision models.
+- Never scans `~/Documents/Notes/` (only optional `~/Documents/Reminders/*.md`, toggleable via `forYou.reminders` / `--no-reminders`).
+- Never silently falls back from local to cloud decision models — cloud `google/gemini-decision-2` is always an explicit choice.

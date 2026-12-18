@@ -2,7 +2,7 @@
 //! (`libcurl` TLS + plain loopback TCP).
 //!
 //! Supports:
-//! - Direct Google `google/gemini-decision-1` (`POST <base>/decisions`)
+//! - Direct Google `google/gemini-decision-2` (default) and other `google/gemini-decision-*` models (`POST <base>/decisions`)
 //! - Local `llama.cpp` native decision models (`POST <root>/v1/systemone`,
 //!   models whose `/v1/models` `output_modalities` includes `"decisions"`)
 use crate::abort::Abort;
@@ -22,10 +22,11 @@ use std::time::{Duration, Instant};
 const DEFAULT_GOOGLE_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_LLAMA_BASE_URL: &str = "http://127.0.0.1:9931";
 const DEFAULT_LLAMA_DECISION_BASE_URL: &str = "http://127.0.0.1:9932";
-const GOOGLE_MODEL_ID: &str = "gemini-decision-1";
-const GOOGLE_MODEL_NAME: &str = "Gemini Decision 1";
+pub const GOOGLE_MODEL_ID: &str = "gemini-decision-2";
+pub const GOOGLE_MODEL_SPEC: &str = "google/gemini-decision-2";
+const GOOGLE_MODEL_NAME: &str = "Gemini Decision 2";
 const GOOGLE_CONTEXT_WINDOW: u64 = 262_144;
-/// Input pricing in USD per 1M tokens for `google/gemini-decision-1`.
+/// Input pricing in USD per 1M tokens for `google/gemini-decision-2`.
 const GOOGLE_INPUT_COST_PER_M: f64 = 0.10;
 const LLAMA_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 const LOCAL_PROBE_TTL: Duration = Duration::from_secs(5);
@@ -324,7 +325,21 @@ pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
     discover_llama_models_at(&root, key.as_deref()).into_iter().filter(|m| m.chat_capable).collect()
 }
 
-/// List reachable local native `llama.cpp` decision models plus `google/gemini-decision-1` (when a Google key is configured).
+/// Parse a `google/gemini-decision-*` spec into its bare Google API model ID.
+pub fn parse_google_decision_model(spec: &str) -> Option<&str> {
+    let model_id = spec.strip_prefix("google/")?;
+    let ver = model_id.strip_prefix("gemini-decision-")?;
+    (!ver.is_empty() && ver.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))).then_some(model_id)
+}
+
+fn google_model_display_name(model_id: &str) -> String {
+    if model_id == GOOGLE_MODEL_ID {
+        return GOOGLE_MODEL_NAME.to_string();
+    }
+    if let Some(ver) = model_id.strip_prefix("gemini-decision-") { format!("Gemini Decision {ver}") } else { model_id.to_string() }
+}
+
+/// List reachable local native `llama.cpp` decision models plus `google/gemini-decision-2` (when a Google key is configured).
 pub fn list_decision_models(env: &Env, home: &Path, search: &[String]) -> Vec<ListedDecisionModel> {
     let mut combined: Vec<ListedDecisionModel> = discover_llama_decision_models(env)
         .into_iter()
@@ -474,17 +489,19 @@ fn parse_google_usage(raw: Option<&Value>) -> Usage {
     Usage { input, cache_read, cache_write: 0, output, cost }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn classify_google_item(
     conn: &mut KeepAlive,
     parsed_url: &ParsedUrl,
     api_key: &str,
+    model_id: &str,
     item: &DecisionItem,
     questions: &Map<String, Value>,
     wire_questions: &Map<String, Value>,
     abort: &Abort,
 ) -> (Value, Usage) {
     let payload = json!({
-        "model": GOOGLE_MODEL_ID,
+        "model": model_id,
         "input": google_wire_input(item),
         "questions": wire_questions,
     });
@@ -676,11 +693,11 @@ impl DecisionClient {
                     chosen: Some(spec),
                 });
             }
-            if spec == format!("google/{GOOGLE_MODEL_ID}") {
+            if let Some(model_id) = parse_google_decision_model(&spec) {
                 return Some(Answering {
                     cloud: true,
                     runtime: None,
-                    name: Some(GOOGLE_MODEL_NAME.to_string()),
+                    name: Some(google_model_display_name(model_id)),
                     context: Some(GOOGLE_CONTEXT_WINDOW),
                     tier: None,
                     chosen: Some(spec),
@@ -721,8 +738,8 @@ impl DecisionClient {
                 let roots: Vec<String> = llama_decision_targets(&self.env).into_iter().map(|(root, _)| root).collect();
                 return Err(format!("Local llama.cpp decision model \"{spec}\" is not reachable at {}. {DECISION_WAY_OUT}", roots.join(", ")));
             }
-            if spec == format!("google/{GOOGLE_MODEL_ID}") {
-                return self.run_google(request, abort);
+            if let Some(model_id) = parse_google_decision_model(&spec) {
+                return self.run_google(model_id, request, abort);
             }
             return Err(format!(
                 "Unsupported decision model \"{spec}\". Use `google/{GOOGLE_MODEL_ID}`, `llama.cpp/<model>`, or `local`. {DECISION_WAY_OUT}"
@@ -740,9 +757,11 @@ impl DecisionClient {
         self.run_llama(&picked, request, abort)
     }
 
-    fn run_google(&self, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
+    fn run_google(&self, model_id: &str, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let api_key = resolve_google_api_key(&self.env, &self.home).ok_or_else(|| {
-            format!("No Google API key configured for google/{GOOGLE_MODEL_ID}: set GEMINI_API_KEY or write ~/.config/foryou/gemini-api-key. {DECISION_WAY_OUT}")
+            format!(
+                "No Google API key configured for google/{model_id}: set GEMINI_API_KEY or write ~/.config/foryou/gemini-api-key. {DECISION_WAY_OUT}"
+            )
         })?;
         let base = google_base_url(&self.env);
         let parsed = ParsedUrl::parse(&base)?;
@@ -770,6 +789,7 @@ impl DecisionClient {
                             &mut conn,
                             parsed_ref,
                             api_key_ref,
+                            model_id,
                             &request.items[idx],
                             &request.questions,
                             wire_questions_ref,
@@ -797,7 +817,7 @@ impl DecisionClient {
             total.cost += u.cost;
             results.push(val);
         }
-        Ok(DecisionResponse { model: format!("google/{GOOGLE_MODEL_ID}"), cloud: true, results, usage: total })
+        Ok(DecisionResponse { model: format!("google/{model_id}"), cloud: true, results, usage: total })
     }
 
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
@@ -867,7 +887,7 @@ mod tests {
                 return resp.json(503, &json!({ "error": { "message": "temporary overload" } }));
             }
             let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
-            assert_eq!(body["model"], "gemini-decision-1");
+            assert!(matches!(body["model"].as_str(), Some("gemini-decision-2" | "gemini-decision-1")));
             assert_eq!(body["questions"]["keep"]["type"], "noul");
             assert_eq!(body["questions"]["keep"]["criteria"]["true_description"], "Important");
             resp.json(
@@ -888,7 +908,8 @@ mod tests {
             ("GEMINI_API_KEY".into(), "test-google-key".into()),
             ("GOOGLE_DECISIONS_BASE_URL".into(), format!("http://{}/v1beta", server.address)),
         ]);
-        let client = DecisionClient::new(env, scratch.0.clone(), Some("google/gemini-decision-1".into()));
+        let client = DecisionClient::new(env.clone(), scratch.0.clone(), Some("google/gemini-decision-2".into()));
+        assert_eq!(client.deciding().unwrap().name.as_deref(), Some("Gemini Decision 2"));
         let req = DecisionRequest {
             items: vec![
                 DecisionItem { state: json!({ "subject": "Urgent" }), images: Vec::new() },
@@ -899,7 +920,7 @@ mod tests {
         };
         let res = client.decide(&req, &Abort::new()).unwrap();
         assert!(res.cloud);
-        assert_eq!(res.model, "google/gemini-decision-1");
+        assert_eq!(res.model, "google/gemini-decision-2");
         assert_eq!(res.results.len(), 2);
         assert!(res.results.iter().all(|r| r["ok"] == true));
         assert_eq!(res.results[0]["answers"]["keep"]["probability"], 0.91);
@@ -908,6 +929,10 @@ mod tests {
         assert_eq!(res.usage.cache_read, 200);
         assert!((res.usage.cost - 0.0001).abs() < 1e-9);
         assert!(hits.load(Ordering::SeqCst) >= 3);
+        // Legacy explicit pin to google/gemini-decision-1 continues to work.
+        let v1 = DecisionClient::new(env, scratch.0.clone(), Some("google/gemini-decision-1".into()));
+        assert_eq!(v1.deciding().unwrap().name.as_deref(), Some("Gemini Decision 1"));
+        assert_eq!(v1.decide(&req, &Abort::new()).unwrap().model, "google/gemini-decision-1");
         server.close();
     }
 

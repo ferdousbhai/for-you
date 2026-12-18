@@ -25,6 +25,8 @@ pub const DECISION_MODEL_SUMS_URL: &str = "https://huggingface.co/ferdous/ghost-
 pub const DECISION_MODEL_SHA256: &str = "6e2c60cef360dd57560a33faa12e319e42b03a279a7544f4af704de829208d53";
 pub const DECISION_MODEL_SIZE: &str = "774 MiB";
 pub const DECISION_DEFAULT_PORT: u16 = 9932;
+pub const GOOGLE_AI_STUDIO_KEY_URL: &str = "https://aistudio.google.com/apikey";
+pub const GWSCLI_OAUTH_URL: &str = "https://console.cloud.google.com/auth/overview/personal?apis=ws,wsmcp,tasksmcp&clientType=desktop&isAgent=true";
 
 const LLAMA_RELEASE: &str = "b13171";
 const LLAMA_ARM64_URL: &str = "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-ubuntu-arm64.tar.gz";
@@ -56,7 +58,7 @@ impl InstallKind {
     }
 }
 
-/// One optional companion app integration supported by `ghost setup`.
+/// One optional companion app integration supported by `foryou setup`.
 #[derive(Clone, Copy, Debug)]
 pub struct AppSpec {
     pub id: &'static str,
@@ -68,6 +70,7 @@ pub struct AppSpec {
     pub install: InstallKind,
     pub auth_hint: &'static str,
     pub auth_argv: &'static [&'static str],
+    pub oauth_url: Option<&'static str>,
     pub event_names: &'static [&'static str],
     pub source_names: &'static [&'static str],
 }
@@ -83,6 +86,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::MessagesPkg("wacli"),
         auth_hint: "wacli auth && systemctl --user enable --now wacli-sync",
         auth_argv: &["wacli", "auth"],
+        oauth_url: None,
         event_names: &["whatsapp"],
         source_names: &[],
     },
@@ -96,6 +100,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::MessagesPkg("tgcli"),
         auth_hint: "tgcli auth && systemctl --user enable --now tgcli-sync",
         auth_argv: &["tgcli", "auth"],
+        oauth_url: None,
         event_names: &["telegram"],
         source_names: &[],
     },
@@ -109,6 +114,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::MessagesPkg("sigcli"),
         auth_hint: "sigcli auth && systemctl --user enable --now sigcli-sync",
         auth_argv: &["sigcli", "auth"],
+        oauth_url: None,
         event_names: &["signal"],
         source_names: &[],
     },
@@ -117,11 +123,12 @@ pub const APPS: &[AppSpec] = &[
         group: "mail",
         label: "iCloud (Mail, Calendar, Reminders, Notes)",
         cli: "icloud",
-        aliases: &["apple"],
+        aliases: &["apple", "notes"],
         sync_service: None,
         install: InstallKind::IcloudCore,
         auth_hint: "icloud auth login",
         auth_argv: &["icloud", "auth", "login"],
+        oauth_url: None,
         event_names: &["icloud-mail", "icloud-calendar", "icloud-reminders"],
         source_names: &["icloud-mail", "icloud-cal"],
     },
@@ -135,6 +142,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::Gwscli,
         auth_hint: "gwscli auth setup --oauth_client_file=<client.json> && gwscli auth login gmail calendar",
         auth_argv: &[],
+        oauth_url: Some(GWSCLI_OAUTH_URL),
         event_names: &[],
         source_names: &["gmail", "gcal"],
     },
@@ -148,6 +156,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::OmarchyPkg("hey-cli"),
         auth_hint: "hey auth login",
         auth_argv: &["hey", "auth", "login"],
+        oauth_url: None,
         event_names: &["hey"],
         source_names: &["hey"],
     },
@@ -161,6 +170,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::Cloudmail,
         auth_hint: "cloudmail init",
         auth_argv: &["cloudmail", "init"],
+        oauth_url: None,
         event_names: &["cloudmail"],
         source_names: &["cloudmail"],
     },
@@ -174,6 +184,7 @@ pub const APPS: &[AppSpec] = &[
         install: InstallKind::OmarchyPkg("github-cli"),
         auth_hint: "gh auth login",
         auth_argv: &["gh", "auth", "login"],
+        oauth_url: None,
         event_names: &[],
         source_names: &["github", "github-prs"],
     },
@@ -424,22 +435,114 @@ pub struct AppStatus {
     pub detail: String,
 }
 
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Wrap an interactive shell command in Omarchy's floating terminal launcher when available,
+/// so AI agents can launch sudo/QR/OAuth sign-in flows cleanly without ever reading secrets.
+pub fn wrap_terminal_command(command: &str, env: &Env) -> String {
+    if which("omarchy-launch-floating-terminal-with-presentation", env).is_some() {
+        format!("omarchy-launch-floating-terminal-with-presentation {}", shell_single_quote(command))
+    } else {
+        command.to_string()
+    }
+}
+
+/// Best-effort open a URL in the user's browser (interactive human wizard helper only).
+pub fn open_url_in_browser(url: &str, env: &Env) -> bool {
+    let launcher = which("omarchy-launch-browser", env).or_else(|| which("xdg-open", env));
+    let Some(bin) = launcher else { return false };
+    Command::new(bin).arg(url).env_clear().envs(env.iter()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Find the newest downloaded Google OAuth Desktop client JSON in `~/Downloads/` (`client_secret*.json`).
+pub fn find_latest_google_oauth_client(home: &Path) -> Option<PathBuf> {
+    let downloads = home.join("Downloads");
+    let entries = std::fs::read_dir(downloads).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !(name.starts_with("client_secret") && name.ends_with(".json")) || !path.is_file() {
+            continue;
+        }
+        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Inspect built-in local Markdown directories (`~/Documents/Reminders` and `~/Documents/Notes`).
+pub fn probe_local_files(env: &Env, home: &Path) -> Value {
+    let docs = crate::xdg::documents_dir(env, home);
+    let reminders_dir = docs.join("Reminders");
+    let notes_dir = docs.join("Notes");
+    let fy_cfg = config::read_for_you_config(&config::config_path(env, home)).unwrap_or_default();
+    let reminder_files = std::fs::read_dir(&reminders_dir)
+        .ok()
+        .map(|entries| entries.flatten().filter(|e| e.path().is_file() && e.path().extension().and_then(|x| x.to_str()) == Some("md")).count())
+        .unwrap_or(0);
+    json!({
+        "reminders": {
+            "optional": true,
+            "path": reminders_dir.display().to_string(),
+            "exists": reminders_dir.is_dir(),
+            "fileCount": reminder_files,
+            "enabled": fy_cfg.reminders,
+            "toggleHint": "Pass --no-reminders or --reminders to `foryou setup` (stored at forYou.reminders in config.json).",
+        },
+        "notes": {
+            "optional": true,
+            "path": notes_dir.display().to_string(),
+            "exists": notes_dir.is_dir(),
+            "autoScanned": false,
+            "note": "Notes/ is never auto-scanned or indexed for privacy; optional iCloud Notes sync is included if you enable the `icloud` app.",
+        }
+    })
+}
+
+/// Inspect whether the Omarchy bar plugin and universal agent skill are installed.
+pub fn probe_integrations(env: &Env, home: &Path) -> Value {
+    let plugin_dir = base_dir(env, Base::Config, home).join("omarchy/plugins/ferdousbhai.foryou");
+    let skill_path = home.join(".agents/skills/foryou/SKILL.md");
+    json!({
+        "barPlugin": {
+            "installed": plugin_dir.join("manifest.json").is_file(),
+            "path": plugin_dir.display().to_string(),
+        },
+        "agentSkill": {
+            "installed": skill_path.is_file(),
+            "path": skill_path.display().to_string(),
+            "installCommand": "foryou skill install",
+        }
+    })
+}
+
 impl AppStatus {
-    pub fn to_json(&self) -> Value {
+    pub fn to_json(&self, env: &Env) -> Value {
         let one = build_install_plan(&[self.spec]);
         json!({
             "id": self.spec.id,
             "group": self.spec.group,
             "label": self.spec.label,
             "cli": self.spec.cli,
+            "optional": true,
             "installed": self.installed,
             "authenticated": self.authenticated,
             "syncRunning": self.sync_running,
             "configured": self.configured,
             "detail": self.detail,
             "installCommand": one.command,
+            "terminalInstallCommand": one.command.as_deref().map(|c| wrap_terminal_command(c, env)),
             "needsSudo": self.spec.install.needs_sudo(),
             "authCommand": self.spec.auth_hint,
+            "terminalAuthCommand": wrap_terminal_command(self.spec.auth_hint, env),
+            "oauthUrl": self.spec.oauth_url,
+            "authInteractive": true,
         })
     }
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnostic A/B probe of google/gemini-decision-1 (v1beta/decisions) on our 100 held-out cases:
+"""Diagnostic A/B probe of google/gemini-decision-2 (v1beta/decisions) on our 100 held-out cases:
   Run A: original for_you.rs wording (`keep`, `safety_risk`, etc.)
   Run B: audited/clarified wording (`needs_attention`, `loss_risk`, clean dismiss/archive split, etc.)
 """
@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ghost_decision_eval as ev
 
 GOOGLE_URL = os.environ.get("GOOGLE_DECISIONS_URL", "https://generativelanguage.googleapis.com/v1beta/decisions")
-DEFAULT_TEACHER_MODEL = os.environ.get("GOOGLE_DECISION_MODEL", "gemini-decision-1")
+DEFAULT_TEACHER_MODEL = os.environ.get("GOOGLE_DECISION_MODEL", "gemini-decision-2")
 
 AUDITED_AMBIENT_QUESTIONS = {
     "needs_attention": {

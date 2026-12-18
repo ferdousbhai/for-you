@@ -168,6 +168,7 @@ impl ForYouHost {
             "forYou": {
                 "autoReviewAt": fy.auto_review_at,
                 "autoReviewCooldownHours": fy.auto_review_cooldown.as_secs() / 3600,
+                "reminders": fy.reminders,
             }
         })
     }
@@ -228,6 +229,7 @@ impl ForYouHost {
     fn refresh_cached(&self, abort: &Abort) -> Snapshot {
         let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
         let sources = config::read_sources(&self.inner.config_path).unwrap_or_default();
+        let fy = config::read_for_you_config(&self.inner.config_path).unwrap_or_default();
         let docs = self.documents_dir();
         let ctx = RefreshContext {
             documents: &docs,
@@ -237,7 +239,7 @@ impl ForYouHost {
             owner_home: &self.inner.owner_home,
             has_decision_model: self.deciding().is_some(),
         };
-        let (snapshot, err) = self.inner.for_you.refresh(&ctx, &|req, a| self.decide_internal(req, a), abort);
+        let (snapshot, err) = self.inner.for_you.refresh_with_reminders(&ctx, fy.reminders, &|req, a| self.decide_internal(req, a), abort);
         if let Some(error) = err {
             self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
         }
@@ -390,9 +392,11 @@ impl ForYouHost {
         }
         let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
         let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+        let fy = config::read_for_you_config(&self.inner.config_path).unwrap_or_default();
         let curated = self.inner.for_you.select_for_turn(
             prompt,
             &self.documents_dir(),
+            fy.reminders,
             &taken_inbox,
             &remaining_inbox,
             self.deciding().is_some(),

@@ -58,7 +58,7 @@ fn latest_versions(models: &[(String, String)]) -> Vec<(String, String)> {
 }
 
 /// Default cloud teacher model used by `ghost decide audit --teacher`.
-const DEFAULT_TEACHER_MODEL: &str = "google/gemini-decision-1";
+const DEFAULT_TEACHER_MODEL: &str = "google/gemini-decision-2";
 /// Default stratified sample size for `--teacher`.
 const DEFAULT_AUDIT_SAMPLE: usize = 40;
 
@@ -106,9 +106,7 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
             format!("{shown} classifies decisions, a cloud model: data sent to `foryou decide` leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!(
-                "No decision model on {place}: run `foryou setup` to install the local decision model (default) or configure `google/gemini-decision-1`."
-            )
+            format!("No decision model on {place}: run `foryou setup` to install the local decision model or use cloud `google/gemini-decision-2`.")
         }
         (_, name) => {
             let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A decision model");
@@ -139,7 +137,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Run `foryou setup` to install the local decision model (default, port 9932), or set `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for `google/gemini-decision-1`.\n".to_string(),
+                human: "No decision models found. Run `foryou setup` to install the local decision model (port 9932), or set `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
                 quiet: String::new(),
             };
         }

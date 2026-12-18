@@ -260,10 +260,23 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "setup",
-            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--disconnect <list>] [--import-ghost] [--model-file <gguf>] [--update-decision] [--rollback-decision] [--yes] [--json] [-q]",
-            "Guided or one-command setup for the local 0.8B decision model (or Google API), model updates/rollback, and app integrations.",
+            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--model-file <gguf>] [--update-decision] [--rollback-decision] [--yes] [--json] [-q]",
+            "Guided or one-command setup for the decision model (local 0.8B or cloud Gemini Decision 2), optional app CLIs, and local reminders.",
             "foryou setup --apps whatsapp,icloud,github --decision local --yes",
-            &["status", "plan", "yes", "force", "no-install", "no-auth", "remove-decision", "import-ghost", "update-decision", "rollback-decision"],
+            &[
+                "status",
+                "plan",
+                "yes",
+                "force",
+                "no-install",
+                "no-auth",
+                "reminders",
+                "no-reminders",
+                "remove-decision",
+                "import-ghost",
+                "update-decision",
+                "rollback-decision",
+            ],
             &["decision", "apps", "disconnect", "gemini-key-file", "model-file"],
             setup::setup_command,
         ),
@@ -490,7 +503,78 @@ mod tests {
         let skill_file = dir.join(".agents/skills/foryou/SKILL.md");
         let body = std::fs::read_to_string(&skill_file).unwrap();
         assert!(body.contains("name: foryou"));
+        assert!(body.contains("google/gemini-decision-2"));
         assert!(body.contains("foryou decide"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn setup_status_plan_and_reminders_toggle_work_for_agents_with_gemini_decision_2() {
+        let dir = std::env::temp_dir().join(format!("foryou-setup-cli-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("Documents/Reminders")).unwrap();
+        std::fs::create_dir_all(dir.join("empty-bin")).unwrap();
+        let env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), dir.join("empty-bin").to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("FORYOUD_PORT".into(), "1".into()),
+        ]);
+
+        let run_cli = |args: &[&str]| -> (i32, Value, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env: &env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                stderr_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            let out_str = String::from_utf8(stdout).unwrap();
+            let err_str = String::from_utf8(stderr).unwrap();
+            let parsed = serde_json::from_str(&out_str).unwrap_or(Value::String(out_str));
+            (code, parsed, err_str)
+        };
+
+        // 1. Self-describing agent status advertises both local 0.8B and cloud Gemini Decision 2 + all optional apps.
+        let (code, status, err) = run_cli(&["setup", "--status", "--json"]);
+        assert_eq!(code, EXIT_SUCCESS, "stderr: {err}");
+        let options = status["decision"]["options"].as_array().unwrap();
+        assert!(options.iter().any(|o| o["id"] == "local"));
+        assert!(options.iter().any(|o| o["id"] == "google" && o["model"] == "google/gemini-decision-2"));
+        let apps = status["apps"].as_array().unwrap();
+        assert!(apps.len() >= 8);
+        assert!(apps.iter().all(|a| a["optional"] == Value::Bool(true)));
+        assert!(apps.iter().any(|a| a["id"] == "gmail" && a["oauthUrl"].as_str().is_some()));
+        assert_eq!(status["localFiles"]["reminders"]["enabled"], Value::Bool(true));
+        assert_eq!(status["localFiles"]["notes"]["autoScanned"], Value::Bool(false));
+        assert!(!status["agentGuide"].as_array().unwrap().is_empty());
+
+        // 2. Plan mode selects google/gemini-decision-2 + batched selective install for gmail & whatsapp.
+        let (code_p, plan, err_p) = run_cli(&["setup", "--decision", "google", "--apps", "gmail,whatsapp", "--no-reminders", "--plan", "--json"]);
+        assert_eq!(code_p, EXIT_SUCCESS, "stderr: {err_p}");
+        assert_eq!(plan["decisionModel"], "google/gemini-decision-2");
+        assert_eq!(plan["remindersEnabled"], Value::Bool(false));
+        let cmd = plan["oneCommandInstall"].as_str().unwrap();
+        assert!(cmd.contains("wacli") && cmd.contains("workspace-cli") && !cmd.contains("tgcli"));
+
+        // 3. Non-interactive `--no-reminders --apps none --decision none --yes --json` persists reminders=false cleanly.
+        let (code_y, res, err_y) = run_cli(&["setup", "--decision", "none", "--apps", "none", "--no-reminders", "--yes", "--json"]);
+        assert_eq!(code_y, EXIT_SUCCESS, "stderr: {err_y}");
+        assert_eq!(res["remindersEnabled"], Value::Bool(false));
+        assert!(!crate::config::read_for_you_config(&crate::config::config_path(&env, &dir)).unwrap().reminders);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

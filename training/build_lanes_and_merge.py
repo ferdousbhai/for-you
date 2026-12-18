@@ -332,7 +332,7 @@ def main():
     ap.add_argument("--val-frac", type=float, default=0.10)
     ap.add_argument("--v1-dir", type=Path, default=V1_DIR)
     ap.add_argument("--out-dir", type=Path, default=V3_DIR)
-    ap.add_argument("--teacher-model", default=pg.DEFAULT_TEACHER_MODEL, help="Google decision model ID (e.g. gemini-decision-1)")
+    ap.add_argument("--teacher-model", default=pg.DEFAULT_TEACHER_MODEL, help="Google decision model ID (e.g. gemini-decision-2)")
     ap.add_argument("--no-cache", action="store_true", help="Ignore cached teacher labels and re-query the teacher model")
     args = ap.parse_args()
 

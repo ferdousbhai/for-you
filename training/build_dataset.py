@@ -5,7 +5,7 @@ Pipeline:
   1. Load & validate all 7 Neon-authored clean shards in `raw_shards/`.
   2. Deduplicate + enforce strict ZERO overlap (exact + 5-gram Jaccard) against ALL 140 held-out cases
      (100 in ghost_decision_eval.py + 40 in ghost_triage_eval.py).
-  3. Distill exact calibrated soft probability distributions from `google/gemini-decision-1`
+  3. Distill exact calibrated soft probability distributions from `google/gemini-decision-2`
      (`v1beta/decisions`) on ALL clean Ghost ambient & relevance items using our verified 60/60
      audited prompt (with resumable SHA256 cache).
   4. Run automated Teacher Safety & Logic Audit: flag any teacher target violating hard invariants
@@ -669,7 +669,7 @@ def main():
     ap.add_argument("--val-frac", type=float, default=0.10)
     ap.add_argument("--shards-dir", type=Path, default=SHARD_DIR)
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
-    ap.add_argument("--teacher-model", default=pg.DEFAULT_TEACHER_MODEL, help="Google decision model ID (e.g. gemini-decision-1)")
+    ap.add_argument("--teacher-model", default=pg.DEFAULT_TEACHER_MODEL, help="Google decision model ID (e.g. gemini-decision-2)")
     ap.add_argument("--no-cache", action="store_true", help="Ignore cached teacher labels and re-query the teacher model")
     ap.add_argument("--extra-shard", action="append", default=[], help="Extra JSONL shard from `foryou decide audit --export` (repeatable)")
     ap.add_argument("--override-weight", type=int, default=2, help="Epoch repeat weight for owner_override rows during training")

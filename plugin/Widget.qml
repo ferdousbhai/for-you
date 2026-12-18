@@ -1,7 +1,8 @@
 // For you in the bar: neutral inbox glyph at rest, with a corner urgent red dot
-// whenever curated items wait. for-youd writes one small state file in
-// $XDG_RUNTIME_DIR/for-you/state.json whenever state changes and every 30s;
-// this widget watches that file with zero polling.
+// whenever curated items wait. for-youd writes $XDG_RUNTIME_DIR/for-you/state.json
+// (liveness + counts) and $XDG_RUNTIME_DIR/for-you/feed.json (top curated items +
+// recent actions, updated only when feed/actions change); this widget watches both
+// via FileView for 0 ms hover/click open and zero read subprocesses.
 //
 // Hover previews curated items when items wait; left click toggles the pinned
 // For you card; right click opens the settings view (decision model switcher,
@@ -28,6 +29,8 @@ BarWidget {
   property var said: ({})
   property bool fresh: false
   property string lastStateBody: ""
+  property bool feedLive: false
+  property string lastFeedBody: ""
 
   function clipped(value, length) {
     return typeof value === "string" ? value.slice(0, length) : ""
@@ -76,13 +79,37 @@ BarWidget {
       root.lastStateBody = body
       root.said = parsed
       root.fresh = nextFresh
-      if (!nextFresh) root.lastForYouAtMs = 0
+      if (!nextFresh) {
+        root.lastForYouAtMs = 0
+        root.feedLive = false
+        root.lastFeedBody = ""
+      } else if (!root.feedLive) {
+        feedView.reload()
+      }
     }
     if (nextFresh) {
       old.interval = Math.max(1000, Math.ceil(left * 1000))
       old.restart()
     } else {
       old.stop()
+    }
+  }
+
+  function readFeed(text) {
+    var raw = String(text || "")
+    if (raw.trim() === "") {
+      root.feedLive = false
+      root.lastFeedBody = ""
+      return
+    }
+    if (root.feedLive && raw === root.lastFeedBody) return
+    if (root.parseForYou(raw)) {
+      root.lastFeedBody = raw
+      root.feedLive = true
+      root.lastForYouAtMs = Date.now()
+    } else {
+      root.feedLive = false
+      root.lastFeedBody = ""
     }
   }
 
@@ -95,6 +122,15 @@ BarWidget {
     onLoadFailed: root.read("")
     onFileChanged: reload()
   }
+  FileView {
+    id: feedView
+    path: root.folder !== "" ? root.folder + "/feed.json" : ""
+    watchChanges: root.folder !== ""
+    printErrors: false
+    onLoaded: root.readFeed(feedView.text())
+    onLoadFailed: root.readFeed("")
+    onFileChanged: reload()
+  }
   Timer {
     id: old
     onTriggered: view.reload()
@@ -102,7 +138,10 @@ BarWidget {
   Process {
     running: root.folder !== ""
     command: ["mkdir", "-p", "-m", "700", "--", root.folder]
-    onExited: view.reload()
+    onExited: {
+      view.reload()
+      feedView.reload()
+    }
   }
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
@@ -123,6 +162,7 @@ BarWidget {
   property double lastForYouAtMs: 0
   function loadForYou(force) {
     if (!fresh || loadingForYou.running) return
+    if (feedLive && !force) return
     if (!force && lastForYouAtMs > 0 && (Date.now() - lastForYouAtMs) < 1000) return
     loadingForYou.running = true
   }
@@ -132,7 +172,7 @@ BarWidget {
 
   onPopupOpenChanged: {
     if (popupOpen && fresh) {
-      if (!settingsOpen) loadForYou(false)
+      if (!settingsOpen && !feedLive) loadForYou(false)
     } else if (!popupOpen) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
@@ -170,7 +210,7 @@ BarWidget {
       hoverCloseTimer.stop()
       if (!root.popupOpen && root.hasHoverContent) {
         if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
-        root.loadForYou(false)
+        if (!root.feedLive) root.loadForYou(false)
         hoverOpenTimer.restart()
       }
     } else {
@@ -258,9 +298,11 @@ BarWidget {
     var kept = [], logged = [], all = 0
     try {
       var parsed = JSON.parse(String(text))
+      if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) return false
       var items = parsed.items
-      all = Array.isArray(items) ? items.length : 0
-      for (var i = 0; i < all && kept.length < 12; i++) {
+      var rawTotal = Number(parsed.total)
+      all = isFinite(rawTotal) && rawTotal >= items.length ? Math.floor(rawTotal) : items.length
+      for (var i = 0; i < items.length && kept.length < 12; i++) {
         var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
         var id = root.clipped(entry.id, 200)
         if (id === "") continue
@@ -297,24 +339,27 @@ BarWidget {
           canUndo: act.canUndo === true
         })
       }
-    } catch (e) { kept = []; logged = []; all = 0 }
+    } catch (e) { return false }
     root.forYouItems = kept
     root.forYouActions = logged
     root.forYouMore = Math.max(0, all - kept.length)
     if (root.popupOpen && root.hoverPreview && kept.length === 0 && logged.length === 0) {
       root.close()
     }
+    return true
   }
 
   onForYouCountChanged: {
     if (forYouCount === 0) {
-      forYouItems = []
-      forYouMore = 0
+      if (!feedLive) {
+        forYouItems = []
+        forYouMore = 0
+      }
       if (popupOpen && !settingsOpen && !updatingItem.running && itemQueue.length === 0) {
         if (hoverPreview && forYouActions.length === 0) close()
-        else loadingForYou.running = true
+        else if (!feedLive) loadingForYou.running = true
       }
-    } else if (popupOpen && !settingsOpen) {
+    } else if (popupOpen && !settingsOpen && !feedLive) {
       loadingForYou.running = true
     }
   }
@@ -365,9 +410,12 @@ BarWidget {
     }
     onExited: function(code) {
       updatingItem.failed = code !== 0
-      if (code !== 0) root.forYouError = updatingItem.lastErr || ("Action failed (exit " + code + ")")
+      if (code !== 0) {
+        root.forYouError = updatingItem.lastErr || ("Action failed (exit " + code + ")")
+        if (root.feedLive && root.lastFeedBody !== "") root.parseForYou(root.lastFeedBody)
+      }
       if (root.itemQueue.length > 0) root.drainItemQueue()
-      else if (root.popupOpen) loadingForYou.running = true
+      else if (root.popupOpen && !root.feedLive) loadingForYou.running = true
     }
   }
   function drainItemQueue() {
@@ -409,7 +457,7 @@ BarWidget {
       actingForYou.failed = code !== 0
       if (code !== 0) root.forYouError = actingForYou.lastErr || ("Action failed (exit " + code + ")")
       else root.forYouError = ""
-      if (root.popupOpen) loadingForYou.running = true
+      if (root.popupOpen && !root.feedLive) loadingForYou.running = true
     }
   }
   function actForYou(id, action) {
@@ -437,7 +485,7 @@ BarWidget {
       undoingForYou.failed = code !== 0
       if (code !== 0) root.forYouError = undoingForYou.lastErr || ("Undo failed (exit " + code + ")")
       else root.forYouError = ""
-      if (root.popupOpen) loadingForYou.running = true
+      if (root.popupOpen && !root.feedLive) loadingForYou.running = true
     }
   }
   function undoForYou(actionId) {
@@ -464,7 +512,7 @@ BarWidget {
     onExited: function(code) {
       if (code !== 0) root.forYouError = handlingForYou.lastErr || ("Handle all failed (exit " + code + ")")
       else root.forYouError = ""
-      if (root.popupOpen) loadingForYou.running = true
+      if (root.popupOpen && !root.feedLive) loadingForYou.running = true
     }
   }
   function handleAllForYou() {
@@ -572,7 +620,7 @@ BarWidget {
           root.settingsOpen = false
           root.hoverPreview = false
           root.popupOpen = true
-          if (root.fresh) root.loadForYou(true)
+          if (root.fresh && !root.feedLive) root.loadForYou(true)
         }
       }
     }

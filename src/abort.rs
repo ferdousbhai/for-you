@@ -1,9 +1,42 @@
 //! One stop signal shared by everything a turn or a request started: a flag
 //! to poll, a wait that ends early, and callbacks that end what blocks (a
 //! process group, a socket).
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// Non-blocking Linux `eventfd` used to wake blocking `poll()` loops immediately without timers.
+pub(crate) struct WakeFd(OwnedFd);
+
+impl WakeFd {
+    pub(crate) fn new() -> io::Result<Self> {
+        // SAFETY: `eventfd` returns a fresh file descriptor or -1 on error.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid owned file descriptor just returned by `eventfd`.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+
+    pub(crate) fn wake(&self) {
+        let one: u64 = 1;
+        // SAFETY: `self.0` is an open eventfd and `one` points to 8 readable bytes.
+        let _ = unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), size_of::<u64>()) };
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut count: u64 = 0;
+        // SAFETY: `self.0` is an open non-blocking eventfd and `count` holds 8 writable bytes.
+        let _ = unsafe { libc::read(self.0.as_raw_fd(), (&raw mut count).cast(), size_of::<u64>()) };
+    }
+
+    pub(crate) fn as_raw_fd(&self) -> libc::c_int {
+        self.0.as_raw_fd()
+    }
+}
 
 type Callback = Box<dyn FnOnce() + Send>;
 
@@ -86,6 +119,14 @@ impl Abort {
         let linked = child.clone();
         let guard = self.on_abort(move || linked.abort());
         (child, guard)
+    }
+
+    /// An `eventfd` that becomes readable as soon as this signal aborts (or immediately if already aborted).
+    pub(crate) fn wake_fd(&self) -> io::Result<(Arc<WakeFd>, AbortGuard)> {
+        let wake = Arc::new(WakeFd::new()?);
+        let trigger = wake.clone();
+        let guard = self.on_abort(move || trigger.wake());
+        Ok((wake, guard))
     }
 
     /// Sleep up to `duration`; true when aborted before or during it.

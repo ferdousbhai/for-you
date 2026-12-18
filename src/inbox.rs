@@ -8,12 +8,12 @@
 //! What a line holds was written by other people. It is kept short, shown
 //! as data, and never run.
 use crate::abort::Abort;
+use crate::config::ConfigStore;
 use crate::env::Env;
 use crate::process::{ProcessOptions, run_process};
 use crate::text;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -41,8 +41,8 @@ const SINCE: &str = "{since}";
 const SETTLED: Duration = Duration::from_secs(60);
 /// Maximum bytes buffered for one incomplete watcher line before discarding it.
 const MAX_WATCHER_LINE: usize = 256 * 1024;
-/// How often the config file is looked at for a changed `events`.
-const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
+#[cfg(test)]
+const RELOAD: Duration = Duration::from_millis(100);
 
 /// One thing that arrived: where from, when, who sent it, and its first line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,47 +740,55 @@ pub struct Watchers {
     pub logger: crate::log::Logger,
 }
 
-/// Run the watchers that `events` in the config file at `config` names until `stop`, and follow that file: when
-/// it changes, the watchers of the sources it no longer names, or names with another command, are stopped, and
-/// those of the sources it newly names are started; the others run on. A file that does not read leaves them as
-/// they were. The file is looked at every `RELOAD`, and read only when its time or length changed.
+/// Run the watchers that `events` in the config file at `config` names until `stop`, and follow that file
+/// via an `inotify`-backed [`ConfigStore`] (zero idle polling): when it changes, the watchers of the sources
+/// it no longer names, or names with another command, are stopped, and those of the sources it newly names
+/// are started; the others run on. A file that does not read leaves them as they were.
 pub fn watch(watchers: Watchers, config: PathBuf, stop: Abort) -> std::thread::JoinHandle<()> {
+    let store = ConfigStore::watch(config, stop.clone());
+    watch_with_store(watchers, store, stop)
+}
+
+/// Run `events` watchers subscribed to a shared `inotify`-backed [`ConfigStore`] until `stop`.
+pub fn watch_with_store(watchers: Watchers, config: ConfigStore, stop: Abort) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut running: BTreeMap<String, (Vec<String>, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
-        let mut seen = None;
-        while !stop.is_aborted() {
-            let stamp = std::fs::metadata(&config).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len()));
-            if seen.as_ref() != Some(&stamp) {
-                seen = Some(stamp);
-                match crate::config::read_events(&config) {
-                    Ok(sources) => {
-                        running.retain(|source, (command, one, _)| {
-                            let kept = sources.get(source) == Some(command);
-                            if !kept {
-                                one.abort();
-                            }
-                            kept
-                        });
-                        for (source, command) in sources {
-                            if let std::collections::btree_map::Entry::Vacant(free) = running.entry(source) {
-                                let (one, guard) = stop.child();
-                                run_watcher(&watchers, free.key().clone(), command.clone(), one.clone());
-                                free.insert((command, one, guard));
-                            }
-                        }
-                        watchers.inbox.set_watching(!running.is_empty());
-                        if !stop.is_aborted() {
-                            watchers.logger.info("watching", json!({ "sources": running.keys().collect::<Vec<_>>() }));
-                        }
-                    }
-                    Err(error) => {
-                        if !stop.is_aborted() {
-                            watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error }));
-                        }
-                    }
+        let mut apply = |snap: crate::config::ConfigSnapshot| {
+            if let Some(error) = snap.error {
+                if !stop.is_aborted() {
+                    watchers.logger.error("events are invalid; the watchers run as they were", json!({ "error": error }));
+                }
+                return;
+            }
+            let sources = &snap.config.events;
+            running.retain(|source, (command, one, _)| {
+                let kept = sources.get(source) == Some(command);
+                if !kept {
+                    one.abort();
+                }
+                kept
+            });
+            for (source, command) in sources {
+                if let std::collections::btree_map::Entry::Vacant(free) = running.entry(source.clone()) {
+                    let (one, guard) = stop.child();
+                    run_watcher(&watchers, free.key().clone(), command.clone(), one.clone());
+                    free.insert((command.clone(), one, guard));
                 }
             }
-            stop.wait(RELOAD);
+            watchers.inbox.set_watching(!running.is_empty());
+            if !stop.is_aborted() {
+                watchers.logger.info("watching", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+            }
+        };
+
+        let initial = config.snapshot();
+        let mut seen_gen = initial.generation;
+        if !stop.is_aborted() {
+            apply(initial);
+        }
+        while let Some(next) = config.wait_update(seen_gen, &stop) {
+            seen_gen = next.generation;
+            apply(next);
         }
     })
 }

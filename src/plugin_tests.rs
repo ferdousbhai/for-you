@@ -37,4 +37,8 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
         assert!(!qml.contains("Text.RichText"), "{file} must never render RichText");
         assert!(!qml.contains("Text.StyledText"), "{file} must never render StyledText");
     }
+
+    let widget_qml = std::fs::read_to_string(dir.join("Widget.qml")).unwrap();
+    assert!(widget_qml.contains("/feed.json"), "Widget.qml must watch runtime feed.json for instant open");
+    assert!(widget_qml.contains("feedLive"), "Widget.qml must guard CLI fallback on feedLive");
 }

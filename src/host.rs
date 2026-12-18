@@ -1,46 +1,165 @@
 //! Core runtime coordinator for `for-youd`: owns `ForYou`, `Inbox`, `PollControl`,
-//! `DecisionClient`, background refresh scheduling, and `$XDG_RUNTIME_DIR/for-you/state.json`.
+//! `DecisionClient`, serialized refresh coalescing, and `$XDG_RUNTIME_DIR/for-you/{state,feed}.json`.
 use crate::abort::Abort;
 use crate::clock;
-use crate::config;
+use crate::config::ConfigStore;
 use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
-use crate::env::Env;
+use crate::env::{Env, WhichCache};
 use crate::error::{GhostError, Result};
-use crate::for_you::{ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, PostedItem, RefreshContext, Snapshot};
+use crate::for_you::{ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, OpenTarget, PostedItem, RefreshContext, Snapshot};
 use crate::inbox::Inbox;
 use crate::log::Logger;
 use crate::sources_poll::PollControl;
 use crate::turn::{Answering, model_json};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
+const MAX_FEED_ITEMS: usize = 12;
 
 #[derive(Default)]
 struct State {
     shutting_down: bool,
-    dirty: bool,
-    refreshing: bool,
+    debouncer_active: bool,
     inbox: Option<Arc<Inbox>>,
     poll_control: Option<PollControl>,
     decision_model: Option<String>,
 }
 
+#[derive(Default)]
+struct RefreshFlight {
+    in_flight: bool,
+    dirty_gen: u64,
+    started_dirty_gen: u64,
+    completed_dirty_gen: u64,
+    completed_passes: u64,
+    last_snapshot: Option<Snapshot>,
+}
+
+#[derive(Default)]
+struct RefreshCoalescer {
+    flight: Mutex<RefreshFlight>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct RuntimeFiles {
+    last_feed_json: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum FeedOpenTarget<'a> {
+    App { app: &'a str, id: &'a str },
+    Url { url: &'a str },
+    File { path: &'a str },
+}
+
+#[derive(Serialize)]
+struct FeedItem<'a> {
+    id: &'a str,
+    kind: &'a str,
+    source: &'a str,
+    from: &'a str,
+    title: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    due: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    open: Option<FeedOpenTarget<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    actions: &'a Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedAction<'a> {
+    id: &'a str,
+    item_id: &'a str,
+    source: &'a str,
+    action: &'a str,
+    title: &'a str,
+    confidence: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<&'a str>,
+    dry_run: bool,
+    undone: bool,
+    can_undo: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeedFile<'a> {
+    total: usize,
+    items: Vec<FeedItem<'a>>,
+    recent_actions: Vec<FeedAction<'a>>,
+}
+
+fn render_feed_json(snapshot: &Snapshot) -> String {
+    let items: Vec<FeedItem<'_>> = snapshot
+        .items
+        .iter()
+        .take(MAX_FEED_ITEMS)
+        .map(|item| FeedItem {
+            id: &item.id,
+            kind: &item.kind,
+            source: &item.source,
+            from: &item.from,
+            title: &item.title,
+            due: item.due.as_deref(),
+            open: item.open.as_ref().map(|open| match open {
+                OpenTarget::App { app, id } => FeedOpenTarget::App { app, id },
+                OpenTarget::Url(url) => FeedOpenTarget::Url { url },
+                OpenTarget::File(path) => FeedOpenTarget::File { path },
+            }),
+            actions: &item.actions,
+        })
+        .collect();
+    let recent_actions: Vec<FeedAction<'_>> = snapshot
+        .recent_actions
+        .iter()
+        .map(|act| FeedAction {
+            id: &act.id,
+            item_id: &act.item_id,
+            source: &act.source,
+            action: &act.action,
+            title: &act.title,
+            confidence: (act.confidence * 1000.0).round() / 1000.0,
+            evidence: act.evidence.as_deref(),
+            dry_run: act.dry_run,
+            undone: act.undone,
+            can_undo: act.can_undo,
+        })
+        .collect();
+    let payload = FeedFile { total: snapshot.items.len(), items, recent_actions };
+    let mut rendered = serde_json::to_string(&payload).expect("feed payload serializes");
+    rendered.push('\n');
+    rendered
+}
+
 struct Inner {
-    config_path: PathBuf,
+    config: ConfigStore,
     owner_home: PathBuf,
     env: Env,
+    which_cache: WhichCache,
     logger: Logger,
     started_at: i64,
     for_you: Arc<ForYou>,
     decision: Mutex<Arc<DecisionClient>>,
     state: Mutex<State>,
-    state_file: Mutex<()>,
+    refresh: RefreshCoalescer,
+    state_file: Mutex<RuntimeFiles>,
     shutdown_abort: Abort,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.shutdown_abort.abort();
+    }
 }
 
 #[derive(Clone)]
@@ -62,23 +181,49 @@ impl ForYouHost {
         let _ = std::fs::create_dir_all(&options.home_dir);
         let for_you = Arc::new(ForYou::open_with_logger(crate::for_you::path(&options.home_dir), Some(options.logger.clone())));
         let decision = DecisionClient::new(options.env.clone(), options.owner_home.clone(), options.decision_model.clone());
+        let shutdown_abort = Abort::new();
+        let config = ConfigStore::watch(options.config_path, shutdown_abort.clone());
         let host = Self {
             inner: Arc::new(Inner {
-                config_path: options.config_path,
+                config,
                 owner_home: options.owner_home,
                 env: options.env,
+                which_cache: WhichCache::new(),
                 logger: options.logger,
                 started_at: clock::now_ms(),
                 for_you,
                 decision: Mutex::new(Arc::new(decision)),
                 state: Mutex::new(State { decision_model: options.decision_model, ..Default::default() }),
-                state_file: Mutex::new(()),
-                shutdown_abort: Abort::new(),
+                refresh: RefreshCoalescer::default(),
+                state_file: Mutex::new(RuntimeFiles::default()),
+                shutdown_abort,
             }),
         };
+        let weak = Arc::downgrade(&host.inner);
+        host.inner.config.on_change(Arc::new(move |snap| {
+            if snap.error.is_some() {
+                return;
+            }
+            if let Some(inner) = weak.upgrade() {
+                let h = ForYouHost { inner };
+                h.inner.which_cache.invalidate();
+                h.publish_state();
+                h.schedule_refresh();
+            }
+        }));
+        let ocr_weak = Arc::downgrade(&host.inner);
+        host.inner.for_you.set_ocr_complete_callback(Arc::new(move || {
+            if let Some(inner) = ocr_weak.upgrade() {
+                ForYouHost { inner }.schedule_refresh();
+            }
+        }));
         host.publish_state();
         host.spawn_heartbeat();
         host
+    }
+
+    pub fn config_store(&self) -> ConfigStore {
+        self.inner.config.clone()
     }
 
     pub fn for_you_store(&self) -> Arc<ForYou> {
@@ -121,6 +266,7 @@ impl ForYouHost {
 
     pub fn notify_outbound_activity(&self, activity: crate::inbox::OutboundActivity) {
         if self.inner.for_you.record_outbound(activity) {
+            self.inner.for_you.enqueue_pending_ocr(&self.inner.env, &self.inner.owner_home);
             self.schedule_refresh();
         }
     }
@@ -139,6 +285,7 @@ impl ForYouHost {
     pub fn choose_decision(&self, named: Option<String>) {
         self.inner.state.lock().unwrap().decision_model = named.clone();
         *self.inner.decision.lock().unwrap() = Arc::new(DecisionClient::new(self.inner.env.clone(), self.inner.owner_home.clone(), named));
+        let _ = self.inner.config.reload_now();
         self.publish_state();
         self.schedule_refresh();
     }
@@ -160,91 +307,185 @@ impl ForYouHost {
     }
 
     pub fn config_summary(&self) -> Value {
-        let agent = config::read_agent_command(&self.inner.config_path).ok().flatten();
-        let fy = config::read_for_you_config(&self.inner.config_path).unwrap_or_default();
+        let cfg = self.inner.config.current();
         json!({
             "decisionModel": model_json(self.deciding()),
-            "agentCommand": agent,
+            "agentCommand": cfg.agent_command,
             "forYou": {
-                "autoReviewAt": fy.auto_review_at,
-                "autoReviewCooldownHours": fy.auto_review_cooldown.as_secs() / 3600,
-                "reminders": fy.reminders,
+                "autoReviewAt": cfg.for_you.auto_review_at,
+                "autoReviewCooldownHours": cfg.for_you.auto_review_cooldown.as_secs() / 3600,
+                "reminders": cfg.for_you.reminders,
             }
         })
     }
 
     fn spawn_heartbeat(&self) {
-        let host = self.clone();
+        let weak = Arc::downgrade(&self.inner);
+        let stop = self.inner.shutdown_abort.clone();
         std::thread::spawn(move || {
-            while !host.inner.shutdown_abort.wait(HEARTBEAT_INTERVAL) {
+            while !stop.wait(HEARTBEAT_INTERVAL) {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let host = ForYouHost { inner };
                 if host.inner.for_you.has_expired_snoozes() {
                     host.schedule_refresh();
                 } else {
-                    host.publish_state();
+                    host.publish_heartbeat();
                 }
             }
         });
     }
 
+    fn mark_refresh_dirty(&self) -> u64 {
+        let mut f = self.inner.refresh.flight.lock().unwrap();
+        f.dirty_gen += 1;
+        f.dirty_gen
+    }
+
     pub fn schedule_refresh(&self) {
+        self.mark_refresh_dirty();
         {
             let mut state = self.inner.state.lock().unwrap();
-            if state.shutting_down {
+            if state.shutting_down || state.debouncer_active {
                 return;
             }
-            state.dirty = true;
-            if state.refreshing {
-                return;
-            }
-            state.refreshing = true;
+            state.debouncer_active = true;
         }
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
                 if host.inner.shutdown_abort.wait(REFRESH_DEBOUNCE) {
-                    let mut state = host.inner.state.lock().unwrap();
-                    state.dirty = false;
-                    state.refreshing = false;
+                    host.inner.state.lock().unwrap().debouncer_active = false;
                     return;
                 }
-                {
-                    let mut state = host.inner.state.lock().unwrap();
-                    if state.shutting_down {
-                        state.dirty = false;
-                        state.refreshing = false;
-                        return;
-                    }
-                    state.dirty = false;
+                if host.inner.state.lock().unwrap().shutting_down {
+                    host.inner.state.lock().unwrap().debouncer_active = false;
+                    return;
                 }
-                let _ = host.refresh_cached(&host.inner.shutdown_abort);
+                let want_dirty = host.inner.refresh.flight.lock().unwrap().dirty_gen;
+                let _ = host.refresh_coalesced(&host.inner.shutdown_abort, Some(want_dirty), false);
+                let more_dirty = {
+                    let f = host.inner.refresh.flight.lock().unwrap();
+                    f.dirty_gen > f.completed_dirty_gen
+                };
                 let mut state = host.inner.state.lock().unwrap();
-                if !state.dirty || state.shutting_down {
-                    state.refreshing = false;
+                if !more_dirty || state.shutting_down {
+                    state.debouncer_active = false;
                     return;
                 }
             }
         });
     }
 
-    fn refresh_cached(&self, abort: &Abort) -> Snapshot {
+    fn run_refresh_once(&self, abort: &Abort) -> Snapshot {
         let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
-        let sources = config::read_sources(&self.inner.config_path).unwrap_or_default();
-        let fy = config::read_for_you_config(&self.inner.config_path).unwrap_or_default();
+        let cfg = self.inner.config.current();
         let docs = self.documents_dir();
         let ctx = RefreshContext {
             documents: &docs,
             inbox_items: &inbox_items,
-            sources: &sources,
+            sources: &cfg.sources,
             env: &self.inner.env,
             owner_home: &self.inner.owner_home,
             has_decision_model: self.deciding().is_some(),
         };
-        let (snapshot, err) = self.inner.for_you.refresh_with_reminders(&ctx, fy.reminders, &|req, a| self.decide_internal(req, a), abort);
+        let (snapshot, err) = self.inner.for_you.refresh_with_reminders(&ctx, cfg.for_you.reminders, &|req, a| self.decide_internal(req, a), abort);
         if let Some(error) = err {
             self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
         }
         self.publish_state();
         snapshot
+    }
+
+    /// Serialize all `refresh_cached()` callers (background worker and sync routes) behind one
+    /// coalescer: concurrent callers join a single in-flight pass, and mid-flight invalidations
+    /// coalesce into at most one trailing pass covering all mutations.
+    fn refresh_coalesced(&self, abort: &Abort, min_dirty: Option<u64>, force_if_idle: bool) -> Snapshot {
+        struct FlightGuard<'a> {
+            coalescer: &'a RefreshCoalescer,
+            completed: bool,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut f = self.coalescer.flight.lock().unwrap();
+                    f.in_flight = false;
+                    self.coalescer.done.notify_all();
+                }
+            }
+        }
+
+        let wake_inner = self.inner.clone();
+        let _abort_wake = abort.on_abort(move || {
+            let _lock = wake_inner.refresh.flight.lock().unwrap();
+            wake_inner.refresh.done.notify_all();
+        });
+        let mut wait_target_pass: Option<u64> = None;
+        loop {
+            let run_dirty = {
+                let mut f = self.inner.refresh.flight.lock().unwrap();
+                if abort.is_aborted() {
+                    return self.inner.for_you.snapshot();
+                }
+                if let Some(target_pass) = wait_target_pass
+                    && f.completed_passes >= target_pass
+                    && min_dirty.is_none_or(|req| f.completed_dirty_gen >= req)
+                    && let Some(snap) = &f.last_snapshot
+                {
+                    return snap.clone();
+                }
+                if !f.in_flight
+                    && !force_if_idle
+                    && let Some(req) = min_dirty
+                    && f.completed_dirty_gen >= req
+                    && let Some(snap) = &f.last_snapshot
+                {
+                    return snap.clone();
+                }
+                if f.in_flight {
+                    let in_flight_covers_me = match min_dirty {
+                        Some(req) => f.started_dirty_gen >= req,
+                        None => f.started_dirty_gen >= f.dirty_gen,
+                    };
+                    if in_flight_covers_me {
+                        wait_target_pass.get_or_insert(f.completed_passes + 1);
+                    }
+                    let _unused = self.inner.refresh.done.wait(f).unwrap();
+                    continue;
+                }
+                f.in_flight = true;
+                let dirty = f.dirty_gen;
+                f.started_dirty_gen = dirty;
+                dirty
+            };
+
+            let mut guard = FlightGuard { coalescer: &self.inner.refresh, completed: false };
+            let snapshot = self.run_refresh_once(abort);
+            let mut f = self.inner.refresh.flight.lock().unwrap();
+            f.in_flight = false;
+            guard.completed = true;
+            if !abort.is_aborted() {
+                f.completed_passes += 1;
+                f.completed_dirty_gen = f.completed_dirty_gen.max(run_dirty);
+                f.last_snapshot = Some(snapshot.clone());
+            }
+            let need_trailing = !abort.is_aborted() && min_dirty.is_some_and(|req| f.completed_dirty_gen < req);
+            self.inner.refresh.done.notify_all();
+            drop(f);
+            if !need_trailing {
+                return snapshot;
+            }
+        }
+    }
+
+    fn refresh_cached(&self, abort: &Abort) -> Snapshot {
+        self.refresh_coalesced(abort, None, true)
+    }
+
+    fn refresh_cached_dirty(&self, abort: &Abort) -> Snapshot {
+        let req = self.mark_refresh_dirty();
+        self.refresh_coalesced(abort, Some(req), false)
     }
 
     pub fn refresh_for_you(&self, abort: &Abort) -> Snapshot {
@@ -267,14 +508,14 @@ impl ForYouHost {
 
     pub fn post_for_you(&self, item: PostedItem) -> PostedItem {
         let saved = self.inner.for_you.post_item(item);
-        let _ = self.refresh_cached(&Abort::new());
+        let _ = self.refresh_cached_dirty(&Abort::new());
         saved
     }
 
     pub fn dismiss_for_you(&self, id: &str, undo: bool) -> bool {
         let changed = self.inner.for_you.dismiss(id, undo);
         if undo && changed {
-            let _ = self.refresh_cached(&Abort::new());
+            let _ = self.refresh_cached_dirty(&Abort::new());
         } else {
             self.publish_state();
         }
@@ -285,7 +526,7 @@ impl ForYouHost {
         if undo {
             let changed = self.inner.for_you.snooze(id, None);
             if changed {
-                let _ = self.refresh_cached(&Abort::new());
+                let _ = self.refresh_cached_dirty(&Abort::new());
             }
             return (changed, None);
         }
@@ -299,7 +540,7 @@ impl ForYouHost {
         if undo {
             let changed = self.inner.for_you.uncomplete(id, &self.documents_dir()).map_err(GhostError::internal)?;
             if changed {
-                let _ = self.refresh_cached(&Abort::new());
+                let _ = self.refresh_cached_dirty(&Abort::new());
             }
             return Ok(DoneOutcome::Undone { changed });
         }
@@ -325,16 +566,16 @@ impl ForYouHost {
     }
 
     pub fn act_for_you(&self, id: &str, action: &str, abort: &Abort) -> Result<ActionEntry> {
-        let sources = config::read_sources(&self.inner.config_path).unwrap_or_default();
+        let cfg = self.inner.config.current();
         let prior = self.inner.for_you.polled_candidate(id);
-        let entry = match self.inner.for_you.act(id, action, &sources, &self.inner.env, &self.inner.owner_home, abort) {
+        let entry = match self.inner.for_you.act(id, action, &cfg.sources, &self.inner.env, &self.inner.owner_home, abort) {
             Ok(entry) => entry,
             Err(crate::for_you::ActError::Failed(msg)) => {
                 if let Some(prev) = prior
                     && let Some(control) = self.poll_control()
                     && control.refresh_source(&prev.source, abort, Duration::from_secs(30))
                 {
-                    let _ = self.refresh_cached(abort);
+                    let _ = self.refresh_cached_dirty(abort);
                     if self.inner.for_you.polled_candidate(id).is_none() {
                         return Ok(ActionEntry {
                             id: format!("stale-{}", &crate::random::uuid()[..8]),
@@ -369,15 +610,14 @@ impl ForYouHost {
     }
 
     pub fn undo_for_you(&self, action_id: &str, abort: &Abort) -> Result<ActionEntry> {
-        let sources = config::read_sources(&self.inner.config_path).unwrap_or_default();
-        let entry =
-            self.inner.for_you.undo(action_id, &self.documents_dir(), &sources, &self.inner.env, &self.inner.owner_home, abort).map_err(|err| {
-                match err {
-                    crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
-                    crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
-                    crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
-                }
-            })?;
+        let cfg = self.inner.config.current();
+        let entry = self.inner.for_you.undo(action_id, &self.documents_dir(), &cfg.sources, &self.inner.env, &self.inner.owner_home, abort).map_err(
+            |err| match err {
+                crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+                crate::for_you::ActError::Unconfigured(msg) => GhostError::new("undo_unavailable", msg, 409),
+                crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
+            },
+        )?;
         self.publish_state();
         if let Some(control) = self.poll_control() {
             control.trigger(&entry.source);
@@ -394,11 +634,11 @@ impl ForYouHost {
         }
         let (taken_inbox, more_inbox) = self.inbox().map(|inbox| inbox.take_items()).unwrap_or_default();
         let remaining_inbox = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
-        let fy = config::read_for_you_config(&self.inner.config_path).unwrap_or_default();
+        let cfg = self.inner.config.current();
         let curated = self.inner.for_you.select_for_turn(
             prompt,
             &self.documents_dir(),
-            fy.reminders,
+            cfg.for_you.reminders,
             &taken_inbox,
             &remaining_inbox,
             self.deciding().is_some(),
@@ -416,19 +656,28 @@ impl ForYouHost {
         }
     }
 
-    fn state_path(&self) -> Option<PathBuf> {
+    fn runtime_dir(&self) -> Option<PathBuf> {
         let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
-        Some(Path::new(runtime).join("for-you").join("state.json"))
+        Some(Path::new(runtime).join("for-you"))
     }
 
-    fn publish_state(&self) {
-        let Some(path) = self.state_path() else { return };
+    fn state_path(&self) -> Option<PathBuf> {
+        Some(self.runtime_dir()?.join("state.json"))
+    }
+
+    fn feed_path(&self) -> Option<PathBuf> {
+        Some(self.runtime_dir()?.join("feed.json"))
+    }
+
+    fn write_runtime_files(&self, include_feed: bool) {
+        let Some(state_path) = self.state_path() else { return };
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        let configured_agent = config::read_agent_command(&self.inner.config_path).ok().flatten();
-        let has_ghost_bar = crate::env::which("ghost-bar", &self.inner.env).is_some();
-        let has_ghost = crate::env::which("ghost", &self.inner.env).is_some();
+        let cfg = self.inner.config.current();
+        let configured_agent = cfg.agent_command.clone();
+        let has_ghost_bar = self.inner.which_cache.resolve("ghost-bar", &self.inner.env).is_some();
+        let has_ghost = self.inner.which_cache.resolve("ghost", &self.inner.env).is_some();
         let agent_command = configured_agent.clone().or_else(|| has_ghost_bar.then(|| vec!["ghost-bar".to_string(), "--prefill".to_string()]));
         let handle_all_command = if configured_agent.is_some() {
             configured_agent
@@ -437,29 +686,52 @@ impl ForYouHost {
         } else {
             None
         };
+        let snapshot = include_feed.then(|| self.inner.for_you.snapshot());
+        let for_you_count = snapshot.as_ref().map_or_else(|| self.inner.for_you.count(), |s| s.items.len());
+        let feed_body = snapshot.as_ref().map(render_feed_json);
         let said = json!({
             "at": clock::now_ms() / 1000,
             "decisionModel": model_json(self.deciding()),
-            "forYou": self.inner.for_you.count(),
+            "forYou": for_you_count,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "agentCommand": agent_command,
             "handleAllCommand": handle_all_command,
         });
-        let _file = self.inner.state_file.lock().unwrap();
+        let mut files = self.inner.state_file.lock().unwrap();
         if self.inner.state.lock().unwrap().shutting_down {
             return;
         }
-        if let Some(dir) = path.parent() {
+        if let Some(dir) = state_path.parent() {
             let _ = crate::private_file::ensure_private_dir(dir);
         }
-        let _ = crate::private_file::write_json_atomic(&path, &said);
+        let _ = crate::private_file::write_json_atomic(&state_path, &said);
+        if let (Some(rendered), Some(feed_path)) = (feed_body, self.feed_path())
+            && files.last_feed_json.as_deref() != Some(rendered.as_str())
+            && crate::private_file::write_text_atomic(&feed_path, &rendered).is_ok()
+        {
+            files.last_feed_json = Some(rendered);
+        }
+    }
+
+    fn publish_state(&self) {
+        self.write_runtime_files(true);
+    }
+
+    /// 30 s liveness heartbeat: updates only `state.json` (never touches `feed.json`).
+    fn publish_heartbeat(&self) {
+        self.write_runtime_files(false);
     }
 
     pub fn shutdown(&self) {
         self.inner.state.lock().unwrap().shutting_down = true;
         self.inner.shutdown_abort.abort();
+        self.inner.for_you.shutdown();
+        let mut files = self.inner.state_file.lock().unwrap();
+        files.last_feed_json = None;
         if let Some(path) = self.state_path() {
-            let _file = self.inner.state_file.lock().unwrap();
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = self.feed_path() {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -560,6 +832,262 @@ mod tests {
 
         watching.abort();
         host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_coalescer_serializes_concurrent_callers_and_coalesces_mid_flight_dirty() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!("for-you-host-coalesce-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+
+        let decide_calls = Arc::new(AtomicUsize::new(0));
+        let in_decide = Arc::new(AtomicUsize::new(0));
+        let max_parallel = Arc::new(AtomicUsize::new(0));
+        let scored_titles = Arc::new(Mutex::new(Vec::<String>::new()));
+        let calls_srv = decide_calls.clone();
+        let in_srv = in_decide.clone();
+        let max_srv = max_parallel.clone();
+        let titles_srv = scored_titles.clone();
+
+        let mock = crate::http::Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            if req.path == "/v1/models" {
+                res.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "name": "Ghost Decision",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192 }
+                        }]
+                    }),
+                );
+                return;
+            }
+            if req.path == "/v1/systemone" {
+                let raw = req.read_optional_body(1024 * 1024).unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                let title = parsed["state"]["title"].as_str().unwrap_or_default().to_string();
+                let active = in_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                max_srv.fetch_max(active, Ordering::SeqCst);
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                titles_srv.lock().unwrap().push(title);
+                std::thread::sleep(Duration::from_millis(120));
+                in_srv.fetch_sub(1, Ordering::SeqCst);
+                res.json(
+                    200,
+                    &json!({
+                        "answers": {
+                            "needs_attention": { "type": "noul", "noul": 0.92 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.91 }, "confidence": 0.91 },
+                            "auto_clear": { "type": "noul", "noul": 0.01 },
+                            "loss_risk": { "type": "noul", "noul": 0.95 },
+                            "block_sender": { "type": "noul", "noul": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }
+                    }),
+                );
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        // Seed 1 unscored item and launch 5 concurrent refresh_for_you() calls -> must execute ONLY 1 pass & 1 decision call!
+        host.for_you_store().post_item(PostedItem {
+            id: "worker:c0".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Initial build".into(),
+            from: String::new(),
+            snippet: String::new(),
+            at: clock::now_ms(),
+            url: None,
+        });
+        let barrier = Arc::new(Barrier::new(5));
+        let mut joins = Vec::new();
+        for _ in 0..5 {
+            let h = host.clone();
+            let b = barrier.clone();
+            joins.push(std::thread::spawn(move || {
+                b.wait();
+                h.refresh_for_you(&Abort::new())
+            }));
+        }
+        for j in joins {
+            let snap = j.join().unwrap();
+            assert!(snap.items.iter().any(|i| i.id == "worker:c0" && i.scored));
+        }
+        assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, 1, "5 concurrent refreshes must share 1 pass");
+        assert_eq!(decide_calls.load(Ordering::SeqCst), 1, "5 concurrent refreshes must make only 1 decision call");
+        assert_eq!(max_parallel.load(Ordering::SeqCst), 1, "decision passes must never overlap");
+
+        // Now start a slow refresh with a new item, and post 3 more items mid-flight:
+        // must coalesce into 1 initial pass + 1 trailing pass covering all 3 mid-flight mutations, with zero duplicate scoring!
+        host.for_you_store().post_item(PostedItem {
+            id: "worker:lead".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Lead item".into(),
+            from: String::new(),
+            snippet: String::new(),
+            at: clock::now_ms(),
+            url: None,
+        });
+        let passes_before = host.inner.refresh.flight.lock().unwrap().completed_passes;
+        let h_lead = host.clone();
+        let lead = std::thread::spawn(move || h_lead.refresh_for_you(&Abort::new()));
+        // Wait until the lead pass is actively inside the mock decision call.
+        for _ in 0..100 {
+            if in_decide.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut mid_joins = Vec::new();
+        for k in 1..=3 {
+            let h = host.clone();
+            mid_joins.push(std::thread::spawn(move || {
+                h.post_for_you(PostedItem {
+                    id: format!("worker:mid{k}"),
+                    kind: "worker".into(),
+                    source: "ci".into(),
+                    title: format!("Mid item {k}"),
+                    from: String::new(),
+                    snippet: String::new(),
+                    at: clock::now_ms() + k as i64,
+                    url: None,
+                })
+            }));
+        }
+        lead.join().unwrap();
+        for j in mid_joins {
+            j.join().unwrap();
+        }
+        let passes_run = host.inner.refresh.flight.lock().unwrap().completed_passes - passes_before;
+        assert_eq!(passes_run, 2, "expected 1 lead pass + 1 coalesced trailing pass for 3 mid-flight posts, got {passes_run}");
+        assert_eq!(max_parallel.load(Ordering::SeqCst), 1);
+        let titles = scored_titles.lock().unwrap().clone();
+        let unique: std::collections::HashSet<&str> = titles.iter().map(String::as_str).collect();
+        assert_eq!(titles.len(), unique.len(), "no item should ever be scored twice: {titles:?}");
+        let final_snap = host.for_you(false, &Abort::new());
+        for id in ["worker:lead", "worker:mid1", "worker:mid2", "worker:mid3"] {
+            assert!(final_snap.items.iter().any(|i| i.id == id), "missing {id} in final snapshot");
+        }
+
+        host.shutdown();
+        mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_json_publishes_mode_0600_skips_heartbeat_rewrites_and_updates_on_mutations() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = std::env::temp_dir().join(format!("for-you-host-feed-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        let state_path = dir.join("runtime/for-you/state.json");
+        let feed_path = dir.join("runtime/for-you/feed.json");
+        let feed_meta_0 = std::fs::metadata(&feed_path).expect("feed.json created at startup");
+        assert_eq!(feed_meta_0.permissions().mode() & 0o777, 0o600);
+        let initial_feed: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
+        assert_eq!(initial_feed["total"], 0);
+        assert_eq!(initial_feed["items"].as_array().unwrap().len(), 0);
+        assert_eq!(initial_feed["recentActions"].as_array().unwrap().len(), 0);
+
+        // Heartbeat updates state.json without rewriting feed.json (identical inode + mtime_nsec).
+        let state_ino_before = std::fs::metadata(&state_path).unwrap().ino();
+        let feed_stamp_before = (feed_meta_0.ino(), feed_meta_0.mtime(), feed_meta_0.mtime_nsec());
+        host.publish_heartbeat();
+        let state_ino_after = std::fs::metadata(&state_path).unwrap().ino();
+        let feed_meta_after = std::fs::metadata(&feed_path).unwrap();
+        let feed_stamp_after = (feed_meta_after.ino(), feed_meta_after.mtime(), feed_meta_after.mtime_nsec());
+        assert_ne!(state_ino_before, state_ino_after, "heartbeat should atomically update state.json");
+        assert_eq!(feed_stamp_before, feed_stamp_after, "heartbeat must NOT rewrite feed.json");
+
+        // Even calling publish_state() when snapshot/actions did not change skips rewriting feed.json.
+        host.publish_state();
+        let feed_meta_unchanged = std::fs::metadata(&feed_path).unwrap();
+        assert_eq!(feed_stamp_before, (feed_meta_unchanged.ino(), feed_meta_unchanged.mtime(), feed_meta_unchanged.mtime_nsec()));
+
+        // Posting 14 items updates feed.json with top 12 items + total = 14.
+        let now = clock::now_ms();
+        for i in 0..14 {
+            host.post_for_you(PostedItem {
+                id: format!("worker:f{i:02}"),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: format!("Item {i:02}"),
+                from: "bot".into(),
+                snippet: String::new(),
+                at: now + i as i64,
+                url: Some(format!("https://example.com/{i}")),
+            });
+        }
+        let feed_after_post: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
+        assert_eq!(feed_after_post["total"], 14);
+        assert_eq!(feed_after_post["items"].as_array().unwrap().len(), 12);
+        assert_eq!(feed_after_post["items"][0]["open"]["kind"], "url");
+
+        // Completing one item updates both items and recentActions in feed.json immediately.
+        let _ = host.complete_for_you("worker:f13", false).unwrap();
+        let feed_after_done: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
+        assert_eq!(feed_after_done["total"], 13);
+        assert_eq!(feed_after_done["recentActions"].as_array().unwrap().len(), 1);
+        assert_eq!(feed_after_done["recentActions"][0]["action"], "done");
+        assert_eq!(feed_after_done["recentActions"][0]["itemId"], "worker:f13");
+
+        // Shutdown cleans up both state.json and feed.json.
+        host.shutdown();
+        assert!(!state_path.exists());
+        assert!(!feed_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

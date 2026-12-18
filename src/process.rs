@@ -3,13 +3,14 @@
 //! owner's `!command`, a hook, the model's `bash`), and a short-lived binary
 //! whose output is collected (`tailscale`, `curl`). ghostd signals only a
 //! group it spawned.
-use crate::abort::Abort;
+use crate::abort::{Abort, WakeFd};
 use crate::env::Env;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a command gets to exit after SIGTERM before the group is killed.
@@ -18,6 +19,8 @@ pub(crate) const KILL_GRACE: Duration = Duration::from_secs(3);
 const STDERR_TAIL_BYTES: usize = 8_192;
 /// How long output may keep arriving after the process itself exits.
 const PIPE_DRAIN: Duration = Duration::from_secs(2);
+/// Tick cadence when `ProcessOptions::tick` is explicitly enabled.
+const TICK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ProcessExit {
@@ -73,8 +76,8 @@ fn signal_group(pid: u32, signal: i32) {
     }
 }
 
-/// Non-reaping check for whether `pid` has exited (`WEXITED | WNOHANG | WNOWAIT`), keeping the
-/// zombie un-reaped until all process-group signaling finishes so the kernel cannot reuse `pid`.
+/// Non-reaping fallback check for whether `pid` has exited (`WEXITED | WNOHANG | WNOWAIT`), used
+/// only if `pidfd_open(2)` is unavailable.
 fn leader_exited_no_reap(pid: u32) -> bool {
     if pid <= 1 || pid > i32::MAX as u32 {
         return false;
@@ -86,15 +89,101 @@ fn leader_exited_no_reap(pid: u32) -> bool {
     }
 }
 
-fn pump(mut source: impl Read + Send + 'static, tag: bool, sender: mpsc::SyncSender<(bool, Vec<u8>)>) {
-    std::thread::spawn(move || {
-        let mut buffer = [0u8; 16 * 1024];
-        while let Ok(read) = source.read(&mut buffer) {
-            if read == 0 || sender.send((tag, buffer[..read].to_vec())).is_err() {
-                break;
-            }
+fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return None;
+    }
+    // SAFETY: `pidfd_open(2)` returns a fresh O_CLOEXEC fd referring to our direct child `pid`, or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint) as libc::c_int };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a valid owned file descriptor just returned by `pidfd_open`.
+    Some(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn set_nonblocking(fd: libc::c_int) {
+    // SAFETY: `fcntl(F_GETFL/F_SETFL)` on a valid open pipe file descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-    });
+    }
+}
+
+enum PipeReader {
+    Merged(io::PipeReader),
+    Stdout(ChildStdout),
+    Stderr(ChildStderr),
+}
+
+impl AsRawFd for PipeReader {
+    fn as_raw_fd(&self) -> libc::c_int {
+        match self {
+            Self::Merged(r) => r.as_raw_fd(),
+            Self::Stdout(r) => r.as_raw_fd(),
+            Self::Stderr(r) => r.as_raw_fd(),
+        }
+    }
+}
+
+impl Read for PipeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Merged(r) => r.read(buf),
+            Self::Stdout(r) => r.read(buf),
+            Self::Stderr(r) => r.read(buf),
+        }
+    }
+}
+
+/// Drain all immediately available bytes from a non-blocking pipe; returns `false` on EOF/error.
+fn drain_pipe(pipe: &mut PipeReader, buf: &mut [u8; 16 * 1024], abort: &Abort, mut on_bytes: impl FnMut(&[u8])) -> bool {
+    loop {
+        match pipe.read(buf) {
+            Ok(0) => return false,
+            Ok(n) => {
+                on_bytes(&buf[..n]);
+                if abort.is_aborted() {
+                    return true;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn push_stderr_tail(stderr: &mut String, text: &str) {
+    stderr.push_str(text);
+    if stderr.len() > STDERR_TAIL_BYTES {
+        let mut cut = stderr.len() - STDERR_TAIL_BYTES;
+        while !stderr.is_char_boundary(cut) {
+            cut += 1;
+        }
+        stderr.drain(..cut);
+    }
+}
+
+fn earliest_deadline(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+fn poll_timeout_ms(deadline: Option<Instant>, now: Instant) -> libc::c_int {
+    let Some(target) = deadline else {
+        return -1;
+    };
+    if target <= now {
+        return 0;
+    }
+    let rem = target.saturating_duration_since(now);
+    let ms = rem.as_millis().min(i32::MAX as u128) as i32;
+    if ms == 0 { 1 } else { ms }
 }
 
 /// Decodes a byte stream as UTF-8, holding back a character split across chunks.
@@ -181,105 +270,230 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
         Err(error) => return ProcessExit { spawn_error: Some(error.to_string()), ..Default::default() },
     };
     let pid = child.id();
-    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), options.stdin) {
-        let input = input.to_string();
-        // A process may exit without reading its stdin; its exit still decides.
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(input.as_bytes());
-        });
-    }
-    let (sender, receiver) = mpsc::sync_channel(64);
-    match merged {
-        Some(reader) => pump(reader, false, sender),
-        None => {
-            pump(child.stdout.take().expect("piped stdout"), false, sender.clone());
-            pump(child.stderr.take().expect("piped stderr"), true, sender);
+    let pidfd = open_pidfd(pid);
+    let abort_wake = WakeFd::new().ok().map(Arc::new);
+
+    let stdin_bytes = options.stdin.map(str::as_bytes).unwrap_or(&[]);
+    let mut stdin_pos = 0usize;
+    let mut stdin_pipe = if stdin_bytes.is_empty() {
+        drop(child.stdin.take());
+        None
+    } else {
+        let pipe = child.stdin.take();
+        if let Some(ref p) = pipe {
+            set_nonblocking(p.as_raw_fd());
         }
-    }
-    let terminate = options.abort.on_abort(move || signal_group(pid, libc::SIGTERM));
+        pipe
+    };
+
+    let (mut stdout_pipe, mut stderr_pipe) = match merged {
+        Some(reader) => {
+            set_nonblocking(reader.as_raw_fd());
+            (Some(PipeReader::Merged(reader)), None)
+        }
+        None => {
+            let out = child.stdout.take().expect("piped stdout");
+            let err = child.stderr.take().expect("piped stderr");
+            set_nonblocking(out.as_raw_fd());
+            set_nonblocking(err.as_raw_fd());
+            (Some(PipeReader::Stdout(out)), Some(PipeReader::Stderr(err)))
+        }
+    };
+
+    let wake_on_abort = abort_wake.clone();
+    let terminate = options.abort.on_abort(move || {
+        signal_group(pid, libc::SIGTERM);
+        if let Some(wake) = &wake_on_abort {
+            wake.wake();
+        }
+    });
     let deadline = options.timeout.map(|timeout| Instant::now() + timeout);
     let mut timed_out = false;
 
     let (mut out, mut err) = (Utf8Stream::default(), Utf8Stream::default());
     let mut stderr = String::new();
-    let mut take = |(from_stderr, chunk): (bool, Vec<u8>), on_output: &mut dyn FnMut(&str)| {
+    let mut take = |from_stderr: bool, chunk: &[u8], on_output: &mut dyn FnMut(&str)| {
         if from_stderr && !options.merge_stderr {
-            stderr.push_str(&err.push(&chunk));
-            if stderr.len() > STDERR_TAIL_BYTES {
-                let mut cut = stderr.len() - STDERR_TAIL_BYTES;
-                while !stderr.is_char_boundary(cut) {
-                    cut += 1;
-                }
-                stderr.drain(..cut);
+            let text = err.push(chunk);
+            if !text.is_empty() {
+                push_stderr_tail(&mut stderr, &text);
             }
         } else {
-            let text = if from_stderr { err.push(&chunk) } else { out.push(&chunk) };
+            let text = if from_stderr { err.push(chunk) } else { out.push(chunk) };
             if !text.is_empty() {
                 on_output(&text);
             }
         }
     };
+
     let mut killed_at: Option<Instant> = None;
     let mut sigkill_sent = false;
     let mut exited: Option<Instant> = None;
-    let mut pipes_open = true;
+    let mut next_tick = options.tick.then(|| Instant::now() + TICK_INTERVAL);
+    let mut buf = [0u8; 16 * 1024];
+
     loop {
-        if exited.is_none() && leader_exited_no_reap(pid) {
-            exited = Some(Instant::now());
+        let now = Instant::now();
+        if exited.is_none() && pidfd.is_none() && leader_exited_no_reap(pid) {
+            exited = Some(now);
         }
-        if exited.is_none() && !timed_out && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        if exited.is_none() && !timed_out && deadline.is_some_and(|d| now >= d) {
             timed_out = true;
             signal_group(pid, libc::SIGTERM);
         }
         let stopping = timed_out || options.abort.is_aborted();
+        if exited.is_some() || stopping {
+            stdin_pipe = None;
+        }
+        let pipes_open = stdout_pipe.is_some() || stderr_pipe.is_some();
         if let Some(at) = exited {
             if !pipes_open || at.elapsed() >= PIPE_DRAIN || stopping {
                 break;
             }
         } else if stopping {
             match killed_at {
-                None => killed_at = Some(Instant::now() + KILL_GRACE),
-                Some(grace) if !sigkill_sent && Instant::now() >= grace => {
+                None => killed_at = Some(now + KILL_GRACE),
+                Some(grace) if !sigkill_sent && now >= grace => {
                     sigkill_sent = true;
                     signal_group(pid, libc::SIGKILL);
                 }
                 Some(_) => {}
             }
         }
-        if !pipes_open {
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
+
+        let mut pfds = [libc::pollfd { fd: -1, events: 0, revents: 0 }; 5];
+        let mut nfds = 0usize;
+        let mut push_fd = |fd: libc::c_int, events: libc::c_short| -> usize {
+            let idx = nfds;
+            pfds[idx] = libc::pollfd { fd, events, revents: 0 };
+            nfds += 1;
+            idx
+        };
+        let stdout_slot = stdout_pipe.as_ref().map(|p| push_fd(p.as_raw_fd(), libc::POLLIN));
+        let stderr_slot = stderr_pipe.as_ref().map(|p| push_fd(p.as_raw_fd(), libc::POLLIN));
+        let stdin_slot = stdin_pipe.as_ref().map(|p| push_fd(p.as_raw_fd(), libc::POLLOUT));
+        let pidfd_slot = if exited.is_none() { pidfd.as_ref().map(|p| push_fd(p.as_raw_fd(), libc::POLLIN)) } else { None };
+        let abort_slot = abort_wake.as_ref().map(|w| push_fd(w.as_raw_fd(), libc::POLLIN));
+
+        let mut wake_at: Option<Instant> = None;
+        if exited.is_none() && !timed_out {
+            wake_at = earliest_deadline(wake_at, deadline);
         }
-        let mut wait = Duration::from_millis(if exited.is_some() { 10 } else { 50 });
-        if let Some(deadline) = deadline.filter(|_| !timed_out) {
-            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        if exited.is_none() && stopping && !sigkill_sent {
+            wake_at = earliest_deadline(wake_at, killed_at);
         }
-        match receiver.recv_timeout(wait) {
-            Ok(chunk) => take(chunk, &mut on_output),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                pipes_open = false;
-                if exited.is_none() {
-                    if leader_exited_no_reap(pid) {
+        if let Some(at) = exited
+            && !stopping
+        {
+            wake_at = earliest_deadline(wake_at, Some(at + PIPE_DRAIN));
+        }
+        if options.tick {
+            wake_at = earliest_deadline(wake_at, next_tick);
+        }
+        if (exited.is_none() && pidfd.is_none()) || (!stopping && abort_wake.is_none()) {
+            wake_at = earliest_deadline(wake_at, Some(now + Duration::from_millis(50)));
+        }
+
+        let timeout_ms = poll_timeout_ms(wake_at, now);
+        // SAFETY: `pfds` holds `nfds <= 5` valid open file descriptors owned by this stack frame.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if let Some(slot) = stdout_slot
+            && pfds[slot].revents != 0
+            && let Some(pipe) = stdout_pipe.as_mut()
+            && !drain_pipe(pipe, &mut buf, options.abort, |chunk| take(false, chunk, &mut on_output))
+        {
+            stdout_pipe = None;
+        }
+        if let Some(slot) = stderr_slot
+            && pfds[slot].revents != 0
+            && let Some(pipe) = stderr_pipe.as_mut()
+            && !drain_pipe(pipe, &mut buf, options.abort, |chunk| take(true, chunk, &mut on_output))
+        {
+            stderr_pipe = None;
+        }
+        if let Some(slot) = stdin_slot
+            && pfds[slot].revents != 0
+        {
+            if (pfds[slot].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                stdin_pipe = None;
+            } else if let Some(pipe) = stdin_pipe.as_mut() {
+                loop {
+                    if stdin_pos >= stdin_bytes.len() {
+                        stdin_pipe = None;
                         break;
                     }
-                    // Both pipes closed; only the exit is left to wait for.
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if options.tick {
-                    on_output("");
+                    match pipe.write(&stdin_bytes[stdin_pos..]) {
+                        Ok(0) => {
+                            stdin_pipe = None;
+                            break;
+                        }
+                        Ok(n) => {
+                            stdin_pos += n;
+                            if stdin_pos >= stdin_bytes.len() {
+                                stdin_pipe = None;
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            stdin_pipe = None;
+                            break;
+                        }
+                    }
                 }
             }
         }
+        if let Some(slot) = pidfd_slot
+            && pfds[slot].revents != 0
+        {
+            exited = Some(Instant::now());
+            // Perform one immediate non-blocking drain so normal fast exits need no extra poll cycle.
+            if !timed_out && !options.abort.is_aborted() {
+                if let Some(pipe) = stdout_pipe.as_mut()
+                    && !drain_pipe(pipe, &mut buf, options.abort, |chunk| take(false, chunk, &mut on_output))
+                {
+                    stdout_pipe = None;
+                }
+                if let Some(pipe) = stderr_pipe.as_mut()
+                    && !drain_pipe(pipe, &mut buf, options.abort, |chunk| take(true, chunk, &mut on_output))
+                {
+                    stderr_pipe = None;
+                }
+            }
+        }
+        if let Some(slot) = abort_slot
+            && pfds[slot].revents != 0
+            && let Some(wake) = &abort_wake
+        {
+            wake.drain();
+        }
+        if options.tick
+            && let Some(tick_at) = next_tick
+            && Instant::now() >= tick_at
+        {
+            next_tick = Some(Instant::now() + TICK_INTERVAL);
+            on_output("");
+        }
     }
+
+    // Close pipes immediately so any detached grandchild sees EPIPE without waiting for reap.
+    drop(stdin_pipe);
+    drop(stdout_pipe);
+    drop(stderr_pipe);
+    drop(pidfd);
+
     // Cancellation kills surviving members of the group while leader `pid` is still pinned (un-reaped).
     if timed_out || options.abort.is_aborted() {
         signal_group(pid, libc::SIGKILL);
     } else {
-        while let Ok(chunk) = receiver.try_recv() {
-            take(chunk, &mut on_output);
-        }
         let tail_out = out.finish();
         if !tail_out.is_empty() {
             on_output(&tail_out);
@@ -289,7 +503,7 @@ pub fn run_process(options: ProcessOptions<'_>, mut on_output: impl FnMut(&str))
             if options.merge_stderr {
                 on_output(&tail_err);
             } else {
-                stderr.push_str(&tail_err);
+                push_stderr_tail(&mut stderr, &tail_err);
             }
         }
     }
@@ -662,5 +876,55 @@ mod tests {
         let (exit, _) = bash("exit 5", &Abort::new(), Some(&"x".repeat(1 << 20)), false);
         assert_eq!(exit.code, Some(5));
         assert_eq!((signal_name(libc::SIGTERM), signal_name(64)), ("SIGTERM".to_string(), "signal 64".to_string()));
+    }
+
+    #[test]
+    fn streams_large_stdout_and_stderr_and_wakes_immediately_on_abort_eventfd() {
+        // Large stdout (>128 KiB) + large stderr streamed cleanly via non-blocking poll.
+        let mut out = String::new();
+        let exit = run_process(
+            ProcessOptions {
+                argv: &["bash", "-c", "head -c 200000 /dev/zero | tr '\\0' a; head -c 16000 /dev/zero | tr '\\0' b >&2; echo DONE"],
+                cwd: Path::new("/"),
+                env: &env(),
+                abort: &Abort::new(),
+                timeout: Some(Duration::from_secs(10)),
+                stdin: None,
+                merge_stderr: false,
+                tick: false,
+            },
+            |chunk| out.push_str(chunk),
+        );
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(out.len(), 200_005);
+        assert!(out.ends_with("DONE\n"));
+        assert_eq!(exit.stderr.len(), STDERR_TAIL_BYTES);
+        assert!(exit.stderr.bytes().all(|b| b == b'b'));
+
+        // Aborting a quiet child wakes poll(2) immediately via eventfd + pidfd (well below old 50 ms polling).
+        let abort = Abort::new();
+        let trigger = abort.clone();
+        let aborted_at = std::sync::Mutex::new(None::<Instant>);
+        let exit = run_process(
+            ProcessOptions {
+                argv: &["bash", "-c", "echo ready; exec sleep 30"],
+                cwd: Path::new("/"),
+                env: &env(),
+                abort: &abort,
+                timeout: None,
+                stdin: None,
+                merge_stderr: false,
+                tick: false,
+            },
+            |chunk| {
+                if chunk.contains("ready") {
+                    *aborted_at.lock().unwrap() = Some(Instant::now());
+                    trigger.abort();
+                }
+            },
+        );
+        let elapsed = aborted_at.lock().unwrap().expect("child printed ready").elapsed();
+        assert_eq!((exit.code, exit.signal, exit.timed_out), (None, Some(libc::SIGTERM), false));
+        assert!(elapsed < Duration::from_millis(250), "abort wakeup took {elapsed:?}");
     }
 }

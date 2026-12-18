@@ -1,11 +1,16 @@
 //! Configuration for `for-youd` and `for-you` (`~/.config/for-you/config.json`).
+use crate::abort::Abort;
 use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
 
 static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -66,15 +71,382 @@ pub struct DaemonConfig {
     pub agent_command: Option<Vec<String>>,
 }
 
-#[derive(Default)]
-struct ConfigFile {
-    port: Option<u16>,
-    home: Option<String>,
-    decision_model: Option<String>,
-    events: BTreeMap<String, Vec<String>>,
-    sources: BTreeMap<String, SourceConfig>,
-    for_you: ForYouConfig,
-    agent_command: Option<Vec<String>>,
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigFile {
+    pub port: Option<u16>,
+    pub home: Option<String>,
+    pub decision_model: Option<String>,
+    pub events: BTreeMap<String, Vec<String>>,
+    pub sources: BTreeMap<String, SourceConfig>,
+    pub for_you: ForYouConfig,
+    pub agent_command: Option<Vec<String>>,
+}
+
+/// Snapshot of the current in-memory configuration and any parse error from the last reload attempt.
+#[derive(Clone, Debug)]
+pub struct ConfigSnapshot {
+    pub generation: u64,
+    pub config: Arc<ConfigFile>,
+    pub error: Option<String>,
+}
+
+type FileStamp = (u64, Option<SystemTime>, u64);
+type ChangeCallback = Arc<dyn Fn(&ConfigSnapshot) + Send + Sync>;
+
+const CONFIG_FALLBACK_POLL: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
+
+struct ConfigStoreState {
+    generation: u64,
+    config: Arc<ConfigFile>,
+    error: Option<String>,
+    last_stamp: Option<FileStamp>,
+    inotify_active: bool,
+}
+
+struct ConfigStoreInner {
+    path: PathBuf,
+    state: Mutex<ConfigStoreState>,
+    changed: Condvar,
+    listeners: Mutex<Vec<ChangeCallback>>,
+}
+
+/// Shared `inotify`-backed in-memory `Arc<ConfigFile>` store.
+///
+/// Replaces per-subsystem 2 s stat-polling loops and repeated disk parses with a single
+/// `inotify` + `eventfd` watcher (falling back to mtime checking only if `inotify` is unavailable).
+#[derive(Clone)]
+pub struct ConfigStore {
+    inner: Arc<ConfigStoreInner>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len()))
+}
+
+fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_int> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `fd` is an open inotify descriptor and `c_path` is NUL-terminated.
+    let wd = unsafe { libc::inotify_add_watch(fd, c_path.as_ptr(), mask) };
+    (wd >= 0).then_some(wd)
+}
+
+fn deepest_existing_dir(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(dir) = cur {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+struct ConfigInotify {
+    fd: OwnedFd,
+    parent_wd: Option<libc::c_int>,
+    watching_parent: bool,
+    watched_dir: Option<PathBuf>,
+    target_wd: Option<libc::c_int>,
+    target_name: Option<String>,
+    file_name: String,
+}
+
+impl ConfigInotify {
+    fn open(config_path: &Path) -> Option<Self> {
+        // SAFETY: syscall with standard flags; returns -1 on failure.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: `raw` is a fresh owned fd returned by `inotify_init1`.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let file_name = config_path.file_name()?.to_string_lossy().into_owned();
+        let mut set = Self { fd, parent_wd: None, watching_parent: false, watched_dir: None, target_wd: None, target_name: None, file_name };
+        set.arm(config_path);
+        Some(set)
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.fd.as_raw_fd()
+    }
+
+    fn disarm(&mut self) {
+        if let Some(wd) = self.parent_wd.take() {
+            // SAFETY: removes previously added watch descriptor from valid inotify fd.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+        }
+        if let Some(wd) = self.target_wd.take() {
+            // SAFETY: removes previously added watch descriptor from valid inotify fd.
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+        }
+        self.watching_parent = false;
+        self.watched_dir = None;
+        self.target_name = None;
+    }
+
+    fn arm(&mut self, config_path: &Path) {
+        self.disarm();
+        let Some(parent) = config_path.parent() else {
+            return;
+        };
+        let file_mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
+            | libc::IN_DELETE
+            | libc::IN_CREATE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let dir_mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+        if parent.is_dir() {
+            self.parent_wd = add_inotify_watch(self.fd.as_raw_fd(), parent, file_mask);
+            self.watching_parent = self.parent_wd.is_some();
+            self.watched_dir = self.watching_parent.then(|| parent.to_path_buf());
+            if config_path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink())
+                && let Ok(real) = std::fs::canonicalize(config_path)
+                && let (Some(real_parent), Some(real_name)) = (real.parent(), real.file_name())
+                && real_parent != parent
+                && real_parent.is_dir()
+            {
+                self.target_wd = add_inotify_watch(self.fd.as_raw_fd(), real_parent, file_mask);
+                if self.target_wd.is_some() {
+                    self.target_name = Some(real_name.to_string_lossy().into_owned());
+                }
+            }
+        } else if let Some(ancestor) = deepest_existing_dir(parent) {
+            self.parent_wd = add_inotify_watch(self.fd.as_raw_fd(), &ancestor, dir_mask);
+            self.watched_dir = self.parent_wd.is_some().then_some(ancestor);
+        }
+    }
+}
+
+impl ConfigStore {
+    /// Load `path` once into memory without spawning a background watcher (uses mtime fallback on reads).
+    pub fn new(path: PathBuf) -> Self {
+        let stamp = file_stamp(&path);
+        let (config, error) = match read_config_file(&path) {
+            Ok(Some(cfg)) => (Arc::new(cfg), None),
+            Ok(None) => (Arc::new(ConfigFile::default()), None),
+            Err(err) => (Arc::new(ConfigFile::default()), Some(err)),
+        };
+        Self {
+            inner: Arc::new(ConfigStoreInner {
+                path,
+                state: Mutex::new(ConfigStoreState { generation: 1, config, error, last_stamp: stamp, inotify_active: false }),
+                changed: Condvar::new(),
+                listeners: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Load `path` and watch it via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
+    /// until `stop` fires. Falls back to mtime checking only if `inotify` cannot be initialized.
+    pub fn watch(path: PathBuf, stop: Abort) -> Self {
+        let store = Self::new(path.clone());
+        let inotify = ConfigInotify::open(&path);
+        let wake = stop.wake_fd().ok();
+        if let Some(mut watches) = inotify {
+            let active = watches.parent_wd.is_some();
+            store.inner.state.lock().unwrap().inotify_active = active;
+            // Catch any edit that raced between initial load and `inotify_add_watch`.
+            let _ = store.reload_now();
+            let thread_store = store.clone();
+            std::thread::spawn(move || {
+                let _wake_guard = wake.as_ref().map(|(_, guard)| guard);
+                let wake_fd = wake.as_ref().map(|(w, _)| w.as_raw_fd());
+                let mut buf = [0u8; 4096];
+                while !stop.is_aborted() {
+                    if watches.parent_wd.is_none() {
+                        watches.arm(&path);
+                        let active = watches.parent_wd.is_some();
+                        thread_store.inner.state.lock().unwrap().inotify_active = active;
+                        if !active {
+                            stop.wait(CONFIG_FALLBACK_POLL);
+                            continue;
+                        }
+                        let _ = thread_store.reload_now();
+                    }
+                    let ready = if let Some(wfd) = wake_fd {
+                        let mut pfds = [
+                            libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                            libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
+                        ];
+                        // SAFETY: `pfds` holds 2 valid open descriptors (`inotify` + `eventfd`).
+                        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                        if r > 0 && pfds[1].revents != 0 {
+                            break;
+                        }
+                        if r > 0 && pfds[0].revents == 0 {
+                            continue;
+                        }
+                        r
+                    } else {
+                        let mut pfd = libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                        unsafe { libc::poll(&mut pfd, 1, 500) }
+                    };
+                    if ready <= 0 || stop.is_aborted() {
+                        continue;
+                    }
+                    let mut need_reload = false;
+                    let mut need_rearm = false;
+                    loop {
+                        // SAFETY: reads into stack buffer from valid non-blocking inotify fd.
+                        let n = unsafe { libc::read(watches.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                        if n <= 0 {
+                            break;
+                        }
+                        let bytes = &buf[..(n as usize)];
+                        let header_len = std::mem::size_of::<libc::inotify_event>();
+                        let mut offset = 0usize;
+                        while offset + header_len <= bytes.len() {
+                            // SAFETY: `inotify_event` read unaligned within received byte slice.
+                            let ev = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>()) };
+                            let name_start = offset + header_len;
+                            let name_len = (ev.len as usize).min(bytes.len().saturating_sub(name_start));
+                            let name_slice = &bytes[name_start..name_start + name_len];
+                            let nul = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                            let name = std::str::from_utf8(&name_slice[..nul]).unwrap_or("");
+                            if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW)) != 0 {
+                                need_rearm = true;
+                                need_reload = true;
+                            } else if Some(ev.wd) == watches.parent_wd {
+                                if watches.watching_parent {
+                                    if name == watches.file_name || name.is_empty() {
+                                        let only_create = (ev.mask & !libc::IN_CREATE) == 0;
+                                        if only_create {
+                                            if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                                                need_rearm = true;
+                                                need_reload = true;
+                                            }
+                                        } else {
+                                            need_reload = true;
+                                            if (ev.mask & (libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0
+                                                && (watches.target_wd.is_some() || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+                                            {
+                                                need_rearm = true;
+                                            }
+                                        }
+                                    }
+                                } else if let Some(parent) = path.parent()
+                                    && deepest_existing_dir(parent).as_deref() != watches.watched_dir.as_deref()
+                                {
+                                    need_rearm = true;
+                                    need_reload = true;
+                                }
+                            } else if Some(ev.wd) == watches.target_wd && (watches.target_name.as_deref() == Some(name) || name.is_empty()) {
+                                need_reload = true;
+                            }
+                            offset = name_start + name_len;
+                        }
+                    }
+                    if need_rearm {
+                        watches.arm(&path);
+                        let active = watches.parent_wd.is_some();
+                        thread_store.inner.state.lock().unwrap().inotify_active = active;
+                    }
+                    if need_reload && !stop.is_aborted() {
+                        let _ = thread_store.reload_now();
+                    }
+                }
+            });
+        } else {
+            // Fallback when `inotify` is unavailable: poll metadata stamp only.
+            let thread_store = store.clone();
+            std::thread::spawn(move || {
+                while !stop.wait(CONFIG_FALLBACK_POLL) {
+                    let stamp = file_stamp(&path);
+                    let changed = thread_store.inner.state.lock().unwrap().last_stamp != stamp;
+                    if changed {
+                        let _ = thread_store.reload_now();
+                    }
+                }
+            });
+        }
+        store
+    }
+
+    /// Return the current cached `Arc<ConfigFile>` with zero disk I/O while `inotify` is active.
+    pub fn current(&self) -> Arc<ConfigFile> {
+        let should_check = {
+            let st = self.inner.state.lock().unwrap();
+            if st.inotify_active {
+                return st.config.clone();
+            }
+            st.last_stamp != file_stamp(&self.inner.path)
+        };
+        if should_check {
+            return self.reload_now().config;
+        }
+        self.inner.state.lock().unwrap().config.clone()
+    }
+
+    pub fn snapshot(&self) -> ConfigSnapshot {
+        let st = self.inner.state.lock().unwrap();
+        ConfigSnapshot { generation: st.generation, config: st.config.clone(), error: st.error.clone() }
+    }
+
+    /// Register a callback invoked whenever the configuration or parse-error status changes.
+    pub fn on_change(&self, cb: ChangeCallback) {
+        self.inner.listeners.lock().unwrap().push(cb);
+    }
+
+    /// Force an immediate re-read from disk, notifying waiters and listeners if anything changed.
+    pub fn reload_now(&self) -> ConfigSnapshot {
+        let stamp = file_stamp(&self.inner.path);
+        let read_result = read_config_file(&self.inner.path);
+        let (snap, changed) = {
+            let mut st = self.inner.state.lock().unwrap();
+            st.last_stamp = stamp;
+            let changed = match read_result {
+                Ok(parsed) => {
+                    let next = parsed.unwrap_or_default();
+                    let changed = *st.config != next || st.error.is_some();
+                    if changed {
+                        st.config = Arc::new(next);
+                        st.error = None;
+                        st.generation += 1;
+                    }
+                    changed
+                }
+                Err(err) => {
+                    let changed = st.error.as_deref() != Some(err.as_str());
+                    if changed {
+                        st.error = Some(err);
+                        st.generation += 1;
+                    }
+                    changed
+                }
+            };
+            (ConfigSnapshot { generation: st.generation, config: st.config.clone(), error: st.error.clone() }, changed)
+        };
+        if changed {
+            self.inner.changed.notify_all();
+            let listeners: Vec<ChangeCallback> = self.inner.listeners.lock().unwrap().clone();
+            for cb in listeners {
+                cb(&snap);
+            }
+        }
+        snap
+    }
+
+    /// Block with zero idle wakeups until a configuration update newer than `seen_gen` arrives,
+    /// or return `None` as soon as `stop` aborts.
+    pub fn wait_update(&self, seen_gen: u64, stop: &Abort) -> Option<ConfigSnapshot> {
+        let wake_inner = self.inner.clone();
+        let _guard = stop.on_abort(move || {
+            // Acquiring `state` before `notify_all` prevents lost wakeups before `Condvar::wait`.
+            let _lock = wake_inner.state.lock().unwrap();
+            wake_inner.changed.notify_all();
+        });
+        let mut st = self.inner.state.lock().unwrap();
+        while st.generation <= seen_gen && !stop.is_aborted() {
+            st = self.inner.changed.wait(st).unwrap();
+        }
+        if stop.is_aborted() {
+            return None;
+        }
+        Some(ConfigSnapshot { generation: st.generation, config: st.config.clone(), error: st.error.clone() })
+    }
 }
 
 pub fn default_home(env: &Env, home: &Path) -> PathBuf {
@@ -632,6 +1004,74 @@ mod tests {
         assert!(!read_for_you_config(&loaded.config_path).unwrap().reminders);
         save_reminders_enabled(&env, &dir, true).unwrap();
         assert!(read_for_you_config(&loaded.config_path).unwrap().reminders);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inotify_config_store_hot_reloads_atomic_renames_creates_and_keeps_valid_on_bad_json() {
+        let dir = std::env::temp_dir().join(format!("for-you-config-watch-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("nested/for-you/config.json");
+        let stop = Abort::new();
+        let store = ConfigStore::watch(cfg_path.clone(), stop.clone());
+        let initial = store.snapshot();
+        assert!(initial.error.is_none());
+        assert!(initial.config.sources.is_empty());
+
+        // Repeated current() reads return the exact same Arc<ConfigFile> with zero disk I/O.
+        let a = store.current();
+        let b = store.current();
+        assert!(Arc::ptr_eq(&a, &b));
+
+        // Creating parent directories + atomic write wakes inotify watcher immediately.
+        let seen = initial.generation;
+        let waiter_store = store.clone();
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || waiter_store.wait_update(seen, &waiter_stop));
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        crate::private_file::write_json_atomic(
+            &cfg_path,
+            &json!({ "sources": { "mail": { "command": ["cloudmail", "inbox", "--json"] } }, "forYou": { "reminders": false } }),
+        )
+        .unwrap();
+        let updated = waiter.join().unwrap().expect("expected config update");
+        assert!(updated.error.is_none());
+        assert!(updated.config.sources.contains_key("mail"));
+        assert!(!updated.config.for_you.reminders);
+        assert_eq!(store.current().sources.len(), 1);
+
+        // Corrupt write records an error while preserving the last valid Arc<ConfigFile>.
+        let seen2 = updated.generation;
+        let waiter_store = store.clone();
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || waiter_store.wait_update(seen2, &waiter_stop));
+        std::fs::write(&cfg_path, "{ invalid json").unwrap();
+        let bad = waiter.join().unwrap().expect("expected error notification");
+        assert!(bad.error.is_some());
+        assert!(bad.config.sources.contains_key("mail"), "last valid config must stay active on parse error");
+
+        // Atomic recovery clears the error and updates in-memory config.
+        let seen3 = bad.generation;
+        let waiter_store = store.clone();
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || waiter_store.wait_update(seen3, &waiter_stop));
+        crate::private_file::write_json_atomic(&cfg_path, &json!({ "agentCommand": ["ghost-bar", "--prefill"] })).unwrap();
+        let recovered = waiter.join().unwrap().expect("expected recovery update");
+        assert!(recovered.error.is_none());
+        assert!(recovered.config.sources.is_empty());
+        assert_eq!(recovered.config.agent_command.as_deref(), Some(&["ghost-bar".to_string(), "--prefill".to_string()][..]));
+
+        // Aborting wakes a blocked wait_update promptly and returns None.
+        let seen4 = recovered.generation;
+        let waiter_store = store.clone();
+        let waiter_stop = stop.clone();
+        let waiter = std::thread::spawn(move || waiter_store.wait_update(seen4, &waiter_stop));
+        std::thread::sleep(Duration::from_millis(20));
+        let t0 = std::time::Instant::now();
+        stop.abort();
+        assert!(waiter.join().unwrap().is_none());
+        assert!(t0.elapsed() < Duration::from_millis(500));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

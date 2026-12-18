@@ -13,12 +13,13 @@ use crate::env::Env;
 use crate::inbox::Item as InboxItem;
 use crate::process::{ProcessOptions, run_process};
 use crate::text;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Native apps supporting `<app> open <id>`.
@@ -211,54 +212,52 @@ pub struct Candidate {
 }
 
 const CURRENT_SCORE_VERSION: u8 = 6;
+const CURRENT_STORAGE_VERSION: u32 = 2;
+const MAX_AUDIT_COMPACT_LINES: usize = MAX_AUDIT_ENTRIES * 2;
+const MAX_OUTBOUND_COMPACT_LINES: usize = 128;
 const FAILED_ACTION_BACKOFF_MS: i64 = 15 * 60 * 1_000;
 
+fn default_score_version() -> u8 {
+    1
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_half() -> f64 {
+    0.5
+}
+
+fn default_fyi() -> String {
+    "fyi".to_string()
+}
+
+fn default_worker() -> String {
+    "worker".to_string()
+}
+
 /// Cached ambient triage score for one candidate fingerprint.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct CachedScore {
+    #[serde(rename = "v", default = "default_score_version")]
     pub(crate) version: u8,
     pub(crate) keep: f64,
     pub(crate) action: String,
+    #[serde(default)]
     pub(crate) confidence: f64,
+    #[serde(rename = "autoClear", default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_clear: Option<f64>,
     pub(crate) priority: f64,
+    #[serde(rename = "safetyRisk", default = "default_one")]
     pub(crate) safety_risk: f64,
+    #[serde(rename = "blockProb", default)]
     pub(crate) block_prob: f64,
+    #[serde(rename = "scoredAt", default)]
     pub(crate) scored_at: i64,
 }
 
 impl CachedScore {
-    fn to_json(&self) -> Value {
-        let mut obj = json!({
-            "v": self.version,
-            "keep": self.keep,
-            "action": self.action,
-            "confidence": self.confidence,
-            "priority": self.priority,
-            "safetyRisk": self.safety_risk,
-            "blockProb": self.block_prob,
-            "scoredAt": self.scored_at,
-        });
-        if let Some(clear) = self.auto_clear {
-            obj["autoClear"] = json!(clear);
-        }
-        obj
-    }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        Some(Self {
-            version: value["v"].as_u64().and_then(|v| u8::try_from(v).ok()).unwrap_or(1),
-            keep: value["keep"].as_f64()?,
-            action: value["action"].as_str()?.to_string(),
-            confidence: value["confidence"].as_f64().unwrap_or(0.0),
-            auto_clear: value["autoClear"].as_f64(),
-            priority: value["priority"].as_f64()?,
-            safety_risk: value["safetyRisk"].as_f64().unwrap_or(1.0),
-            block_prob: value["blockProb"].as_f64().unwrap_or(0.0),
-            scored_at: value["scoredAt"].as_i64().unwrap_or(0),
-        })
-    }
-
     fn passes_ambient(&self, candidate: &Candidate) -> bool {
         self.passes_ambient_kind(&candidate.kind, candidate.due.as_deref())
     }
@@ -283,30 +282,47 @@ impl CachedScore {
 }
 
 /// One local ring-buffer entry pairing a decision-model triage result with any owner feedback
-/// (`undone`, `dismissed`, `manual_*`) so `ghost decide audit` can measure real-world accuracy.
-#[derive(Clone, Debug, PartialEq)]
+/// (`undone`, `dismissed`, `manual_*`) so `for-you decide audit` can measure real-world accuracy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecisionAuditEntry {
     pub fingerprint: String,
+    #[serde(rename = "itemId")]
     pub item_id: String,
     pub kind: String,
     pub source: String,
+    #[serde(default)]
     pub title: String,
+    #[serde(default)]
     pub from: String,
+    #[serde(default)]
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    #[serde(default)]
     pub model: String,
+    #[serde(rename = "scoredAt", default)]
     pub scored_at: i64,
+    #[serde(default)]
     pub state: Value,
     pub keep: f64,
     pub action: String,
+    #[serde(default)]
     pub confidence: f64,
+    #[serde(rename = "autoClear", default, skip_serializing_if = "Option::is_none")]
     pub auto_clear: Option<f64>,
+    #[serde(default = "default_one")]
     pub priority: f64,
+    #[serde(rename = "safetyRisk", default = "default_one")]
     pub safety_risk: f64,
+    #[serde(rename = "blockProb", default)]
     pub block_prob: f64,
+    #[serde(default)]
     pub kept: bool,
+    #[serde(rename = "autoAction", default, skip_serializing_if = "Option::is_none")]
     pub auto_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
+    #[serde(rename = "outcomeAt", default, skip_serializing_if = "Option::is_none")]
     pub outcome_at: Option<i64>,
 }
 
@@ -390,22 +406,33 @@ impl DecisionAuditEntry {
 }
 
 /// One executed or shadow-mode (`dryRun`) autonomous/manual action entry in the undoable ledger.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionEntry {
     pub id: String,
+    #[serde(rename = "itemId")]
     pub item_id: String,
+    #[serde(rename = "rawId", default)]
     pub raw_id: String,
     pub source: String,
     pub action: String,
     pub title: String,
+    #[serde(default)]
     pub from: String,
+    #[serde(rename = "fromAddress", default, skip_serializing_if = "Option::is_none")]
     pub from_address: Option<String>,
+    #[serde(default)]
     pub confidence: f64,
+    #[serde(rename = "dryRun", default)]
     pub dry_run: bool,
+    #[serde(default)]
     pub undone: bool,
+    #[serde(rename = "canUndo", default)]
     pub can_undo: bool,
+    #[serde(default)]
     pub at: i64,
+    #[serde(rename = "memberIds", default, skip_serializing_if = "Vec::is_empty")]
     pub member_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
 }
 
@@ -436,75 +463,26 @@ impl ActionEntry {
         }
         obj
     }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        let s = |key: &str| value[key].as_str().map(str::to_string);
-        let member_ids =
-            value["memberIds"].as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        Some(Self {
-            id: s("id")?,
-            item_id: s("itemId")?,
-            raw_id: s("rawId").unwrap_or_default(),
-            source: s("source")?,
-            action: s("action")?,
-            title: s("title")?,
-            from: s("from").unwrap_or_default(),
-            from_address: s("fromAddress"),
-            confidence: value["confidence"].as_f64().unwrap_or(0.0),
-            dry_run: value["dryRun"].as_bool().unwrap_or(false),
-            undone: value["undone"].as_bool().unwrap_or(false),
-            can_undo: value["canUndo"].as_bool().unwrap_or(false),
-            at: value["at"].as_i64().unwrap_or(0),
-            member_ids,
-            evidence: s("evidence"),
-        })
-    }
 }
 
 /// Recent outbound message/screenshot sent by the owner (`from_me: true`), persisted in a 48 h
-/// rolling window inside `for-you.json` with cached local OCR text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// rolling window inside `outbound.jsonl` with cached local OCR text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct OutboundEvidence {
     id: String,
     source: String,
+    #[serde(default)]
     chat: String,
+    #[serde(default)]
     text: String,
+    #[serde(default)]
     at: i64,
+    #[serde(rename = "mediaPath", default, skip_serializing_if = "Option::is_none")]
     media_path: Option<String>,
+    #[serde(rename = "ocrDone", default)]
     ocr_done: bool,
+    #[serde(rename = "ocrText", default)]
     ocr_text: String,
-}
-
-impl OutboundEvidence {
-    fn to_json(&self) -> Value {
-        let mut obj = json!({
-            "id": self.id,
-            "source": self.source,
-            "chat": self.chat,
-            "text": self.text,
-            "at": self.at,
-            "ocrDone": self.ocr_done,
-            "ocrText": self.ocr_text,
-        });
-        if let Some(path) = &self.media_path {
-            obj["mediaPath"] = Value::String(path.clone());
-        }
-        obj
-    }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        let s = |key: &str| value[key].as_str().map(str::to_string);
-        Some(Self {
-            id: s("id")?,
-            source: s("source")?,
-            chat: s("chat").unwrap_or_default(),
-            text: s("text").unwrap_or_default(),
-            at: value["at"].as_i64().unwrap_or(0),
-            media_path: s("mediaPath"),
-            ocr_done: value["ocrDone"].as_bool().unwrap_or(false),
-            ocr_text: s("ocrText").unwrap_or_default(),
-        })
-    }
 }
 
 /// Outcome of `POST /api/for-you/done` (`undo: false` marks done; `undo: true` restores).
@@ -523,15 +501,21 @@ pub enum ActError {
 }
 
 /// One item posted explicitly by a sub-agent, worker, or script (`POST /api/for-you`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostedItem {
     pub id: String,
+    #[serde(default = "default_worker")]
     pub kind: String,
+    #[serde(default = "default_worker")]
     pub source: String,
     pub title: String,
+    #[serde(default)]
     pub from: String,
+    #[serde(default)]
     pub snippet: String,
+    #[serde(default)]
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 }
 
@@ -552,23 +536,260 @@ impl PostedItem {
         obj
     }
 
-    fn from_json(value: &Value) -> Option<Self> {
-        let text = |key: &str| value[key].as_str().map(str::to_string);
-        let title = clean_line(&text("title")?, MAX_TITLE);
-        if title.is_empty() {
+    fn sanitized(mut self) -> Option<Self> {
+        self.title = clean_line(&self.title, MAX_TITLE);
+        if self.title.is_empty() {
             return None;
         }
-        Some(Self {
-            id: text("id")?,
-            kind: clean_line(&text("kind").unwrap_or_else(|| "worker".to_string()), MAX_KIND),
-            source: clean_line(&text("source").unwrap_or_else(|| "worker".to_string()), MAX_SOURCE),
-            title,
-            from: clean_line(&text("from").unwrap_or_default(), MAX_FROM),
-            snippet: clean_line(&text("snippet").unwrap_or_default(), MAX_SNIPPET),
-            at: value["at"].as_i64().unwrap_or(0),
-            url: text("url").filter(|u| valid_https_url(u)),
-        })
+        self.kind = clean_line(&self.kind, MAX_KIND);
+        self.source = clean_line(&self.source, MAX_SOURCE);
+        self.from = clean_line(&self.from, MAX_FROM);
+        self.snippet = clean_line(&self.snippet, MAX_SNIPPET);
+        self.url = self.url.filter(|u| valid_https_url(u));
+        Some(self)
     }
+}
+
+/// Typed disk representation of `OpenTarget` with validation on load.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum OpenTargetDisk {
+    App { app: String, id: String },
+    Url { url: String },
+    File { path: String },
+}
+
+impl OpenTargetDisk {
+    fn from_target(target: &OpenTarget) -> Self {
+        match target {
+            OpenTarget::App { app, id } => Self::App { app: app.clone(), id: id.clone() },
+            OpenTarget::Url(url) => Self::Url { url: url.clone() },
+            OpenTarget::File(path) => Self::File { path: path.clone() },
+        }
+    }
+
+    fn into_validated(self) -> Option<OpenTarget> {
+        match self {
+            Self::App { app, id } => (OPEN_APPS.contains(&app.as_str()) && valid_open_arg(&id)).then_some(OpenTarget::App { app, id }),
+            Self::Url { url } => valid_https_url(&url).then_some(OpenTarget::Url(url)),
+            Self::File { path } => valid_open_arg(&path).then_some(OpenTarget::File(path)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ForYouItemDisk {
+    id: String,
+    kind: String,
+    source: String,
+    title: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    snippet: String,
+    #[serde(default)]
+    due: Option<String>,
+    #[serde(default)]
+    at: i64,
+    #[serde(default)]
+    scored: bool,
+    #[serde(default = "default_fyi")]
+    action: String,
+    #[serde(default = "default_one")]
+    priority: f64,
+    #[serde(default = "default_half")]
+    keep: f64,
+    #[serde(default)]
+    confidence: f64,
+    #[serde(rename = "safetyRisk", default)]
+    safety_risk: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open: Option<OpenTargetDisk>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    actions: Vec<String>,
+    #[serde(rename = "recommendedAction", default, skip_serializing_if = "Option::is_none")]
+    recommended_action: Option<String>,
+}
+
+impl ForYouItemDisk {
+    fn from_item(item: &ForYouItem) -> Self {
+        Self {
+            id: item.id.clone(),
+            kind: item.kind.clone(),
+            source: item.source.clone(),
+            title: item.title.clone(),
+            from: item.from.clone(),
+            snippet: item.snippet.clone(),
+            due: item.due.clone(),
+            at: item.at,
+            scored: item.scored,
+            action: item.action.clone(),
+            priority: (item.priority * 100.0).round() / 100.0,
+            keep: (item.keep * 1000.0).round() / 1000.0,
+            confidence: (item.confidence * 1000.0).round() / 1000.0,
+            safety_risk: (item.safety_risk * 1000.0).round() / 1000.0,
+            open: item.open.as_ref().map(OpenTargetDisk::from_target),
+            actions: item.actions.clone(),
+            recommended_action: item.recommended_action.clone(),
+        }
+    }
+
+    fn into_item(self) -> ForYouItem {
+        ForYouItem {
+            id: self.id,
+            kind: self.kind,
+            source: self.source,
+            title: self.title,
+            from: self.from,
+            snippet: self.snippet,
+            due: self.due,
+            at: self.at,
+            scored: self.scored,
+            action: self.action,
+            priority: self.priority,
+            keep: self.keep,
+            confidence: self.confidence,
+            safety_risk: self.safety_risk,
+            open: self.open.and_then(OpenTargetDisk::into_validated),
+            actions: self.actions,
+            recommended_action: self.recommended_action,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FpEntry {
+    fp: String,
+    #[serde(default)]
+    at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct AutoReviewDisk {
+    #[serde(rename = "lastAt", default)]
+    last_at: i64,
+    #[serde(default)]
+    seen: HashMap<String, String>,
+}
+
+/// Typed durable state written to `for-you.json` (`schemaVersion: 2`).
+/// Legacy monolithic fields (`scores`, `dupPairs`, `decisionAudit`, `outbound`) are deserialized
+/// only during one-time migration and skipped on serialization.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CoreStateFile {
+    #[serde(rename = "schemaVersion", default)]
+    schema_version: u32,
+    #[serde(default)]
+    dismissed: HashMap<String, FpEntry>,
+    #[serde(default)]
+    done: HashMap<String, FpEntry>,
+    #[serde(default)]
+    snoozed: HashMap<String, i64>,
+    #[serde(rename = "firstSeen", default)]
+    first_seen: HashMap<String, i64>,
+    #[serde(default)]
+    posted: Vec<PostedItem>,
+    #[serde(rename = "actionLog", default)]
+    action_log: Vec<ActionEntry>,
+    #[serde(rename = "actedFingerprints", default)]
+    acted_fingerprints: HashMap<String, String>,
+    #[serde(rename = "protectedSenders", default)]
+    protected_senders: Vec<String>,
+    #[serde(rename = "checkedOutboundPairs", default)]
+    checked_outbound_pairs: Vec<String>,
+    #[serde(rename = "noAutoComplete", default)]
+    no_auto_complete: Vec<String>,
+    #[serde(rename = "autoReview", default)]
+    auto_review: AutoReviewDisk,
+    #[serde(default)]
+    items: Vec<ForYouItemDisk>,
+    #[serde(default)]
+    filtered: bool,
+    #[serde(rename = "filteredCount", default)]
+    filtered_count: usize,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: Option<String>,
+    // Legacy monolithic keys migrated out into dedicated files on first open.
+    #[serde(default, skip_serializing)]
+    scores: HashMap<String, CachedScore>,
+    #[serde(rename = "dupPairs", default, skip_serializing)]
+    dup_pairs: HashMap<String, bool>,
+    #[serde(rename = "decisionAudit", default, skip_serializing)]
+    decision_audit: Vec<DecisionAuditEntry>,
+    #[serde(default, skip_serializing)]
+    outbound: Vec<OutboundEvidence>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ScoresCacheFile {
+    #[serde(rename = "schemaVersion", default)]
+    schema_version: u32,
+    #[serde(default)]
+    scores: HashMap<String, CachedScore>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DupPairsCacheFile {
+    #[serde(rename = "schemaVersion", default)]
+    schema_version: u32,
+    #[serde(rename = "dupPairs", default)]
+    dup_pairs: HashMap<String, bool>,
+}
+
+#[derive(Clone)]
+struct StorePaths {
+    core: PathBuf,
+    scores: PathBuf,
+    dup_pairs: PathBuf,
+    decision_audit: PathBuf,
+    outbound: PathBuf,
+}
+
+impl StorePaths {
+    fn from_core(core: PathBuf) -> Self {
+        let dir = core.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        Self {
+            scores: dir.join("scores.json"),
+            dup_pairs: dir.join("dup_pairs.json"),
+            decision_audit: dir.join("decision_audit.jsonl"),
+            outbound: dir.join("outbound.jsonl"),
+            core,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirtyState {
+    core: bool,
+    scores: bool,
+    dup_pairs: bool,
+    audit_append: Vec<DecisionAuditEntry>,
+    audit_rewrite: bool,
+    outbound_append: Vec<OutboundEvidence>,
+    outbound_rewrite: bool,
+}
+
+impl DirtyState {
+    fn any(&self) -> bool {
+        self.core
+            || self.scores
+            || self.dup_pairs
+            || self.audit_rewrite
+            || !self.audit_append.is_empty()
+            || self.outbound_rewrite
+            || !self.outbound_append.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct SaveCursor {
+    core_gen: u64,
+    scores_gen: u64,
+    dup_pairs_gen: u64,
+    audit_lines: usize,
+    outbound_lines: usize,
 }
 
 /// One curated entry exposed by `GET /api/for-you`, `ghost for-you`, widget, and phone page.
@@ -621,30 +842,6 @@ impl ForYouItem {
             obj["recommendedAction"] = Value::String(rec.clone());
         }
         obj
-    }
-
-    fn from_json(value: &Value) -> Option<Self> {
-        let s = |key: &str| value[key].as_str().map(str::to_string);
-        let actions = value["actions"].as_array().map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        Some(Self {
-            id: s("id")?,
-            kind: s("kind")?,
-            source: s("source")?,
-            title: s("title")?,
-            from: s("from").unwrap_or_default(),
-            snippet: s("snippet").unwrap_or_default(),
-            due: s("due"),
-            at: value["at"].as_i64().unwrap_or(0),
-            scored: value["scored"].as_bool().unwrap_or(false),
-            action: s("action").unwrap_or_else(|| "fyi".to_string()),
-            priority: value["priority"].as_f64().unwrap_or(1.0),
-            keep: value["keep"].as_f64().unwrap_or(0.5),
-            confidence: value["confidence"].as_f64().unwrap_or(0.0),
-            safety_risk: value["safetyRisk"].as_f64().unwrap_or(0.0),
-            open: value.get("open").and_then(OpenTarget::from_json),
-            actions,
-            recommended_action: s("recommendedAction"),
-        })
     }
 }
 
@@ -710,7 +907,7 @@ struct State {
     auto_review_last_at: i64,
     auto_review_seen: HashMap<String, String>,
     snapshot: Snapshot,
-    dirty_disk: bool,
+    dirty: DirtyState,
     save_gen: u64,
 }
 
@@ -740,16 +937,64 @@ struct LocalDocCache {
     reminders: HashMap<PathBuf, CachedReminders>,
 }
 
-/// Persistent For you store in the ghost home.
+type OcrRunner = Arc<dyn Fn(&Path, &Env, &Path, &Abort) -> Option<String> + Send + Sync>;
+type OcrCompleteCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct OcrJob {
+    image_path: PathBuf,
+    env: Env,
+    owner_home: PathBuf,
+}
+
+#[derive(Default)]
+struct OcrQueue {
+    pending: VecDeque<OcrJob>,
+    active_ids: HashSet<String>,
+    path_waiters: HashMap<PathBuf, Vec<String>>,
+    running: usize,
+    stopped: bool,
+}
+
+struct OcrCoordinator {
+    queue: Mutex<OcrQueue>,
+    wake: Condvar,
+    idle: Condvar,
+    abort: Abort,
+    runner: Mutex<OcrRunner>,
+    on_complete: Mutex<Option<OcrCompleteCallback>>,
+}
+
+impl OcrCoordinator {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(OcrQueue::default()),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+            abort: Abort::new(),
+            runner: Mutex::new(Arc::new(run_local_ocr)),
+            on_complete: Mutex::new(None),
+        }
+    }
+}
+
+/// Persistent For you store backed by split typed files (`for-you.json`, `scores.json`,
+/// `dup_pairs.json`, `decision_audit.jsonl`, `outbound.jsonl`) and a dedicated async OCR worker.
 pub struct ForYou {
-    path: PathBuf,
+    paths: StorePaths,
     logger: Option<crate::log::Logger>,
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     doc_cache: Mutex<LocalDocCache>,
     action_lock: Mutex<()>,
-    /// Tracks the highest `State::save_gen` already persisted to disk so out-of-order
-    /// writers after `state` unlock can never overwrite a newer snapshot with stale data.
-    save_lock: Mutex<u64>,
+    /// Serializes all disk persistence and tracks per-file persisted generations and JSONL line counts.
+    save_lock: Arc<Mutex<SaveCursor>>,
+    ocr: Arc<OcrCoordinator>,
+    ocr_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for ForYou {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// Stable 64-bit FNV-1a hex digest for content fingerprinting.
@@ -1863,43 +2108,69 @@ fn base_rank_score(item: &ForYouItem, now_ms: i64, today: &str) -> f64 {
 
 /// Greedy soft-diversity rerank: keeps the 1st and 2nd item from each bucket at full gravity score
 /// and gently damps 3rd+ items (`0.82^(count - 1)`) so a backlog cannot crowd out live chats or mail.
+/// Uses per-bucket sorted queues + a max-heap across buckets (`O(N log N)` instead of `O(N^2)`).
 fn rank_ambient_items(items: Vec<ForYouItem>, now_ms: i64, today: &str) -> Vec<ForYouItem> {
-    let mut bucket_ids: HashMap<(String, String), usize> = HashMap::new();
-    let mut pool: Vec<(f64, usize, ForYouItem)> = items
-        .into_iter()
-        .map(|item| {
-            let score = base_rank_score(&item, now_ms, today);
-            let key = if item.kind == "reminder" { ("reminder".to_string(), String::new()) } else { (item.kind.clone(), item.source.clone()) };
-            let next = bucket_ids.len();
-            let bucket = *bucket_ids.entry(key).or_insert(next);
-            (score, bucket, item)
-        })
-        .collect();
-    let mut counts = vec![0usize; bucket_ids.len()];
-    let mut out = Vec::with_capacity(pool.len());
-    while !pool.is_empty() {
-        let mut best_idx = 0usize;
-        let mut best_eff = f64::NEG_INFINITY;
-        for (idx, (base, bucket, item)) in pool.iter().enumerate() {
-            let seen = counts[*bucket];
-            let mult = if seen <= 1 { 1.0 } else { 0.82_f64.powi((seen - 1) as i32) };
-            let eff = base * mult;
-            let better = match eff.total_cmp(&best_eff) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => {
-                    let best_item = &pool[best_idx].2;
-                    item.at.cmp(&best_item.at).then_with(|| best_item.id.cmp(&item.id)).is_gt()
-                }
-                std::cmp::Ordering::Less => false,
-            };
-            if better {
-                best_eff = eff;
-                best_idx = idx;
-            }
+    struct BucketHead {
+        eff: f64,
+        at: i64,
+        id: String,
+        bucket: usize,
+    }
+    impl PartialEq for BucketHead {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other) == std::cmp::Ordering::Equal
         }
-        let (_, bucket, chosen) = pool.swap_remove(best_idx);
-        counts[bucket] += 1;
+    }
+    impl Eq for BucketHead {}
+    impl PartialOrd for BucketHead {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for BucketHead {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.eff.total_cmp(&other.eff).then_with(|| self.at.cmp(&other.at)).then_with(|| other.id.cmp(&self.id))
+        }
+    }
+
+    let total = items.len();
+    let mut bucket_ids: HashMap<(String, String), usize> = HashMap::new();
+    let mut buckets: Vec<Vec<(f64, ForYouItem)>> = Vec::new();
+    for item in items {
+        let score = base_rank_score(&item, now_ms, today);
+        let key = if item.kind == "reminder" { ("reminder".to_string(), String::new()) } else { (item.kind.clone(), item.source.clone()) };
+        let bucket = match bucket_ids.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = buckets.len();
+                bucket_ids.insert(key, idx);
+                buckets.push(Vec::new());
+                idx
+            }
+        };
+        buckets[bucket].push((score, item));
+    }
+
+    let mut heap = BinaryHeap::with_capacity(buckets.len());
+    for (idx, entries) in buckets.iter_mut().enumerate() {
+        // Sort ascending so the highest-ranked entry sits at the end for O(1) `pop()`.
+        entries.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.at.cmp(&b.1.at)).then_with(|| b.1.id.cmp(&a.1.id)));
+        if let Some((base, item)) = entries.last() {
+            heap.push(BucketHead { eff: *base, at: item.at, id: item.id.clone(), bucket: idx });
+        }
+    }
+
+    let mut counts = vec![0usize; buckets.len()];
+    let mut out = Vec::with_capacity(total);
+    while let Some(top) = heap.pop() {
+        let (_, chosen) = buckets[top.bucket].pop().expect("non-empty bucket");
+        counts[top.bucket] += 1;
         out.push(chosen);
+        if let Some((next_base, next_item)) = buckets[top.bucket].last() {
+            let seen = counts[top.bucket];
+            let mult = if seen <= 1 { 1.0 } else { 0.82_f64.powi((seen - 1) as i32) };
+            heap.push(BucketHead { eff: next_base * mult, at: next_item.at, id: next_item.id.clone(), bucket: top.bucket });
+        }
     }
     out
 }
@@ -2231,216 +2502,590 @@ pub struct RefreshContext<'a> {
     pub has_decision_model: bool,
 }
 
+fn build_core_file(state: &State) -> CoreStateFile {
+    let now = clock::now_ms();
+    let dismissed = state.dismissed.iter().map(|(id, (fp, at))| (id.clone(), FpEntry { fp: fp.clone(), at: *at })).collect();
+    let done = state.done.iter().map(|(id, (fp, at))| (id.clone(), FpEntry { fp: fp.clone(), at: *at })).collect();
+    let snoozed = state.snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| (id.clone(), *until)).collect();
+    let mut protected_senders: Vec<String> = state.protected_senders.iter().cloned().collect();
+    protected_senders.sort();
+    let mut checked_outbound_pairs: Vec<String> = state.checked_outbound_pairs.iter().cloned().collect();
+    checked_outbound_pairs.sort();
+    let mut no_auto_complete: Vec<String> = state.no_auto_complete.iter().cloned().collect();
+    no_auto_complete.sort();
+    CoreStateFile {
+        schema_version: CURRENT_STORAGE_VERSION,
+        dismissed,
+        done,
+        snoozed,
+        first_seen: state.first_seen.clone(),
+        posted: state.posted.clone(),
+        action_log: state.action_log.clone(),
+        acted_fingerprints: state.acted_fingerprints.clone(),
+        protected_senders,
+        checked_outbound_pairs,
+        no_auto_complete,
+        auto_review: AutoReviewDisk { last_at: state.auto_review_last_at, seen: state.auto_review_seen.clone() },
+        items: state.snapshot.items.iter().map(ForYouItemDisk::from_item).collect(),
+        filtered: state.snapshot.filtered,
+        filtered_count: state.snapshot.filtered_count,
+        model: state.snapshot.model.clone(),
+        updated_at: state.snapshot.updated_at.clone(),
+        scores: HashMap::new(),
+        dup_pairs: HashMap::new(),
+        decision_audit: Vec::new(),
+        outbound: Vec::new(),
+    }
+}
+
+fn log_persist_error(logger: Option<&crate::log::Logger>, path: &Path, error: &std::io::Error) {
+    if let Some(log) = logger {
+        log.error("failed to persist for-you state", json!({ "path": path.display().to_string(), "error": error.to_string() }));
+    } else {
+        eprintln!("for-youd: failed to persist {}: {error}", path.display());
+    }
+}
+
+fn persist_core_generation(path: &Path, logger: Option<&crate::log::Logger>, cursor: &mut SaveCursor, generation: u64, core: &CoreStateFile) {
+    if generation <= cursor.core_gen {
+        return;
+    }
+    match crate::private_file::write_typed_json_atomic(path, core) {
+        Ok(()) => cursor.core_gen = generation,
+        Err(error) => log_persist_error(logger, path, &error),
+    }
+}
+
+fn load_audit_jsonl(path: &Path, logger: Option<&crate::log::Logger>) -> (VecDeque<DecisionAuditEntry>, usize) {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (VecDeque::new(), 0),
+        Err(error) => {
+            if let Some(log) = logger {
+                log.warn(
+                    "for-you audit log could not be read; starting empty",
+                    json!({ "path": path.display().to_string(), "error": error.to_string() }),
+                );
+            }
+            return (VecDeque::new(), 0);
+        }
+    };
+    let mut entries: Vec<Option<DecisionAuditEntry>> = Vec::new();
+    let mut by_fp: HashMap<String, usize> = HashMap::new();
+    let mut total_lines = 0usize;
+    let mut bad_lines = 0usize;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            bad_lines += 1;
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+        match serde_json::from_str::<DecisionAuditEntry>(trimmed) {
+            Ok(entry) => {
+                if let Some(&slot) = by_fp.get(&entry.fingerprint) {
+                    if entries[slot].as_ref().is_some_and(|prev| prev.scored_at == entry.scored_at) {
+                        entries[slot] = Some(entry);
+                    } else {
+                        entries[slot] = None;
+                        let idx = entries.len();
+                        by_fp.insert(entry.fingerprint.clone(), idx);
+                        entries.push(Some(entry));
+                    }
+                } else {
+                    let idx = entries.len();
+                    by_fp.insert(entry.fingerprint.clone(), idx);
+                    entries.push(Some(entry));
+                }
+            }
+            Err(_) => bad_lines += 1,
+        }
+    }
+    if bad_lines > 0
+        && let Some(log) = logger
+    {
+        log.warn("skipped corrupt lines in decision_audit.jsonl", json!({ "path": path.display().to_string(), "skipped": bad_lines }));
+    }
+    let ordered: VecDeque<DecisionAuditEntry> = entries.into_iter().flatten().rev().take(MAX_AUDIT_ENTRIES).collect();
+    (ordered, total_lines)
+}
+
+fn load_outbound_jsonl(path: &Path, logger: Option<&crate::log::Logger>) -> (Vec<OutboundEvidence>, usize) {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), 0),
+        Err(error) => {
+            if let Some(log) = logger {
+                log.warn(
+                    "for-you outbound log could not be read; starting empty",
+                    json!({ "path": path.display().to_string(), "error": error.to_string() }),
+                );
+            }
+            return (Vec::new(), 0);
+        }
+    };
+    let mut entries: Vec<Option<OutboundEvidence>> = Vec::new();
+    let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut total_lines = 0usize;
+    let mut bad_lines = 0usize;
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            bad_lines += 1;
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_lines += 1;
+        match serde_json::from_str::<OutboundEvidence>(trimmed) {
+            Ok(ev) => {
+                if let Some(&slot) = by_id.get(&ev.id) {
+                    entries[slot] = Some(ev);
+                } else {
+                    let idx = entries.len();
+                    by_id.insert(ev.id.clone(), idx);
+                    entries.push(Some(ev));
+                }
+            }
+            Err(_) => bad_lines += 1,
+        }
+    }
+    if bad_lines > 0
+        && let Some(log) = logger
+    {
+        log.warn("skipped corrupt lines in outbound.jsonl", json!({ "path": path.display().to_string(), "skipped": bad_lines }));
+    }
+    let ordered: Vec<OutboundEvidence> = entries.into_iter().flatten().rev().collect();
+    (ordered, total_lines)
+}
+
+fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, state: &Mutex<State>, save_lock: &Mutex<SaveCursor>) {
+    enum AuditWrite {
+        None,
+        Append(Vec<DecisionAuditEntry>),
+        Rewrite(Vec<DecisionAuditEntry>),
+    }
+    enum OutboundWrite {
+        None,
+        Append(Vec<OutboundEvidence>),
+        Rewrite(Vec<OutboundEvidence>),
+    }
+
+    let mut cursor = save_lock.lock().unwrap();
+    let (generation, core, scores, dup_pairs, audit_op, outbound_op) = {
+        let mut st = state.lock().unwrap();
+        if !st.dirty.any() {
+            return;
+        }
+        st.save_gen += 1;
+        let generation = st.save_gen;
+        let dirty = std::mem::take(&mut st.dirty);
+        let core = dirty.core.then(|| build_core_file(&st));
+        let scores = dirty.scores.then(|| ScoresCacheFile { schema_version: CURRENT_STORAGE_VERSION, scores: st.scores.clone() });
+        let dup_pairs = dirty.dup_pairs.then(|| DupPairsCacheFile { schema_version: CURRENT_STORAGE_VERSION, dup_pairs: st.dup_pairs.clone() });
+        let audit_op =
+            if dirty.audit_rewrite || (!dirty.audit_append.is_empty() && cursor.audit_lines + dirty.audit_append.len() > MAX_AUDIT_COMPACT_LINES) {
+                AuditWrite::Rewrite(st.decision_audit.iter().rev().cloned().collect())
+            } else if !dirty.audit_append.is_empty() {
+                AuditWrite::Append(dirty.audit_append)
+            } else {
+                AuditWrite::None
+            };
+        let outbound_compact_cap = (st.outbound.len().saturating_mul(2)).max(MAX_OUTBOUND_COMPACT_LINES);
+        let outbound_op = if dirty.outbound_rewrite
+            || (!dirty.outbound_append.is_empty() && cursor.outbound_lines + dirty.outbound_append.len() > outbound_compact_cap)
+        {
+            OutboundWrite::Rewrite(st.outbound.iter().rev().cloned().collect())
+        } else if !dirty.outbound_append.is_empty() {
+            OutboundWrite::Append(dirty.outbound_append)
+        } else {
+            OutboundWrite::None
+        };
+        (generation, core, scores, dup_pairs, audit_op, outbound_op)
+    };
+
+    if let Some(dir) = paths.core.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.exists()
+    {
+        let _ = crate::private_file::ensure_private_dir(dir);
+    }
+
+    if let Some(ref scores_file) = scores
+        && generation > cursor.scores_gen
+    {
+        match crate::private_file::write_typed_json_atomic(&paths.scores, scores_file) {
+            Ok(()) => cursor.scores_gen = generation,
+            Err(error) => log_persist_error(logger, &paths.scores, &error),
+        }
+    }
+    if let Some(ref dup_file) = dup_pairs
+        && generation > cursor.dup_pairs_gen
+    {
+        match crate::private_file::write_typed_json_atomic(&paths.dup_pairs, dup_file) {
+            Ok(()) => cursor.dup_pairs_gen = generation,
+            Err(error) => log_persist_error(logger, &paths.dup_pairs, &error),
+        }
+    }
+    match audit_op {
+        AuditWrite::None => {}
+        AuditWrite::Append(entries) => match crate::private_file::append_typed_jsonl(&paths.decision_audit, &entries) {
+            Ok(()) => cursor.audit_lines += entries.len(),
+            Err(error) => log_persist_error(logger, &paths.decision_audit, &error),
+        },
+        AuditWrite::Rewrite(entries) => match crate::private_file::write_typed_jsonl_atomic(&paths.decision_audit, &entries) {
+            Ok(()) => cursor.audit_lines = entries.len(),
+            Err(error) => log_persist_error(logger, &paths.decision_audit, &error),
+        },
+    }
+    match outbound_op {
+        OutboundWrite::None => {}
+        OutboundWrite::Append(entries) => match crate::private_file::append_typed_jsonl(&paths.outbound, &entries) {
+            Ok(()) => cursor.outbound_lines += entries.len(),
+            Err(error) => log_persist_error(logger, &paths.outbound, &error),
+        },
+        OutboundWrite::Rewrite(entries) => match crate::private_file::write_typed_jsonl_atomic(&paths.outbound, &entries) {
+            Ok(()) => cursor.outbound_lines = entries.len(),
+            Err(error) => log_persist_error(logger, &paths.outbound, &error),
+        },
+    }
+    if let Some(ref core_file) = core {
+        persist_core_generation(&paths.core, logger, &mut cursor, generation, core_file);
+    }
+}
+
 impl ForYou {
-    /// Load `for-you.json` from `path`; a missing or unreadable file starts empty.
+    /// Load split For you state from `path` (transparently migrating any legacy monolithic `for-you.json`).
     #[cfg(test)]
     pub fn open(path: PathBuf) -> Self {
         Self::open_with_logger(path, None)
     }
 
-    /// Load `for-you.json` from `path`, logging any read, parse, or persistence error via `logger`.
+    /// Load split For you state from `path`, logging any read, parse, or persistence error via `logger`.
     pub fn open_with_logger(path: PathBuf, logger: Option<crate::log::Logger>) -> Self {
+        let paths = StorePaths::from_core(path);
         let mut state = State::default();
-        let raw = match crate::private_file::read_state_text(&path) {
-            Ok(raw) => raw,
+        let mut cursor = SaveCursor::default();
+        let mut needs_migration = false;
+
+        let loaded_core: Option<CoreStateFile> = match crate::private_file::read_typed_json(&paths.core) {
+            Ok(core) => core,
             Err(error) => {
                 if let Some(log) = &logger {
-                    log.warn("for-you state could not be read; starting empty", json!({ "path": path.display().to_string(), "error": error }));
+                    log.warn("for-you state is invalid JSON; starting empty", json!({ "path": paths.core.display().to_string(), "error": error }));
                 }
                 None
             }
         };
-        let saved = raw.and_then(|raw| match serde_json::from_str::<Value>(&raw) {
-            Ok(val) => Some(val),
+
+        if let Some(core) = loaded_core {
+            if core.schema_version < CURRENT_STORAGE_VERSION {
+                needs_migration = true;
+            }
+            for (id, entry) in core.dismissed {
+                state.dismissed.insert(id, (entry.fp, entry.at));
+            }
+            for (id, entry) in core.done {
+                state.done.insert(id, (entry.fp, entry.at));
+            }
+            for (id, until) in core.snoozed {
+                if until > 0 {
+                    state.snoozed.insert(id, until);
+                }
+            }
+            for (id, ts) in core.first_seen {
+                if ts > 0 {
+                    state.first_seen.insert(id, ts);
+                }
+            }
+            state.posted = core.posted.into_iter().filter_map(PostedItem::sanitized).collect();
+            state.action_log = core.action_log.into_iter().take(MAX_ACTION_LOG).collect();
+            state.acted_fingerprints = core.acted_fingerprints;
+            state.protected_senders = core.protected_senders.into_iter().collect();
+            state.checked_outbound_pairs = core.checked_outbound_pairs.into_iter().collect();
+            state.no_auto_complete = core.no_auto_complete.into_iter().collect();
+            state.auto_review_last_at = core.auto_review.last_at.max(0);
+            state.auto_review_seen = core.auto_review.seen;
+            state.snapshot.items = core.items.into_iter().map(ForYouItemDisk::into_item).collect();
+            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
+            state.snapshot.filtered = core.filtered;
+            state.snapshot.filtered_count = core.filtered_count;
+            state.snapshot.model = core.model;
+            state.snapshot.updated_at = core.updated_at;
+
+            if needs_migration {
+                state.scores = core.scores;
+                state.dup_pairs = core.dup_pairs;
+                state.decision_audit = core.decision_audit.into_iter().take(MAX_AUDIT_ENTRIES).collect();
+                state.outbound = core.outbound;
+            }
+        }
+
+        // Load sibling volatile caches & append-only JSONL logs (tolerating corrupt/missing caches).
+        match crate::private_file::read_typed_json::<ScoresCacheFile>(&paths.scores) {
+            Ok(Some(file)) => {
+                if !needs_migration || state.scores.is_empty() {
+                    state.scores = file.scores;
+                }
+            }
+            Ok(None) => {}
             Err(error) => {
                 if let Some(log) = &logger {
                     log.warn(
-                        "for-you state is invalid JSON; starting empty",
-                        json!({ "path": path.display().to_string(), "error": error.to_string() }),
+                        "for-you scores cache is invalid; rebuilding cleanly",
+                        json!({ "path": paths.scores.display().to_string(), "error": error }),
                     );
                 }
-                None
             }
-        });
-        let parse_fp_entry = |val: &Value| -> Option<(String, i64)> {
-            let obj = val.as_object()?;
-            let fp = obj.get("fp")?.as_str()?;
-            let at = obj.get("at").and_then(Value::as_i64).unwrap_or(0);
-            Some((fp.to_string(), at))
-        };
-        if let Some(saved) = saved {
-            if let Some(scores) = saved["scores"].as_object() {
-                for (fp, val) in scores {
-                    if let Some(score) = CachedScore::from_json(val) {
-                        state.scores.insert(fp.clone(), score);
-                    }
-                }
-            }
-            if let Some(dismissed) = saved["dismissed"].as_object() {
-                for (id, entry) in dismissed {
-                    if let Some(parsed) = parse_fp_entry(entry) {
-                        state.dismissed.insert(id.clone(), parsed);
-                    }
-                }
-            }
-            if let Some(done) = saved["done"].as_object() {
-                for (id, entry) in done {
-                    if let Some(parsed) = parse_fp_entry(entry) {
-                        state.done.insert(id.clone(), parsed);
-                    }
-                }
-            }
-            if let Some(snoozed) = saved["snoozed"].as_object() {
-                for (id, until) in snoozed {
-                    if let Some(until) = until.as_i64().filter(|t| *t > 0) {
-                        state.snoozed.insert(id.clone(), until);
-                    }
-                }
-            }
-            if let Some(first_seen) = saved["firstSeen"].as_object() {
-                for (id, ts) in first_seen {
-                    if let Some(ts) = ts.as_i64().filter(|t| *t > 0) {
-                        state.first_seen.insert(id.clone(), ts);
-                    }
-                }
-            }
-            if let Some(posted) = saved["posted"].as_array() {
-                state.posted = posted.iter().filter_map(PostedItem::from_json).collect();
-            }
-            if let Some(log) = saved["actionLog"].as_array() {
-                state.action_log = log.iter().filter_map(ActionEntry::from_json).take(MAX_ACTION_LOG).collect();
-            }
-            if let Some(audit) = saved["decisionAudit"].as_array() {
-                state.decision_audit = audit.iter().filter_map(DecisionAuditEntry::from_json).take(MAX_AUDIT_ENTRIES).collect();
-            }
-            if let Some(acted) = saved["actedFingerprints"].as_object() {
-                for (fp, act_id) in acted {
-                    if let Some(act_id) = act_id.as_str() {
-                        state.acted_fingerprints.insert(fp.clone(), act_id.to_string());
-                    }
-                }
-            }
-            if let Some(protected) = saved["protectedSenders"].as_array() {
-                for entry in protected.iter().filter_map(Value::as_str) {
-                    state.protected_senders.insert(entry.to_string());
-                }
-            }
-            if let Some(outbound) = saved["outbound"].as_array() {
-                state.outbound = outbound.iter().filter_map(OutboundEvidence::from_json).collect();
-            }
-            if let Some(checked) = saved["checkedOutboundPairs"].as_array() {
-                for entry in checked.iter().filter_map(Value::as_str) {
-                    state.checked_outbound_pairs.insert(entry.to_string());
-                }
-            }
-            if let Some(no_auto) = saved["noAutoComplete"].as_array() {
-                for entry in no_auto.iter().filter_map(Value::as_str) {
-                    state.no_auto_complete.insert(entry.to_string());
-                }
-            }
-            if let Some(dups) = saved["dupPairs"].as_object() {
-                for (key, is_dup) in dups {
-                    if let Some(val) = is_dup.as_bool() {
-                        state.dup_pairs.insert(key.clone(), val);
-                    }
-                }
-            }
-            if let Some(review) = saved["autoReview"].as_object() {
-                state.auto_review_last_at = review.get("lastAt").and_then(Value::as_i64).unwrap_or(0).max(0);
-                if let Some(seen) = review.get("seen").and_then(Value::as_object) {
-                    for (id, fp) in seen {
-                        if let Some(fp) = fp.as_str() {
-                            state.auto_review_seen.insert(id.clone(), fp.to_string());
-                        }
-                    }
-                }
-            }
-            if let Some(items) = saved["items"].as_array() {
-                state.snapshot.items = items.iter().filter_map(ForYouItem::from_json).collect();
-            }
-            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
-            state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
-            state.snapshot.filtered = saved["filtered"].as_bool().unwrap_or(false);
-            state.snapshot.filtered_count = saved["filteredCount"].as_u64().unwrap_or(0) as usize;
-            state.snapshot.model = saved["model"].as_str().map(str::to_string);
-            state.snapshot.updated_at = saved["updatedAt"].as_str().map(str::to_string);
         }
-        Self {
-            path,
+        match crate::private_file::read_typed_json::<DupPairsCacheFile>(&paths.dup_pairs) {
+            Ok(Some(file)) => {
+                if !needs_migration || state.dup_pairs.is_empty() {
+                    state.dup_pairs = file.dup_pairs;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                if let Some(log) = &logger {
+                    log.warn(
+                        "for-you dup_pairs cache is invalid; rebuilding cleanly",
+                        json!({ "path": paths.dup_pairs.display().to_string(), "error": error }),
+                    );
+                }
+            }
+        }
+        let (audit_from_jsonl, audit_lines) = load_audit_jsonl(&paths.decision_audit, logger.as_ref());
+        if !needs_migration || !audit_from_jsonl.is_empty() {
+            state.decision_audit = audit_from_jsonl;
+            cursor.audit_lines = audit_lines;
+        }
+        let (outbound_from_jsonl, outbound_lines) = load_outbound_jsonl(&paths.outbound, logger.as_ref());
+        if !needs_migration || !outbound_from_jsonl.is_empty() {
+            state.outbound = outbound_from_jsonl;
+            cursor.outbound_lines = outbound_lines;
+        }
+
+        if needs_migration {
+            // Write split caches/logs first, then atomically rewrite `for-you.json` at schemaVersion 2
+            // so a crash midway never loses legacy data.
+            state.dirty.core = true;
+            state.dirty.scores = !state.scores.is_empty();
+            state.dirty.dup_pairs = !state.dup_pairs.is_empty();
+            state.dirty.audit_rewrite = !state.decision_audit.is_empty();
+            state.dirty.outbound_rewrite = !state.outbound.is_empty();
+        }
+
+        let store = Self {
+            paths,
             logger,
-            state: Mutex::new(state),
+            state: Arc::new(Mutex::new(state)),
             doc_cache: Mutex::new(LocalDocCache::default()),
             action_lock: Mutex::new(()),
-            save_lock: Mutex::new(0),
+            save_lock: Arc::new(Mutex::new(cursor)),
+            ocr: Arc::new(OcrCoordinator::new()),
+            ocr_thread: Mutex::new(None),
+        };
+        if needs_migration {
+            store.flush_dirty();
+        }
+        store
+    }
+
+    /// Register a callback fired when the background OCR worker populates outbound OCR text.
+    pub fn set_ocr_complete_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.ocr.on_complete.lock().unwrap() = Some(cb);
+    }
+
+    /// Override the OCR execution function in tests for deterministic slow/fast OCR without `tesseract`.
+    #[cfg(test)]
+    pub(crate) fn set_ocr_runner(&self, runner: OcrRunner) {
+        *self.ocr.runner.lock().unwrap() = runner;
+    }
+
+    /// Wait until all queued and in-flight background OCR jobs finish (or `timeout` elapses).
+    #[cfg(test)]
+    pub fn wait_for_ocr_idle(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut q = self.ocr.queue.lock().unwrap();
+        while (!q.pending.is_empty() || q.running > 0) && !q.stopped {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (guard, _) = self.ocr.idle.wait_timeout(q, rem).unwrap();
+            q = guard;
+        }
+        true
+    }
+
+    /// Stop the background OCR worker (aborting any in-flight `tesseract` child) and join its thread.
+    pub fn shutdown(&self) {
+        self.ocr.abort.abort();
+        {
+            let mut q = self.ocr.queue.lock().unwrap();
+            q.stopped = true;
+            q.pending.clear();
+            q.active_ids.clear();
+            q.path_waiters.clear();
+            self.ocr.wake.notify_all();
+            self.ocr.idle.notify_all();
+        }
+        if let Some(handle) = self.ocr_thread.lock().unwrap().take() {
+            let _ = handle.join();
         }
     }
 
-    fn snapshot_json(state: &State) -> Value {
+    /// Queue any pending outbound screenshot images for asynchronous background OCR without blocking.
+    /// Deduplicates both by outbound id and by image path.
+    pub fn enqueue_pending_ocr(&self, env: &Env, owner_home: &Path) {
         let now = clock::now_ms();
-        let scores: Map<String, Value> = state.scores.iter().map(|(fp, score)| (fp.clone(), score.to_json())).collect();
-        let dismissed: Map<String, Value> = state.dismissed.iter().map(|(id, (fp, at))| (id.clone(), json!({ "fp": fp, "at": at }))).collect();
-        let done: Map<String, Value> = state.done.iter().map(|(id, (fp, at))| (id.clone(), json!({ "fp": fp, "at": at }))).collect();
-        let snoozed: Map<String, Value> =
-            state.snoozed.iter().filter(|(_, until)| **until > now).map(|(id, until)| (id.clone(), json!(until))).collect();
-        let first_seen: Map<String, Value> = state.first_seen.iter().map(|(id, ts)| (id.clone(), json!(ts))).collect();
-        let acted: Map<String, Value> = state.acted_fingerprints.iter().map(|(fp, id)| (fp.clone(), Value::String(id.clone()))).collect();
-        let mut protected: Vec<&String> = state.protected_senders.iter().collect();
-        protected.sort();
-        let mut checked_pairs: Vec<&String> = state.checked_outbound_pairs.iter().collect();
-        checked_pairs.sort();
-        let mut no_auto: Vec<&String> = state.no_auto_complete.iter().collect();
-        no_auto.sort();
-        let dup_pairs: Map<String, Value> = state.dup_pairs.iter().map(|(k, v)| (k.clone(), Value::Bool(*v))).collect();
-        let auto_review_seen: Map<String, Value> = state.auto_review_seen.iter().map(|(id, fp)| (id.clone(), Value::String(fp.clone()))).collect();
-        json!({
-            "scores": scores,
-            "dismissed": dismissed,
-            "done": done,
-            "snoozed": snoozed,
-            "firstSeen": first_seen,
-            "posted": state.posted.iter().map(PostedItem::to_json).collect::<Vec<_>>(),
-            "actionLog": state.action_log.iter().map(ActionEntry::to_json).collect::<Vec<_>>(),
-            "decisionAudit": state.decision_audit.iter().map(DecisionAuditEntry::to_json).collect::<Vec<_>>(),
-            "actedFingerprints": acted,
-            "protectedSenders": protected,
-            "outbound": state.outbound.iter().map(OutboundEvidence::to_json).collect::<Vec<_>>(),
-            "checkedOutboundPairs": checked_pairs,
-            "noAutoComplete": no_auto,
-            "dupPairs": dup_pairs,
-            "autoReview": { "lastAt": state.auto_review_last_at, "seen": auto_review_seen },
-            "items": state.snapshot.items.iter().map(ForYouItem::to_json).collect::<Vec<_>>(),
-            "filtered": state.snapshot.filtered,
-            "filteredCount": state.snapshot.filtered_count,
-            "model": state.snapshot.model,
-            "updatedAt": state.snapshot.updated_at,
-        })
-    }
-
-    fn save_and_unlock(&self, mut state: std::sync::MutexGuard<'_, State>) {
-        state.save_gen += 1;
-        let generation = state.save_gen;
-        let body = Self::snapshot_json(&state);
-        drop(state);
-        self.persist_generation(generation, &body);
-    }
-
-    fn persist_generation(&self, generation: u64, body: &Value) {
-        let mut last_saved = self.save_lock.lock().unwrap();
-        if generation <= *last_saved {
+        let pending: Vec<(String, PathBuf)> = {
+            let state = self.state.lock().unwrap();
+            if state.outbound.is_empty() {
+                return;
+            }
+            state
+                .outbound
+                .iter()
+                .filter(|ev| !ev.ocr_done && (ev.at <= 0 || now.saturating_sub(ev.at) <= OUTBOUND_WINDOW_MS))
+                .filter_map(|ev| ev.media_path.as_ref().map(|p| (ev.id.clone(), PathBuf::from(p))))
+                .collect()
+        };
+        if pending.is_empty() {
             return;
         }
-        match crate::private_file::write_json_compact_atomic(&self.path, body) {
-            Ok(()) => {
-                *last_saved = generation;
+        let mut enqueued_any = false;
+        {
+            let mut q = self.ocr.queue.lock().unwrap();
+            if q.stopped {
+                return;
             }
-            Err(error) => {
-                if let Some(log) = &self.logger {
-                    log.error("failed to persist for-you state", json!({ "path": self.path.display().to_string(), "error": error.to_string() }));
+            for (ev_id, path) in pending {
+                if !q.active_ids.insert(ev_id.clone()) {
+                    continue;
+                }
+                if let Some(waiters) = q.path_waiters.get_mut(&path) {
+                    waiters.push(ev_id);
                 } else {
-                    eprintln!("for-youd: failed to persist {}: {error}", self.path.display());
+                    q.path_waiters.insert(path.clone(), vec![ev_id]);
+                    q.pending.push_back(OcrJob { image_path: path, env: env.clone(), owner_home: owner_home.to_path_buf() });
+                    enqueued_any = true;
                 }
             }
+            if enqueued_any {
+                self.ocr.wake.notify_one();
+            }
         }
+        if enqueued_any {
+            self.ensure_ocr_worker_started();
+        }
+    }
+
+    fn ensure_ocr_worker_started(&self) {
+        let mut slot = self.ocr_thread.lock().unwrap();
+        if slot.is_some() || self.ocr.queue.lock().unwrap().stopped {
+            return;
+        }
+        let paths = self.paths.clone();
+        let logger = self.logger.clone();
+        let state = self.state.clone();
+        let save_lock = self.save_lock.clone();
+        let ocr = self.ocr.clone();
+        *slot = Some(std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut q = ocr.queue.lock().unwrap();
+                    while q.pending.is_empty() && !q.stopped {
+                        q = ocr.wake.wait(q).unwrap();
+                    }
+                    if q.stopped {
+                        break;
+                    }
+                    let job = q.pending.pop_front().expect("non-empty ocr queue");
+                    q.running += 1;
+                    job
+                };
+                let runner = ocr.runner.lock().unwrap().clone();
+                let ocr_text = runner(&job.image_path, &job.env, &job.owner_home, &ocr.abort);
+                let aborted = ocr.abort.is_aborted() || ocr.queue.lock().unwrap().stopped;
+
+                let ev_ids = {
+                    let mut q = ocr.queue.lock().unwrap();
+                    let ids = q.path_waiters.remove(&job.image_path).unwrap_or_default();
+                    for id in &ids {
+                        q.active_ids.remove(id);
+                    }
+                    ids
+                };
+
+                let mut updated_any = false;
+                let mut updated_non_empty = false;
+                if !aborted && !ev_ids.is_empty() {
+                    let text = ocr_text.unwrap_or_default();
+                    let has_text = !text.is_empty();
+                    {
+                        let mut st = state.lock().unwrap();
+                        for ev_id in &ev_ids {
+                            let mut updated_ev = None;
+                            if let Some(ev) = st.outbound.iter_mut().find(|e| e.id == *ev_id) {
+                                ev.ocr_text = text.clone();
+                                ev.ocr_done = true;
+                                ev.media_path = None;
+                                updated_ev = Some(ev.clone());
+                            }
+                            if let Some(ev) = updated_ev {
+                                st.dirty.outbound_append.push(ev);
+                                updated_any = true;
+                                updated_non_empty |= has_text;
+                            }
+                        }
+                    }
+                    if updated_any {
+                        flush_dirty_state(&paths, logger.as_ref(), &state, &save_lock);
+                    }
+                }
+
+                if updated_non_empty
+                    && !aborted
+                    && let Some(cb) = ocr.on_complete.lock().unwrap().clone()
+                {
+                    cb();
+                }
+
+                let mut q = ocr.queue.lock().unwrap();
+                q.running = q.running.saturating_sub(1);
+                if q.pending.is_empty() && q.running == 0 {
+                    ocr.idle.notify_all();
+                }
+            }
+        }));
+    }
+
+    fn touch_audit(state: &mut State, pred: impl Fn(&DecisionAuditEntry) -> bool, mutate: impl FnOnce(&mut DecisionAuditEntry)) {
+        if let Some(entry) = state.decision_audit.iter_mut().find(|e| pred(e)) {
+            mutate(entry);
+            let snapshot = entry.clone();
+            state.dirty.audit_append.push(snapshot);
+        }
+    }
+
+    fn flush_dirty(&self) {
+        flush_dirty_state(&self.paths, self.logger.as_ref(), &self.state, &self.save_lock);
+    }
+
+    fn save_and_unlock(&self, state: std::sync::MutexGuard<'_, State>) {
+        drop(state);
+        self.flush_dirty();
+    }
+
+    #[cfg(test)]
+    fn persist_core_for_test(&self, generation: u64, core: &CoreStateFile) {
+        let mut cursor = self.save_lock.lock().unwrap();
+        persist_core_generation(&self.paths.core, self.logger.as_ref(), &mut cursor, generation, core);
     }
 
     fn trim_caches(state: &mut State) {
@@ -2450,9 +3095,14 @@ impl ForYou {
             for (key, _) in entries.into_iter().take(state.scores.len() - MAX_CACHED_SCORES) {
                 state.scores.remove(&key);
             }
+            state.dirty.scores = true;
         }
         let now = clock::now_ms();
+        let snoozed_before = state.snoozed.len();
         state.snoozed.retain(|_, until| *until > now);
+        if state.snoozed.len() != snoozed_before {
+            state.dirty.core = true;
+        }
         state.failed_actions.retain(|_, failed_at| now.saturating_sub(*failed_at) < FAILED_ACTION_BACKOFF_MS);
         if state.first_seen.len() > MAX_CACHED_SCORES {
             let mut entries: Vec<(String, i64)> = state.first_seen.iter().map(|(k, v)| (k.clone(), *v)).collect();
@@ -2460,12 +3110,15 @@ impl ForYou {
             for (key, _) in entries.into_iter().take(state.first_seen.len() - MAX_CACHED_SCORES) {
                 state.first_seen.remove(&key);
             }
+            state.dirty.core = true;
         }
         if state.action_log.len() > MAX_ACTION_LOG {
             state.action_log.truncate(MAX_ACTION_LOG);
+            state.dirty.core = true;
         }
         if state.decision_audit.len() > MAX_AUDIT_ENTRIES {
             state.decision_audit.truncate(MAX_AUDIT_ENTRIES);
+            state.dirty.audit_rewrite = true;
         }
         if state.acted_fingerprints.len() > MAX_CACHED_SCORES {
             let live_ids: HashSet<&str> = state.action_log.iter().map(|e| e.id.as_str()).collect();
@@ -2476,13 +3129,26 @@ impl ForYou {
             for (_, key) in keys.into_iter().take(extra) {
                 state.acted_fingerprints.remove(&key);
             }
+            state.dirty.core = true;
         }
+        let outbound_before = state.outbound.len();
         state.outbound.retain(|ev| ev.at <= 0 || now.saturating_sub(ev.at) <= OUTBOUND_WINDOW_MS);
+        if state.outbound.len() != outbound_before {
+            state.dirty.outbound_rewrite = true;
+        }
         let live_outbound: HashSet<&str> = state.outbound.iter().map(|ev| ev.id.as_str()).collect();
+        let checked_before = state.checked_outbound_pairs.len();
         state.checked_outbound_pairs.retain(|key| key.rsplit_once('|').is_some_and(|(_, ev_id)| live_outbound.contains(ev_id)));
+        if state.checked_outbound_pairs.len() != checked_before {
+            state.dirty.core = true;
+        }
         if !state.scores.is_empty() || !state.fingerprints.is_empty() {
             let live_fps: HashSet<&str> = state.scores.keys().chain(state.fingerprints.values()).map(String::as_str).collect();
+            let dups_before = state.dup_pairs.len();
             state.dup_pairs.retain(|key, _| key.split_once('|').is_some_and(|(a, b)| live_fps.contains(a) && live_fps.contains(b)));
+            if state.dup_pairs.len() != dups_before {
+                state.dirty.dup_pairs = true;
+            }
         }
     }
 
@@ -2512,6 +3178,7 @@ impl ForYou {
         for (id, tok) in tokens {
             state.auto_review_seen.insert(id, tok);
         }
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
         Some(claim)
@@ -2522,6 +3189,7 @@ impl ForYou {
         let mut state = self.state.lock().unwrap();
         state.auto_review_last_at = claim.prev_last_at;
         state.auto_review_seen = claim.prev_seen;
+        state.dirty.core = true;
         self.save_and_unlock(state);
     }
 
@@ -2537,6 +3205,7 @@ impl ForYou {
         for (id, tok) in tokens {
             state.auto_review_seen.insert(id, tok);
         }
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
     }
@@ -2557,6 +3226,8 @@ impl ForYou {
         let removed = state.decision_audit.len();
         if removed > 0 {
             state.decision_audit.clear();
+            state.dirty.audit_append.clear();
+            state.dirty.audit_rewrite = true;
             self.save_and_unlock(state);
         }
         removed
@@ -2633,6 +3304,7 @@ impl ForYou {
         state.no_auto_complete.remove(&item.id);
         state.snoozed.remove(&item.id);
         state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
+        state.dirty.core = true;
         self.save_and_unlock(state);
         item
     }
@@ -2642,25 +3314,28 @@ impl ForYou {
     pub fn record_outbound(&self, activity: crate::inbox::OutboundActivity) -> bool {
         let mut state = self.state.lock().unwrap();
         let now = clock::now_ms();
+        let before_len = state.outbound.len();
         state.outbound.retain(|ev| ev.at <= 0 || now.saturating_sub(ev.at) <= OUTBOUND_WINDOW_MS);
+        if state.outbound.len() != before_len {
+            state.dirty.outbound_rewrite = true;
+        }
         if state.outbound.iter().any(|ev| ev.id == activity.id) {
             return false;
         }
         let media_path = activity.media_path.map(|p| p.to_string_lossy().into_owned());
         let ocr_done = media_path.is_none();
-        state.outbound.insert(
-            0,
-            OutboundEvidence {
-                id: activity.id,
-                source: clean_line(&activity.source, 32),
-                chat: clean_line(&activity.chat, MAX_FROM),
-                text: clean_line(&activity.text, 400),
-                at: if activity.at > 0 { activity.at } else { now },
-                media_path,
-                ocr_done,
-                ocr_text: String::new(),
-            },
-        );
+        let ev = OutboundEvidence {
+            id: activity.id,
+            source: clean_line(&activity.source, 32),
+            chat: clean_line(&activity.chat, MAX_FROM),
+            text: clean_line(&activity.text, 400),
+            at: if activity.at > 0 { activity.at } else { now },
+            media_path,
+            ocr_done,
+            ocr_text: String::new(),
+        };
+        state.outbound.insert(0, ev.clone());
+        state.dirty.outbound_append.push(ev);
         self.save_and_unlock(state);
         true
     }
@@ -2679,6 +3354,7 @@ impl ForYou {
         };
         Self::trim_caches(&mut state);
         state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
+        state.dirty.core = true;
         self.save_and_unlock(state);
         changed
     }
@@ -2695,10 +3371,15 @@ impl ForYou {
         if undo {
             let removed = state.dismissed.remove(id).is_some();
             if removed {
-                if let Some(entry) = state.decision_audit.iter_mut().find(|e| e.item_id == id && e.outcome.as_deref() == Some("dismissed")) {
-                    entry.outcome = None;
-                    entry.outcome_at = None;
-                }
+                Self::touch_audit(
+                    &mut state,
+                    |e| e.item_id == id && e.outcome.as_deref() == Some("dismissed"),
+                    |entry| {
+                        entry.outcome = None;
+                        entry.outcome_at = None;
+                    },
+                );
+                state.dirty.core = true;
                 self.save_and_unlock(state);
             }
             return removed;
@@ -2714,11 +3395,16 @@ impl ForYou {
             .unwrap_or_else(|| "*".to_string());
         let now = clock::now_ms();
         state.dismissed.insert(id.to_string(), (fp, now));
-        if let Some(entry) = state.decision_audit.iter_mut().find(|e| e.item_id == id) {
-            entry.outcome = Some("dismissed".to_string());
-            entry.outcome_at = Some(now);
-        }
+        Self::touch_audit(
+            &mut state,
+            |e| e.item_id == id,
+            |entry| {
+                entry.outcome = Some("dismissed".to_string());
+                entry.outcome_at = Some(now);
+            },
+        );
         state.snapshot.items.retain(|item| item.id != id);
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
         true
@@ -2779,10 +3465,14 @@ impl ForYou {
             }
         }
         state.snoozed.remove(id);
-        if let Some(audit) = state.decision_audit.iter_mut().find(|e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == id) {
-            audit.outcome = Some("done".to_string());
-            audit.outcome_at = Some(now);
-        }
+        Self::touch_audit(
+            &mut state,
+            |e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == id,
+            |audit| {
+                audit.outcome = Some("done".to_string());
+                audit.outcome_at = Some(now);
+            },
+        );
         let entry = ActionEntry {
             id: format!("act-{}", &crate::random::uuid()[..8]),
             item_id: id.to_string(),
@@ -2804,6 +3494,7 @@ impl ForYou {
         state.action_log.insert(0, entry.clone());
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         state.snapshot.snoozed = active_snoozes(&state.snoozed, now);
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
         Ok(entry)
@@ -2831,16 +3522,21 @@ impl ForYou {
             state.no_auto_complete.insert(id.to_string());
         }
         if changed {
-            if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == id && e.outcome.as_deref() == Some("done")) {
-                if was_auto {
-                    audit.outcome = Some("undone".to_string());
-                    audit.outcome_at = Some(clock::now_ms());
-                } else {
-                    audit.outcome = None;
-                    audit.outcome_at = None;
-                }
-            }
+            Self::touch_audit(
+                &mut state,
+                |e| e.item_id == id && e.outcome.as_deref() == Some("done"),
+                |audit| {
+                    if was_auto {
+                        audit.outcome = Some("undone".to_string());
+                        audit.outcome_at = Some(clock::now_ms());
+                    } else {
+                        audit.outcome = None;
+                        audit.outcome_at = None;
+                    }
+                },
+            );
             state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            state.dirty.core = true;
             Self::trim_caches(&mut state);
             self.save_and_unlock(state);
         }
@@ -2918,11 +3614,11 @@ impl ForYou {
             };
             let now = clock::now_ms();
             let mut state = self.state.lock().unwrap();
+            let mut chunk_succeeded = 0usize;
             for (candidate, result) in chunk.iter().zip(resp.results.iter()) {
                 if let Some(score) = parse_ambient_score(result, now) {
                     let kept = score.passes_ambient(candidate);
-                    state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
-                    state.decision_audit.push_front(DecisionAuditEntry {
+                    let audit_entry = DecisionAuditEntry {
                         fingerprint: candidate.fingerprint.clone(),
                         item_id: candidate.id.clone(),
                         kind: candidate.kind.clone(),
@@ -2945,18 +3641,22 @@ impl ForYou {
                         auto_action: None,
                         outcome: None,
                         outcome_at: None,
-                    });
+                    };
+                    state.decision_audit.retain(|e| e.fingerprint != candidate.fingerprint);
+                    state.decision_audit.push_front(audit_entry.clone());
+                    state.dirty.audit_append.push(audit_entry);
                     known.insert(candidate.fingerprint.clone(), score.clone());
                     state.scores.insert(candidate.fingerprint.clone(), score);
                     succeeded += 1;
+                    chunk_succeeded += 1;
                 } else if first_error.is_none() {
                     first_error = result["error"].as_str().map(str::to_string);
                 }
             }
-            if succeeded > 0 {
+            if chunk_succeeded > 0 {
                 last_model = Some(resp.model);
+                state.dirty.scores = true;
                 Self::trim_caches(&mut state);
-                state.dirty_disk = true;
             }
         }
         if succeeded == 0 {
@@ -2964,8 +3664,7 @@ impl ForYou {
             return (known, None, false, Some(err));
         }
         if persist {
-            let mut state = self.state.lock().unwrap();
-            state.dirty_disk = false;
+            let state = self.state.lock().unwrap();
             self.save_and_unlock(state);
         }
         (known, last_model, true, first_error)
@@ -3091,23 +3790,28 @@ impl ForYou {
             for fp in new_failures {
                 state.failed_actions.insert(fp, now);
             }
+            let has_entries = !new_entries.is_empty();
             for (fp, entry, executed) in new_entries {
                 state.failed_actions.remove(&fp);
-                if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.fingerprint == fp) {
-                    audit.auto_action = Some(if entry.dry_run { format!("{} (dryRun)", entry.action) } else { entry.action.clone() });
-                }
+                Self::touch_audit(
+                    &mut state,
+                    |e| e.fingerprint == fp,
+                    |audit| {
+                        audit.auto_action = Some(if entry.dry_run { format!("{} (dryRun)", entry.action) } else { entry.action.clone() });
+                    },
+                );
                 state.acted_fingerprints.insert(fp, entry.id.clone());
                 if executed && let Some(items) = state.polled.get_mut(&entry.source) {
                     items.retain(|c| c.id != entry.item_id);
                 }
                 state.action_log.insert(0, entry);
             }
+            if has_entries {
+                state.dirty.core = true;
+            }
             Self::trim_caches(&mut state);
-            if persist {
-                state.dirty_disk = false;
+            if persist && state.dirty.any() {
                 self.save_and_unlock(state);
-            } else {
-                state.dirty_disk = true;
             }
         }
         executed_ids
@@ -3208,10 +3912,14 @@ impl ForYou {
             state.action_log.insert(0, entry.clone());
             entry
         };
-        if let Some(audit) = state.decision_audit.iter_mut().find(|e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == item_id) {
-            audit.outcome = Some(format!("manual_{action}"));
-            audit.outcome_at = Some(clock::now_ms());
-        }
+        Self::touch_audit(
+            &mut state,
+            |e| fp_opt.as_deref() == Some(e.fingerprint.as_str()) || e.item_id == item_id,
+            |audit| {
+                audit.outcome = Some(format!("manual_{action}"));
+                audit.outcome_at = Some(clock::now_ms());
+            },
+        );
         if let Some(fp) = fp_opt {
             state.acted_fingerprints.insert(fp, entry.id.clone());
         }
@@ -3220,6 +3928,7 @@ impl ForYou {
         }
         state.snapshot.items.retain(|i| i.id != item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
         Ok(entry)
@@ -3263,16 +3972,26 @@ impl ForYou {
             }
             if updated.evidence.is_some() {
                 state.no_auto_complete.insert(updated.item_id.clone());
-                if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == updated.item_id) {
-                    audit.outcome = Some("undone".to_string());
-                    audit.outcome_at = Some(clock::now_ms());
-                }
-            } else if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == updated.item_id && e.outcome.as_deref() == Some("done"))
-            {
-                audit.outcome = None;
-                audit.outcome_at = None;
+                Self::touch_audit(
+                    &mut state,
+                    |e| e.item_id == updated.item_id,
+                    |audit| {
+                        audit.outcome = Some("undone".to_string());
+                        audit.outcome_at = Some(clock::now_ms());
+                    },
+                );
+            } else {
+                Self::touch_audit(
+                    &mut state,
+                    |e| e.item_id == updated.item_id && e.outcome.as_deref() == Some("done"),
+                    |audit| {
+                        audit.outcome = None;
+                        audit.outcome_at = None;
+                    },
+                );
             }
             state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+            state.dirty.core = true;
             Self::trim_caches(&mut state);
             self.save_and_unlock(state);
             return Ok(updated);
@@ -3297,13 +4016,18 @@ impl ForYou {
         if let Some(key) = sender_key(&updated.source, &updated.from, updated.from_address.as_deref()) {
             state.protected_senders.insert(key);
         }
-        if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.item_id == updated.item_id) {
-            audit.outcome = Some("undone".to_string());
-            audit.outcome_at = Some(clock::now_ms());
-        }
+        Self::touch_audit(
+            &mut state,
+            |e| e.item_id == updated.item_id,
+            |audit| {
+                audit.outcome = Some("undone".to_string());
+                audit.outcome_at = Some(clock::now_ms());
+            },
+        );
         state.dismissed.remove(&updated.item_id);
         state.done.remove(&updated.item_id);
         state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+        state.dirty.core = true;
         Self::trim_caches(&mut state);
         self.save_and_unlock(state);
         Ok(updated)
@@ -3325,39 +4049,8 @@ impl ForYou {
     ) -> HashSet<String> {
         let mut completed_ids = HashSet::new();
         let now = clock::now_ms();
-        let pending_ocr: Vec<(String, PathBuf)> = {
-            let state = self.state.lock().unwrap();
-            if state.outbound.is_empty() {
-                return completed_ids;
-            }
-            state
-                .outbound
-                .iter()
-                .filter(|ev| !ev.ocr_done && (ev.at <= 0 || now.saturating_sub(ev.at) <= OUTBOUND_WINDOW_MS))
-                .filter_map(|ev| ev.media_path.as_ref().map(|p| (ev.id.clone(), PathBuf::from(p))))
-                .collect()
-        };
-        if !pending_ocr.is_empty() {
-            let mut ocr_results: Vec<(String, String)> = Vec::with_capacity(pending_ocr.len());
-            for (ev_id, path) in pending_ocr {
-                if abort.is_aborted() {
-                    break;
-                }
-                let text = run_local_ocr(&path, ctx.env, ctx.owner_home, abort).unwrap_or_default();
-                ocr_results.push((ev_id, text));
-            }
-            if !ocr_results.is_empty() {
-                let mut state = self.state.lock().unwrap();
-                for (ev_id, text) in ocr_results {
-                    if let Some(ev) = state.outbound.iter_mut().find(|e| e.id == ev_id) {
-                        ev.ocr_text = text;
-                        ev.ocr_done = true;
-                        ev.media_path = None;
-                        state.dirty_disk = true;
-                    }
-                }
-            }
-        }
+        // Offload any pending image OCR to the dedicated background worker so `refresh()` never blocks on tesseract.
+        self.enqueue_pending_ocr(ctx.env, ctx.owner_home);
         let (recent_outbound, checked_pairs, no_auto) = {
             let state = self.state.lock().unwrap();
             let recent: Vec<OutboundEvidence> = state
@@ -3498,7 +4191,7 @@ impl ForYou {
             let done_at = clock::now_ms();
             for key in newly_checked {
                 if state.checked_outbound_pairs.insert(key) {
-                    state.dirty_disk = true;
+                    state.dirty.core = true;
                 }
             }
             for (item_idx, ev_idx, prob, item_fp, ticked_file) in winners {
@@ -3514,11 +4207,15 @@ impl ForYou {
                     }
                 }
                 state.snoozed.remove(&item.id);
-                if let Some(audit) = state.decision_audit.iter_mut().find(|e| e.fingerprint == item_fp || e.item_id == item.id) {
-                    audit.auto_action = Some("auto_done".to_string());
-                    audit.outcome = Some("done".to_string());
-                    audit.outcome_at = Some(done_at);
-                }
+                Self::touch_audit(
+                    &mut state,
+                    |e| e.fingerprint == item_fp || e.item_id == item.id,
+                    |audit| {
+                        audit.auto_action = Some("auto_done".to_string());
+                        audit.outcome = Some("done".to_string());
+                        audit.outcome_at = Some(done_at);
+                    },
+                );
                 let entry = ActionEntry {
                     id: format!("act-{}", &crate::random::uuid()[..8]),
                     item_id: item.id.clone(),
@@ -3538,7 +4235,7 @@ impl ForYou {
                 };
                 state.action_log.insert(0, entry);
                 completed_ids.insert(item.id.clone());
-                state.dirty_disk = true;
+                state.dirty.core = true;
             }
         }
         completed_ids
@@ -3645,7 +4342,7 @@ impl ForYou {
                     for (key, is_dup) in new_cache {
                         state.dup_pairs.insert(key, is_dup);
                     }
-                    state.dirty_disk = true;
+                    state.dirty.dup_pairs = true;
                 }
             }
         }
@@ -3696,7 +4393,7 @@ impl ForYou {
             for candidate in &mut active {
                 if candidate.at <= 0 {
                     let ts = *state.first_seen.entry(candidate.id.clone()).or_insert_with(|| {
-                        state.dirty_disk = true;
+                        state.dirty.core = true;
                         scores.get(&candidate.fingerprint).map(|s| s.scored_at).filter(|t| *t > 0).unwrap_or(now_ms)
                     });
                     candidate.at = ts;
@@ -3756,7 +4453,7 @@ impl ForYou {
         let snoozed_before = state.snoozed.len();
         state.snoozed.retain(|_, until| *until > now_ms);
         if state.snoozed.len() != snoozed_before {
-            state.dirty_disk = true;
+            state.dirty.core = true;
         }
         // Drop stale un-executed shadow proposals whose source no longer configures that action.
         let mut pruned_ids = HashSet::new();
@@ -3769,7 +4466,7 @@ impl ForYou {
         });
         if !pruned_ids.is_empty() {
             state.acted_fingerprints.retain(|_, act_id| !pruned_ids.contains(act_id));
-            state.dirty_disk = true;
+            state.dirty.core = true;
         }
         let recent_actions: Vec<ActionEntry> = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
         let snoozed = active_snoozes(&state.snoozed, now_ms);
@@ -3788,9 +4485,11 @@ impl ForYou {
             || state.snapshot.filtered_count != snapshot.filtered_count
             || state.snapshot.model != snapshot.model;
         state.snapshot = snapshot.clone();
+        if snapshot_changed {
+            state.dirty.core = true;
+        }
         Self::trim_caches(&mut state);
-        if state.dirty_disk || snapshot_changed {
-            state.dirty_disk = false;
+        if state.dirty.any() {
             self.save_and_unlock(state);
         }
         (snapshot, decision_err)
@@ -5759,6 +6458,12 @@ mod tests {
             Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() })
         };
 
+        let ocr_callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ocr_cb = ocr_callbacks.clone();
+        store.set_ocr_complete_callback(Arc::new(move || {
+            ocr_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
         let empty_sources = BTreeMap::new();
         let ctx = RefreshContext {
             documents: &docs,
@@ -5768,6 +6473,13 @@ mod tests {
             owner_home: &scratch.0,
             has_decision_model: true,
         };
+        // First refresh queues OCR asynchronously without blocking on `tesseract`.
+        let (_initial_snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        assert!(store.wait_for_ocr_idle(Duration::from_secs(5)), "background OCR worker timed out");
+        assert_eq!(ocr_callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Next refresh (triggered by OCR callback in daemon) consumes cached OCR text and auto-completes the reminder.
         let (snap, err) = store.refresh(&ctx, &decider, &Abort::new());
         assert!(err.is_none());
         // 1. Reminder was auto-completed via OCR'd transfer screenshot and ticked in Reminders/Bills.md!
@@ -5784,12 +6496,13 @@ mod tests {
         assert_eq!(auto_act.evidence.as_deref(), Some("whatsapp (Villa Petulu)"));
         assert!((auto_act.confidence - 0.96).abs() < 0.01);
         assert_eq!(std::fs::read_to_string(&ocr_log).unwrap().lines().count(), 1);
-        assert_eq!(completion_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let calls_after_complete = completion_calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(calls_after_complete >= 1);
 
-        // 2. Second refresh runs ZERO extra OCR and ZERO extra completion calls (cached!).
+        // 2. Subsequent refresh runs ZERO extra OCR and ZERO extra completion calls (cached!).
         let (_snap2, _) = store.refresh(&ctx, &decider, &Abort::new());
         assert_eq!(std::fs::read_to_string(&ocr_log).unwrap().lines().count(), 1);
-        assert_eq!(completion_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(completion_calls.load(std::sync::atomic::Ordering::SeqCst), calls_after_complete);
 
         // 3. Undoing the auto-done entry unticks Bills.md, marks audit outcome `"undone"`, and prevents re-auto-completion.
         let undone = store.undo(&auto_act.id, &docs, &empty_sources, &env, &scratch.0, &Abort::new()).unwrap();
@@ -5798,7 +6511,7 @@ mod tests {
         assert!(store.decision_audit().iter().any(|e| e.item_id == auto_act.item_id && e.outcome.as_deref() == Some("undone")));
         let (after_undo, _) = store.refresh(&ctx, &decider, &Abort::new());
         assert!(after_undo.items.iter().any(|i| i.id == auto_act.item_id));
-        assert_eq!(completion_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(completion_calls.load(std::sync::atomic::Ordering::SeqCst), calls_after_complete);
     }
 
     #[test]
@@ -5970,6 +6683,8 @@ mod tests {
                     outcome_at: None,
                 });
             }
+            st.dirty.core = true;
+            st.dirty.audit_rewrite = true;
             ForYou::trim_caches(&mut st);
             store.save_and_unlock(st);
         }
@@ -5996,8 +6711,11 @@ mod tests {
             }));
         }
 
-        let file_bytes = std::fs::metadata(&store_path).unwrap().len();
-        assert!(file_bytes > 1_048_576, "expected for-you.json > 1 MiB, got {file_bytes}B");
+        let core_bytes = std::fs::metadata(&store_path).unwrap().len();
+        let audit_bytes = std::fs::metadata(scratch.0.join("decision_audit.jsonl")).unwrap().len();
+        let outbound_bytes = std::fs::metadata(scratch.0.join("outbound.jsonl")).unwrap().len();
+        assert!(core_bytes + audit_bytes + outbound_bytes > 1_048_576, "expected total persisted state > 1 MiB");
+        assert!(core_bytes < audit_bytes, "durable for-you.json ({core_bytes}B) should stay smaller than decision_audit.jsonl ({audit_bytes}B)");
 
         let reloaded = ForYou::open(store_path);
         let st = reloaded.state.lock().unwrap();
@@ -6228,7 +6946,7 @@ mod tests {
                 url: None,
             });
             st.save_gen += 1;
-            (st.save_gen, ForYou::snapshot_json(&st))
+            (st.save_gen, build_core_file(&st))
         };
         let (gen2, body2) = {
             let mut st = store.state.lock().unwrap();
@@ -6243,15 +6961,408 @@ mod tests {
                 url: None,
             });
             st.save_gen += 1;
-            (st.save_gen, ForYou::snapshot_json(&st))
+            (st.save_gen, build_core_file(&st))
         };
 
         // Generation 2 wins save_lock first; stale generation 1 arrives after and must be skipped.
-        store.persist_generation(gen2, &body2);
-        store.persist_generation(gen1, &body1);
+        store.persist_core_for_test(gen2, &body2);
+        store.persist_core_for_test(gen1, &body1);
 
         let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let ids: Vec<&str> = on_disk["posted"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
         assert_eq!(ids, vec!["worker:one", "worker:two"]);
+    }
+
+    #[test]
+    fn migrates_legacy_monolithic_state_to_split_0600_files_and_tolerates_corrupt_caches() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let store_path = path(&scratch.0);
+        let now = clock::now_ms();
+        let future_snooze = now + 3_600_000;
+        let legacy = json!({
+            "scores": {
+                "fp-1": { "v": 6, "keep": 0.91, "action": "handle", "confidence": 0.92, "priority": 3.0, "safetyRisk": 0.85, "blockProb": 0.01, "scoredAt": now }
+            },
+            "dismissed": { "source:mail:dis1": { "fp": "fp-dis", "at": now } },
+            "done": { "source:mail:done1": { "fp": "fp-done", "at": now } },
+            "snoozed": { "source:mail:snz1": future_snooze },
+            "firstSeen": { "source:mail:m1": now - 5_000 },
+            "posted": [{ "id": "worker:p1", "kind": "worker", "source": "ci", "title": "Build passed", "from": "bot", "snippet": "ok", "at": now, "url": "https://example.com/1" }],
+            "actionLog": [{
+                "id": "act-1234", "itemId": "source:mail:a1", "rawId": "a1", "source": "mail", "action": "archive",
+                "title": "Newsletter", "from": "news@example.com", "confidence": 0.96, "dryRun": false, "undone": false, "canUndo": true, "at": now
+            }],
+            "decisionAudit": [{
+                "fingerprint": "fp-1", "itemId": "source:mail:m1", "kind": "source", "source": "mail",
+                "title": "Invoice", "from": "billing@example.com", "snippet": "Due", "model": "llama.cpp/test",
+                "scoredAt": now, "state": { "title": "Invoice" }, "keep": 0.91, "action": "handle",
+                "confidence": 0.92, "priority": 3.0, "safetyRisk": 0.85, "blockProb": 0.01, "kept": true
+            }],
+            "actedFingerprints": { "fp-a1": "act-1234" },
+            "protectedSenders": ["mail:vip@example.com"],
+            "outbound": [{ "id": "wa:out1", "source": "whatsapp", "chat": "Team", "text": "Sent payment", "at": now, "ocrDone": true, "ocrText": "OK" }],
+            "checkedOutboundPairs": ["fp-1|wa:out1"],
+            "noAutoComplete": ["reminder:keep-me"],
+            "dupPairs": { "fp-a|fp-b": true },
+            "autoReview": { "lastAt": now, "seen": { "source:mail:m1": "fp-1" } },
+            "items": [{
+                "id": "source:mail:m1", "kind": "source", "source": "mail", "title": "Invoice", "from": "billing@example.com",
+                "snippet": "Due", "due": null, "at": now, "scored": true, "action": "handle", "priority": 3.0, "keep": 0.91,
+                "confidence": 0.92, "safetyRisk": 0.85, "open": { "kind": "url", "url": "https://example.com/inv" }, "actions": ["archive"]
+            }],
+            "filtered": true,
+            "filteredCount": 4,
+            "model": "llama.cpp/test",
+            "updatedAt": "2026-12-18T00:00:00.000Z"
+        });
+        std::fs::write(&store_path, legacy.to_string()).unwrap();
+
+        // Opening migrates transparently into split files with 0600 permissions.
+        let migrated = ForYou::open(store_path.clone());
+        drop(migrated);
+
+        for name in ["for-you.json", "scores.json", "dup_pairs.json", "decision_audit.jsonl", "outbound.jsonl"] {
+            let file_path = scratch.0.join(name);
+            let mode = std::fs::metadata(&file_path).unwrap_or_else(|e| panic!("missing {name}: {e}")).permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} expected mode 0600, got {mode:o}");
+        }
+        let rewritten_core: Value = serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        assert_eq!(rewritten_core["schemaVersion"], CURRENT_STORAGE_VERSION);
+        assert!(rewritten_core.get("scores").is_none());
+        assert!(rewritten_core.get("dupPairs").is_none());
+        assert!(rewritten_core.get("decisionAudit").is_none());
+        assert!(rewritten_core.get("outbound").is_none());
+
+        // Reopening round-trips every durable, cache, and log field cleanly.
+        let reopened = ForYou::open(store_path.clone());
+        {
+            let st = reopened.state.lock().unwrap();
+            assert!(st.dismissed.contains_key("source:mail:dis1"));
+            assert!(st.done.contains_key("source:mail:done1"));
+            assert_eq!(st.snoozed.get("source:mail:snz1"), Some(&future_snooze));
+            assert_eq!(st.posted.len(), 1);
+            assert_eq!(st.action_log.len(), 1);
+            assert_eq!(st.acted_fingerprints.get("fp-a1").map(String::as_str), Some("act-1234"));
+            assert!(st.protected_senders.contains("mail:vip@example.com"));
+            assert!(st.no_auto_complete.contains("reminder:keep-me"));
+            assert_eq!(st.scores.len(), 1);
+            assert_eq!(st.dup_pairs.get("fp-a|fp-b"), Some(&true));
+            assert_eq!(st.decision_audit.len(), 1);
+            assert_eq!(st.outbound.len(), 1);
+            assert_eq!(st.snapshot.items.len(), 1);
+            assert_eq!(st.snapshot.filtered_count, 4);
+        }
+        drop(reopened);
+
+        // Corrupt volatile caches + truncated trailing JSONL lines recover cleanly without losing durable state.
+        std::fs::write(scratch.0.join("scores.json"), "{corrupt").unwrap();
+        std::fs::remove_file(scratch.0.join("dup_pairs.json")).unwrap();
+        std::fs::OpenOptions::new().append(true).open(scratch.0.join("decision_audit.jsonl")).unwrap().write_all(b"{\"broken\n").unwrap();
+        std::fs::OpenOptions::new().append(true).open(scratch.0.join("outbound.jsonl")).unwrap().write_all(b"{\"half").unwrap();
+
+        let recovered = ForYou::open(store_path);
+        let st = recovered.state.lock().unwrap();
+        assert!(st.scores.is_empty());
+        assert!(st.dup_pairs.is_empty());
+        assert_eq!(st.dismissed.len(), 1);
+        assert_eq!(st.done.len(), 1);
+        assert_eq!(st.action_log.len(), 1);
+        assert_eq!(st.decision_audit.len(), 1);
+        assert_eq!(st.outbound.len(), 1);
+    }
+
+    #[test]
+    fn compacts_append_only_jsonl_logs_and_survives_concurrent_mutations() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let store_path = path(&scratch.0);
+        let store = Arc::new(ForYou::open(store_path.clone()));
+        let now = clock::now_ms();
+
+        // Exceed outbound compaction threshold with >140 append records -> compacts cleanly on disk.
+        for i in 0..140 {
+            assert!(store.record_outbound(crate::inbox::OutboundActivity {
+                id: format!("wa:c-{i:03}"),
+                source: "whatsapp".into(),
+                chat: "Ops".into(),
+                text: format!("Done #{i}"),
+                at: now - (i as i64) * 100,
+                media_path: None,
+            }));
+        }
+        // Seed one audit entry and repeatedly dismiss/undismiss past MAX_AUDIT_COMPACT_LINES to trigger compaction.
+        {
+            let mut st = store.state.lock().unwrap();
+            st.decision_audit.push_front(DecisionAuditEntry {
+                fingerprint: "fp-compact".into(),
+                item_id: "worker:compact".into(),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: "Compact test".into(),
+                from: String::new(),
+                snippet: String::new(),
+                due: None,
+                model: "test".into(),
+                scored_at: now,
+                state: json!({}),
+                keep: 0.9,
+                action: "handle".into(),
+                confidence: 0.9,
+                auto_clear: None,
+                priority: 2.0,
+                safety_risk: 0.9,
+                block_prob: 0.0,
+                kept: true,
+                auto_action: None,
+                outcome: None,
+                outcome_at: None,
+            });
+            st.dirty.audit_rewrite = true;
+            store.save_and_unlock(st);
+        }
+        {
+            // Simulate a large pre-compaction line count so the next append compacts back to 1 live line.
+            store.save_lock.lock().unwrap().audit_lines = MAX_AUDIT_COMPACT_LINES;
+        }
+        assert!(store.dismiss("worker:compact", false));
+        let audit_lines = std::fs::read_to_string(scratch.0.join("decision_audit.jsonl")).unwrap().lines().count();
+        assert_eq!(audit_lines, 1, "expected compacted decision_audit.jsonl to shrink to 1 live line");
+        assert_eq!(std::fs::metadata(scratch.0.join("decision_audit.jsonl")).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Concurrent multi-threaded mutations never corrupt files or drop durable posts.
+        let mut threads = Vec::new();
+        for t in 0..6 {
+            let s = store.clone();
+            threads.push(std::thread::spawn(move || {
+                for j in 0..8 {
+                    s.post_item(PostedItem {
+                        id: format!("worker:t{t}-{j}"),
+                        kind: "worker".into(),
+                        source: "ci".into(),
+                        title: format!("Task {t}-{j}"),
+                        from: String::new(),
+                        snippet: String::new(),
+                        at: now + (t * 10 + j) as i64,
+                        url: None,
+                    });
+                }
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+        let reloaded = ForYou::open(store_path);
+        assert_eq!(reloaded.posted().len(), 48);
+        assert_eq!(reloaded.decision_audit()[0].outcome.as_deref(), Some("dismissed"));
+        assert_eq!(reloaded.state.lock().unwrap().outbound.len(), 140);
+    }
+
+    #[test]
+    fn async_background_ocr_does_not_block_refresh_dedups_paths_and_triggers_callback() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let store_path = path(&scratch.0);
+        let store = ForYou::open(store_path.clone());
+        let now = clock::now_ms();
+
+        let ocr_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ocr_runs_clone = ocr_runs.clone();
+        store.set_ocr_runner(Arc::new(move |_path, _env, _home, abort| {
+            ocr_runs_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if abort.wait(Duration::from_millis(250)) {
+                return None;
+            }
+            Some("Wire confirmation REF-8821 completed".to_string())
+        }));
+
+        let callbacks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cb_clone = callbacks.clone();
+        store.set_ocr_complete_callback(Arc::new(move || {
+            cb_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        let img = scratch.0.join("receipt.jpg");
+        std::fs::write(&img, b"fake-jpeg").unwrap();
+        // Two outbound messages referencing the exact same image path must deduplicate into 1 OCR pass.
+        assert!(store.record_outbound(crate::inbox::OutboundActivity {
+            id: "wa:slow1".into(),
+            source: "whatsapp".into(),
+            chat: "Finance".into(),
+            text: String::new(),
+            at: now,
+            media_path: Some(img.clone()),
+        }));
+        assert!(store.record_outbound(crate::inbox::OutboundActivity {
+            id: "wa:slow2".into(),
+            source: "whatsapp".into(),
+            chat: "Finance".into(),
+            text: String::new(),
+            at: now + 1,
+            media_path: Some(img),
+        }));
+        store.post_item(PostedItem {
+            id: "worker:bill".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Verify wire REF-8821".into(),
+            from: String::new(),
+            snippet: String::new(),
+            at: now - 10_000,
+            url: None,
+        });
+
+        let decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {
+            let results = req
+                .items
+                .iter()
+                .map(|_| {
+                    json!({
+                        "ok": true,
+                        "answers": {
+                            "needs_attention": { "type": "bool", "probability": 0.95 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": {}, "confidence": 0.92 },
+                            "auto_clear": { "type": "bool", "probability": 0.01 },
+                            "loss_risk": { "type": "bool", "probability": 0.95 },
+                            "block_sender": { "type": "bool", "probability": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }
+                    })
+                })
+                .collect();
+            Ok(DecisionResponse { model: "llama.cpp/test".into(), cloud: false, results, usage: Usage::default() })
+        };
+        let empty_sources = BTreeMap::new();
+        let env = Env::new();
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &[],
+            sources: &empty_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: true,
+        };
+
+        // refresh() returns immediately without waiting for the 250 ms OCR job!
+        let t0 = std::time::Instant::now();
+        let (_snap, err) = store.refresh(&ctx, &decider, &Abort::new());
+        assert!(err.is_none());
+        assert!(t0.elapsed() < Duration::from_millis(120), "refresh() blocked on OCR for {:?}", t0.elapsed());
+
+        // Background OCR finishes once, updates both entries, persists to outbound.jsonl, and fires callback.
+        assert!(store.wait_for_ocr_idle(Duration::from_secs(5)));
+        assert_eq!(ocr_runs.load(std::sync::atomic::Ordering::SeqCst), 1, "identical image path should be deduplicated");
+        assert_eq!(callbacks.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let reopened = ForYou::open(store_path);
+        let st = reopened.state.lock().unwrap();
+        assert_eq!(st.outbound.len(), 2);
+        assert!(st.outbound.iter().all(|e| e.ocr_done && e.ocr_text == "Wire confirmation REF-8821 completed"));
+        drop(st);
+
+        // Dropping/shutting down mid-OCR aborts promptly without hanging.
+        let slow_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let slow_flag = slow_started.clone();
+        reopened.set_ocr_runner(Arc::new(move |_path, _env, _home, abort| {
+            slow_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = abort.wait(Duration::from_secs(10));
+            None
+        }));
+        let img2 = scratch.0.join("receipt2.jpg");
+        std::fs::write(&img2, b"fake-jpeg-2").unwrap();
+        assert!(reopened.record_outbound(crate::inbox::OutboundActivity {
+            id: "wa:shutdown-test".into(),
+            source: "whatsapp".into(),
+            chat: "Finance".into(),
+            text: String::new(),
+            at: now + 10,
+            media_path: Some(img2),
+        }));
+        reopened.enqueue_pending_ocr(&env, &scratch.0);
+        for _ in 0..100 {
+            if slow_started.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let drop_t0 = std::time::Instant::now();
+        drop(reopened);
+        assert!(drop_t0.elapsed() < Duration::from_millis(500), "OCR worker drop took {:?}", drop_t0.elapsed());
+    }
+
+    #[test]
+    fn bucketed_rank_ambient_items_matches_quadratic_reference_ordering() {
+        let now = 1_765_000_000_000_i64;
+        let today = "2026-12-18";
+        let sources = [("source", "gmail"), ("source", "hey"), ("inbox", "whatsapp"), ("reminder", "Work"), ("worker", "ci")];
+        let items: Vec<ForYouItem> = (0..120)
+            .map(|i| {
+                let (kind, source) = sources[i % sources.len()];
+                ForYouItem {
+                    id: format!("item-{i:03}"),
+                    kind: kind.into(),
+                    source: source.into(),
+                    title: format!("Title {i}"),
+                    from: "alice".into(),
+                    snippet: String::new(),
+                    due: (kind == "reminder").then(|| today.to_string()),
+                    at: now - ((i % 17) as i64) * 3_600_000,
+                    scored: true,
+                    action: if i % 3 == 0 { "handle" } else { "fyi" }.into(),
+                    priority: (i % 5) as f64 * 0.75,
+                    keep: 0.4 + ((i % 6) as f64) * 0.1,
+                    confidence: 0.9,
+                    safety_risk: 0.8,
+                    open: None,
+                    actions: Vec::new(),
+                    recommended_action: None,
+                }
+            })
+            .collect();
+
+        // Reference O(N^2) selection order.
+        let mut bucket_ids: HashMap<(String, String), usize> = HashMap::new();
+        let mut pool: Vec<(f64, usize, ForYouItem)> = items
+            .iter()
+            .cloned()
+            .map(|item| {
+                let score = base_rank_score(&item, now, today);
+                let key = if item.kind == "reminder" { ("reminder".to_string(), String::new()) } else { (item.kind.clone(), item.source.clone()) };
+                let next = bucket_ids.len();
+                let bucket = *bucket_ids.entry(key).or_insert(next);
+                (score, bucket, item)
+            })
+            .collect();
+        let mut counts = vec![0usize; bucket_ids.len()];
+        let mut expected = Vec::with_capacity(pool.len());
+        while !pool.is_empty() {
+            let mut best_idx = 0usize;
+            let mut best_eff = f64::NEG_INFINITY;
+            for (idx, (base, bucket, item)) in pool.iter().enumerate() {
+                let seen = counts[*bucket];
+                let mult = if seen <= 1 { 1.0 } else { 0.82_f64.powi((seen - 1) as i32) };
+                let eff = base * mult;
+                let better = match eff.total_cmp(&best_eff) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => {
+                        let best_item = &pool[best_idx].2;
+                        item.at.cmp(&best_item.at).then_with(|| best_item.id.cmp(&item.id)).is_gt()
+                    }
+                    std::cmp::Ordering::Less => false,
+                };
+                if better {
+                    best_eff = eff;
+                    best_idx = idx;
+                }
+            }
+            let (_, bucket, chosen) = pool.swap_remove(best_idx);
+            counts[bucket] += 1;
+            expected.push(chosen.id);
+        }
+
+        let actual: Vec<String> = rank_ambient_items(items, now, today).into_iter().map(|i| i.id).collect();
+        assert_eq!(actual, expected);
     }
 }

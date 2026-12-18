@@ -183,7 +183,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         changed: Arc::new(move || polled_host.notify_sources_changed()),
         logger: logger.child(json!({ "part": "sources" })),
     };
-    let poll_control = crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
+    let poll_control = crate::sources_poll::watch_with_store(pollers, host.config_store(), watching.clone());
     host.attach_poll_control(poll_control.clone());
 
     let told = host.clone();
@@ -205,7 +205,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         }),
         logger: logger.child(json!({ "part": "inbox" })),
     };
-    let inbox_watcher = crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
+    let inbox_watcher = crate::inbox::watch_with_store(watchers, host.config_store(), watching.clone());
 
     let reminders_host = host.clone();
     crate::sources_poll::watch_reminders_dir(

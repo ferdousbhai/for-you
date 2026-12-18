@@ -6,7 +6,7 @@
 //! cache. Ghost keeps zero app-specific code here: JSON arrays, envelopes, and JSONL outputs
 //! are parsed generically by common field names.
 use crate::abort::Abort;
-use crate::config::SourceConfig;
+use crate::config::{ConfigStore, SourceConfig};
 use crate::env::Env;
 use crate::for_you::{
     Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id,
@@ -16,14 +16,13 @@ use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
-const RELOAD: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
 const EVENT_COALESCE: Duration = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(1) };
 
 const ID_KEYS: &[&str] = &["posting_id", "recording_id", "thread_id", "threadId", "id", "resourceName", "number"];
@@ -413,11 +412,19 @@ impl<'a> PollStreamParser<'a> {
 
     fn push_chunk(&mut self, chunk: &str) {
         self.line_buf.push_str(chunk);
-        while let Some(pos) = self.line_buf.find('\n') {
-            let line = self.line_buf[..pos].to_string();
-            self.line_buf.drain(..=pos);
-            self.process_line(&line);
+        let mut buf = std::mem::take(&mut self.line_buf);
+        let mut offset = 0usize;
+        while let Some(rel) = buf[offset..].find('\n') {
+            let end = offset + rel;
+            self.process_line(&buf[offset..end]);
+            offset = end + 1;
         }
+        if offset == buf.len() {
+            buf.clear();
+        } else if offset > 0 {
+            buf.drain(..offset);
+        }
+        self.line_buf = buf;
     }
 
     fn finish(mut self) -> Result<Vec<Candidate>, String> {
@@ -663,57 +670,65 @@ impl PollControl {
 /// Watch `config.json` for `"sources"` and run each source's periodic snapshot command until `stop`.
 /// Returns a `PollControl` handle so watchers and explicit refreshes can wake pollers immediately.
 pub fn watch(pollers: Pollers, config: PathBuf, stop: Abort) -> PollControl {
+    let store = ConfigStore::watch(config, stop.clone());
+    watch_with_store(pollers, store, stop)
+}
+
+/// Watch a shared `inotify`-backed [`ConfigStore`] for `"sources"` updates (zero polling wakeups).
+pub fn watch_with_store(pollers: Pollers, config: ConfigStore, stop: Abort) -> PollControl {
     let control = PollControl::new();
     let thread_control = control.clone();
     let handle = std::thread::spawn(move || {
         let mut running: BTreeMap<String, (SourceConfig, Abort, crate::abort::AbortGuard)> = BTreeMap::new();
-        let mut seen = None;
-        while !stop.is_aborted() {
-            let stamp = std::fs::metadata(&config).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len()));
-            if seen.as_ref() != Some(&stamp) {
-                seen = Some(stamp);
-                match crate::config::read_sources(&config) {
-                    Ok(sources) => {
-                        let mut removed = Vec::new();
-                        running.retain(|name, (spec, one, _)| {
-                            let kept = sources.get(name) == Some(spec);
-                            if !kept {
-                                thread_control.unregister(name);
-                                one.abort();
-                                if !sources.contains_key(name) {
-                                    removed.push(name.clone());
-                                }
-                            }
-                            kept
-                        });
-                        let mut dropped_any = false;
-                        for name in removed {
-                            dropped_any |= pollers.for_you.remove_source(&name);
-                        }
-                        if dropped_any {
-                            (pollers.changed)();
-                        }
-                        for (name, spec) in sources {
-                            if let std::collections::btree_map::Entry::Vacant(free) = running.entry(name) {
-                                let (one, guard) = stop.child();
-                                let handle = Arc::new(PollerHandle::new(&spec));
-                                thread_control.register(free.key(), handle.clone());
-                                run_poller(&pollers, free.key().clone(), spec.clone(), handle, one.clone());
-                                free.insert((spec, one, guard));
-                            }
-                        }
-                        if !stop.is_aborted() {
-                            pollers.logger.info("polling sources", json!({ "sources": running.keys().collect::<Vec<_>>() }));
-                        }
-                    }
-                    Err(error) => {
-                        if !stop.is_aborted() {
-                            pollers.logger.error("sources are invalid; the pollers run as they were", json!({ "error": error }));
-                        }
+        let mut apply = |snap: crate::config::ConfigSnapshot| {
+            if let Some(error) = snap.error {
+                if !stop.is_aborted() {
+                    pollers.logger.error("sources are invalid; the pollers run as they were", json!({ "error": error }));
+                }
+                return;
+            }
+            let sources = &snap.config.sources;
+            let mut removed = Vec::new();
+            running.retain(|name, (spec, one, _)| {
+                let kept = sources.get(name) == Some(spec);
+                if !kept {
+                    thread_control.unregister(name);
+                    one.abort();
+                    if !sources.contains_key(name) {
+                        removed.push(name.clone());
                     }
                 }
+                kept
+            });
+            let mut dropped_any = false;
+            for name in removed {
+                dropped_any |= pollers.for_you.remove_source(&name);
             }
-            stop.wait(RELOAD);
+            if dropped_any {
+                (pollers.changed)();
+            }
+            for (name, spec) in sources {
+                if let std::collections::btree_map::Entry::Vacant(free) = running.entry(name.clone()) {
+                    let (one, guard) = stop.child();
+                    let handle = Arc::new(PollerHandle::new(spec));
+                    thread_control.register(free.key(), handle.clone());
+                    run_poller(&pollers, free.key().clone(), spec.clone(), handle, one.clone());
+                    free.insert((spec.clone(), one, guard));
+                }
+            }
+            if !stop.is_aborted() {
+                pollers.logger.info("polling sources", json!({ "sources": running.keys().collect::<Vec<_>>() }));
+            }
+        };
+
+        let initial = config.snapshot();
+        let mut seen_gen = initial.generation;
+        if !stop.is_aborted() {
+            apply(initial);
+        }
+        while let Some(next) = config.wait_update(seen_gen, &stop) {
+            seen_gen = next.generation;
+            apply(next);
         }
         for name in running.keys() {
             thread_control.unregister(name);
@@ -815,14 +830,21 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
     });
 }
 
-struct InotifyFd(libc::c_int);
+struct InotifyFd(OwnedFd);
 
-impl Drop for InotifyFd {
-    fn drop(&mut self) {
-        if self.0 >= 0 {
-            // SAFETY: owns a valid file descriptor returned by `inotify_init1`.
-            unsafe { libc::close(self.0) };
+impl InotifyFd {
+    fn open() -> Option<Self> {
+        // SAFETY: syscall with standard flags; returns -1 on error.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 {
+            return None;
         }
+        // SAFETY: `raw` is a fresh owned fd returned by `inotify_init1`.
+        Some(Self(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.0.as_raw_fd()
     }
 }
 
@@ -833,45 +855,72 @@ fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_
     (wd >= 0).then_some(wd)
 }
 
-/// Watch `Documents/Reminders/` via Linux `inotify` (zero idle CPU, no external crates) so edits
-/// or Apple Reminders syncs refresh **For you** immediately.
+/// Watch `Documents/Reminders/` via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
+/// so edits or Apple Reminders syncs refresh **For you** immediately.
 pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
-    std::thread::spawn(move || {
-        // SAFETY: syscall with standard flags; returns -1 on error.
-        let raw_fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if raw_fd < 0 {
-            return;
+    let Some(fd) = InotifyFd::open() else {
+        return;
+    };
+    let reminders = documents.join("Reminders");
+    let file_mask = libc::IN_CLOSE_WRITE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_DELETE
+        | libc::IN_CREATE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+    let dir_mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+
+    let arm_watch = move |inotify_fd: libc::c_int, documents: &Path, reminders: &Path| -> (Option<libc::c_int>, bool) {
+        if reminders.is_dir() {
+            let wd = add_inotify_watch(inotify_fd, reminders, file_mask);
+            let is_rem = wd.is_some();
+            (wd, is_rem)
+        } else if documents.is_dir() {
+            (add_inotify_watch(inotify_fd, documents, dir_mask), false)
+        } else {
+            (None, false)
         }
-        let fd = InotifyFd(raw_fd);
-        let reminders = documents.join("Reminders");
-        let file_mask = libc::IN_CLOSE_WRITE
-            | libc::IN_MOVED_TO
-            | libc::IN_MOVED_FROM
-            | libc::IN_DELETE
-            | libc::IN_CREATE
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF;
-        let dir_mask = libc::IN_CREATE | libc::IN_MOVED_TO;
-        let mut watching_reminders = false;
-        let mut wd: Option<libc::c_int> = None;
+    };
+    // Arm synchronously before spawning the thread so writes immediately after return are never missed.
+    let (mut wd, mut watching_reminders) = arm_watch(fd.as_raw_fd(), &documents, &reminders);
+    let wake = stop.wake_fd().ok();
+
+    std::thread::spawn(move || {
+        let fd = fd;
+        let _wake_guard = wake.as_ref().map(|(_, guard)| guard);
+        let wake_fd = wake.as_ref().map(|(w, _)| w.as_raw_fd());
         let mut buf = [0u8; 4096];
 
         while !stop.is_aborted() {
             if wd.is_none() {
-                if reminders.is_dir() {
-                    wd = add_inotify_watch(fd.0, &reminders, file_mask);
-                    watching_reminders = wd.is_some();
-                } else if documents.is_dir() {
-                    wd = add_inotify_watch(fd.0, &documents, dir_mask);
-                    watching_reminders = false;
-                } else {
+                let (next_wd, next_rem) = arm_watch(fd.as_raw_fd(), &documents, &reminders);
+                wd = next_wd;
+                watching_reminders = next_rem;
+                if wd.is_none() {
                     stop.wait(Duration::from_secs(2));
                     continue;
                 }
             }
-            let mut pfd = libc::pollfd { fd: fd.0, events: libc::POLLIN, revents: 0 };
-            // SAFETY: `pfd` points to a single valid `pollfd` struct.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 500) };
+            let ready = if let Some(wfd) = wake_fd {
+                let mut pfds = [
+                    libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
+                ];
+                // SAFETY: `pfds` holds 2 valid open descriptors (`inotify` + `eventfd`).
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if r > 0 && pfds[1].revents != 0 {
+                    break;
+                }
+                if r > 0 && pfds[0].revents == 0 {
+                    continue;
+                }
+                r
+            } else {
+                let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                unsafe { libc::poll(&mut pfd, 1, 500) }
+            };
             if ready <= 0 || stop.is_aborted() {
                 continue;
             }
@@ -879,7 +928,7 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
             let mut rearm = false;
             loop {
                 // SAFETY: reads into stack buffer from valid non-blocking inotify fd.
-                let n = unsafe { libc::read(fd.0, buf.as_mut_ptr().cast(), buf.len()) };
+                let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
                 if n <= 0 {
                     break;
                 }
@@ -911,7 +960,7 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
             if rearm {
                 if let Some(old_wd) = wd.take() {
                     // SAFETY: removes previously registered watch descriptor.
-                    unsafe { libc::inotify_rm_watch(fd.0, old_wd) };
+                    unsafe { libc::inotify_rm_watch(fd.as_raw_fd(), old_wd) };
                 }
                 watching_reminders = false;
             }

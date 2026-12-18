@@ -3,8 +3,10 @@
 //! read, high-volume daemon state stores (`for-you.json`, `inbox.json`) use
 //! compact JSON without the 1 MiB control-file ceiling, and all writes go
 //! private (0600) through a temporary file and one rename.
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -65,8 +67,51 @@ pub fn write_json_compact_atomic(path: &Path, value: &Value) -> io::Result<()> {
     write_text_atomic(path, &rendered)
 }
 
-/// Replace `path` with `text`, private (0600), through a temporary file and one rename.
-pub fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
+/// Stream-deserialize a typed JSON state file directly via `BufReader` (no intermediate `Value` DOM).
+/// Returns `Ok(None)` when absent.
+pub fn read_typed_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    serde_json::from_reader(BufReader::new(file)).map(Some).map_err(|error| error.to_string())
+}
+
+/// Replace `path` atomically with `value` serialized directly via `BufWriter` (mode `0600`, no intermediate `Value` DOM).
+pub fn write_typed_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    write_atomic_with(path, |writer| {
+        serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
+        writer.write_all(b"\n")
+    })
+}
+
+/// Replace `path` atomically with newline-delimited JSON entries serialized via `BufWriter` (mode `0600`).
+pub fn write_typed_jsonl_atomic<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
+    write_atomic_with(path, |writer| {
+        for item in items {
+            serde_json::to_writer(&mut *writer, item).map_err(io::Error::other)?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
+    })
+}
+
+/// Append typed JSONL records to `path` via `BufWriter`, creating with mode `0600` if absent.
+pub fn append_typed_jsonl<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    let mut writer = BufWriter::new(file);
+    for item in items {
+        serde_json::to_writer(&mut writer, item).map_err(io::Error::other)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()
+}
+
+fn write_atomic_with(path: &Path, write_fn: impl FnOnce(&mut BufWriter<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.{}.tmp", std::process::id(), crate::random::uuid()));
     let written = std::fs::OpenOptions::new()
@@ -74,12 +119,21 @@ pub fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)
-        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|file| {
+            let mut writer = BufWriter::new(file);
+            write_fn(&mut writer)?;
+            writer.flush()
+        })
         .and_then(|()| std::fs::rename(&temporary, path));
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
     }
     written
+}
+
+/// Replace `path` with `text`, private (0600), through a temporary file and one rename.
+pub fn write_text_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic_with(path, |writer| writer.write_all(text.as_bytes()))
 }
 
 #[cfg(test)]

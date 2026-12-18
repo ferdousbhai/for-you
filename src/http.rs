@@ -3,13 +3,13 @@
 //! idle timeout and connection cap; event streams still end when the connection
 //! closes) and pooled keep-alive client over plain TCP and TLS (`curl`: the
 //! system's libcurl and its trust store).
-use crate::abort::{Abort, AbortGuard};
+use crate::abort::{Abort, AbortGuard, WakeFd};
 use crate::error::GhostError;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -30,31 +30,6 @@ const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Non-blocking Linux `eventfd` used to wake blocking `poll()` loops immediately without polling timers.
-struct WakeFd(OwnedFd);
-
-impl WakeFd {
-    fn new() -> io::Result<Self> {
-        // SAFETY: `eventfd` returns a fresh file descriptor or -1 on error.
-        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `raw` is a valid owned file descriptor just returned by `eventfd`.
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(raw) }))
-    }
-
-    fn wake(&self) {
-        let one: u64 = 1;
-        // SAFETY: `self.0` is an open eventfd and `one` points to 8 readable bytes.
-        let _ = unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), size_of::<u64>()) };
-    }
-
-    fn as_raw_fd(&self) -> libc::c_int {
-        self.0.as_raw_fd()
-    }
-}
 
 /// Enable OS TCP keepalive probes when read timeouts are disabled so dead peers are still detected.
 fn enable_tcp_keepalive(socket: &TcpStream) {

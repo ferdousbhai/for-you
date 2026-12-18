@@ -57,10 +57,10 @@ for-you setup --decision local --apps ready --yes --json
   for-you setup --remove-decision        # runs `omarchy-local-ai remove ghost-decision-0.8b` (also cleans up any legacy unit)
   ```
 - **No `omarchy-local-ai` on your machine?** Use cloud Gemini Decision 2 (`for-you setup --decision google --yes`) or run any `llama-server` with a native decision GGUF and point `LLAMA_DECISION_BASE_URL` at it (e.g. `http://127.0.0.1:9932`).
-- **Retrain on your overrides and/or Neon/Gemini Decision 2 labels** (via [ghost-decision-training](https://github.com/ferdousbhai/ghost-decision-training)):
+- **Retrain on your overrides and/or Neon/Gemini Decision 2 labels** (via [ghost-decision](https://github.com/ferdousbhai/ghost-decision)):
   ```sh
   for-you decide audit --teacher --export ~/.local/state/for-you/feedback.jsonl
-  # Follow https://github.com/ferdousbhai/ghost-decision-training to distill, fine-tune, and publish
+  # Follow https://github.com/ferdousbhai/ghost-decision to distill, fine-tune, and publish
   ```
 
 ## Security & privacy

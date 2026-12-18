@@ -106,7 +106,9 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
             format!("{shown} classifies decisions, a cloud model: data sent to `foryou decide` leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
-            format!("No decision model on {place}: run `foryou setup` to install the local decision model or use cloud `google/gemini-decision-2`.")
+            format!(
+                "No decision model on {place}: run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`) or use cloud `google/gemini-decision-2` (`foryou setup --decision google`)."
+            )
         }
         (_, name) => {
             let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A decision model");
@@ -137,7 +139,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Run `foryou setup` to install the local decision model (port 9932), or set `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
+                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
                 quiet: String::new(),
             };
         }

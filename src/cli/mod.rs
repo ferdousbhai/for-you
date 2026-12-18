@@ -46,7 +46,6 @@ pub struct Runtime<'a> {
     pub stderr: &'a mut dyn Write,
     pub stdin_is_tty: bool,
     pub stdout_is_tty: bool,
-    pub stderr_is_tty: bool,
     pub timeout: Option<Duration>,
 }
 
@@ -86,7 +85,6 @@ pub(crate) struct CliRuntime<'a> {
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
     pub stdout_is_tty: bool,
-    pub stderr_is_tty: bool,
 }
 
 pub(crate) struct Context<'a> {
@@ -260,8 +258,8 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "setup",
-            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--model-file <gguf>] [--update-decision] [--rollback-decision] [--yes] [--json] [-q]",
-            "Guided or one-command setup for the decision model (local 0.8B or cloud Gemini Decision 2), optional app CLIs, and local reminders.",
+            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--update-decision] [--remove-decision] [--yes] [--json] [-q]",
+            "Guided or one-command setup for the decision model (local 0.8B via omarchy-local-ai or cloud Gemini Decision 2), optional app CLIs, and local reminders.",
             "foryou setup --apps whatsapp,icloud,github --decision local --yes",
             &[
                 "status",
@@ -275,9 +273,8 @@ fn commands() -> Vec<Command> {
                 "remove-decision",
                 "import-ghost",
                 "update-decision",
-                "rollback-decision",
             ],
-            &["decision", "apps", "disconnect", "gemini-key-file", "model-file"],
+            &["decision", "apps", "disconnect", "gemini-key-file"],
             setup::setup_command,
         ),
         command(
@@ -457,7 +454,6 @@ pub fn main(args: &[String], runtime: &mut Runtime<'_>) -> i32 {
             stdout: runtime.stdout,
             stderr: runtime.stderr,
             stdout_is_tty: runtime.stdout_is_tty,
-            stderr_is_tty: runtime.stderr_is_tty,
         },
         timeout: runtime.timeout.unwrap_or(crate::client::CONTROL_TIMEOUT),
         client: None,
@@ -495,7 +491,6 @@ mod tests {
             stdout: &mut stdout,
             stderr: &mut stderr,
             stdout_is_tty: false,
-            stderr_is_tty: false,
             timeout: None,
         };
         let code = main(&["skill".into(), "install".into()], &mut runtime);
@@ -537,7 +532,6 @@ mod tests {
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 stdout_is_tty: false,
-                stderr_is_tty: false,
                 timeout: None,
             };
             let code = main(&owned, &mut runtime);
@@ -547,12 +541,14 @@ mod tests {
             (code, parsed, err_str)
         };
 
-        // 1. Self-describing agent status advertises both local 0.8B and cloud Gemini Decision 2 + all optional apps.
+        // 1. Self-describing agent status advertises both local 0.8B and cloud Gemini Decision 2 + all optional apps,
+        // and recommends cloud Gemini Decision 2 when `omarchy-local-ai` is not installed.
         let (code, status, err) = run_cli(&["setup", "--status", "--json"]);
         assert_eq!(code, EXIT_SUCCESS, "stderr: {err}");
+        assert_eq!(status["decision"]["probe"]["omarchyLocalAiInstalled"], Value::Bool(false));
         let options = status["decision"]["options"].as_array().unwrap();
-        assert!(options.iter().any(|o| o["id"] == "local"));
-        assert!(options.iter().any(|o| o["id"] == "google" && o["model"] == "google/gemini-decision-2"));
+        assert!(options.iter().any(|o| o["id"] == "local" && o["available"] == Value::Bool(false)));
+        assert!(options.iter().any(|o| o["id"] == "google" && o["model"] == "google/gemini-decision-2" && o["recommended"] == Value::Bool(true)));
         let apps = status["apps"].as_array().unwrap();
         assert!(apps.len() >= 8);
         assert!(apps.iter().all(|a| a["optional"] == Value::Bool(true)));
@@ -560,6 +556,16 @@ mod tests {
         assert_eq!(status["localFiles"]["reminders"]["enabled"], Value::Bool(true));
         assert_eq!(status["localFiles"]["notes"]["autoScanned"], Value::Bool(false));
         assert!(!status["agentGuide"].as_array().unwrap().is_empty());
+
+        // 1b. Default `--plan --json` without `omarchy-local-ai` recommends cloud google/gemini-decision-2,
+        // and explicit `--decision local --yes` guides clearly to `--decision google` or `omarchy-local-ai`.
+        let (code_def, default_plan, err_def) = run_cli(&["setup", "--apps", "none", "--plan", "--json"]);
+        assert_eq!(code_def, EXIT_SUCCESS, "stderr: {err_def}");
+        assert_eq!(default_plan["decisionModel"], "google/gemini-decision-2");
+        let (code_loc, loc_err, _) = run_cli(&["setup", "--decision", "local", "--apps", "none", "--yes", "--json"]);
+        assert_ne!(code_loc, EXIT_SUCCESS);
+        let msg = loc_err["error"]["message"].as_str().unwrap_or("");
+        assert!(msg.contains("omarchy-local-ai") && msg.contains("--decision google"), "{msg}");
 
         // 2. Plan mode selects google/gemini-decision-2 + batched selective install for gmail & whatsapp.
         let (code_p, plan, err_p) = run_cli(&["setup", "--decision", "google", "--apps", "gmail,whatsapp", "--no-reminders", "--plan", "--json"]);

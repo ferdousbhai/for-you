@@ -4,7 +4,9 @@
 //! Supports:
 //! - Direct Google `google/gemini-decision-2` (default) and other `google/gemini-decision-*` models (`POST <base>/decisions`)
 //! - Local `llama.cpp` native decision models (`POST <root>/v1/systemone`,
-//!   models whose `/v1/models` `output_modalities` includes `"decisions"`)
+//!   models whose `/v1/models` `output_modalities` includes `"decisions"`),
+//!   auto-discovered from `omarchy-local-ai` (`status.json` `kind == "decision"`)
+//!   or `LLAMA_DECISION_BASE_URL` / `:9932` / `:9931`
 use crate::abort::Abort;
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse, NO_DECISION_MODEL};
 use crate::env::{Env, var};
@@ -12,6 +14,7 @@ use crate::http::{Address, KeepAlive, TextResponse, parse_retry_after, retry_del
 use crate::turn::{Answering, Usage};
 use crate::xdg::{Base, base_dir};
 use serde_json::{Map, Value, json};
+use std::io::Read;
 #[cfg(test)]
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -57,8 +60,56 @@ pub(crate) struct LlamaModel {
     pub(crate) root: String,
     pub(crate) context: Option<u64>,
     api_key: Option<String>,
+    recipe: Option<String>,
     native_decision: bool,
     chat_capable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LlamaTarget {
+    root: String,
+    api_key: Option<String>,
+    recipe: Option<String>,
+    display_name: Option<String>,
+    ctx_hint: Option<u64>,
+}
+
+/// Recipe IDs in `omarchy-local-ai` are lowercase alphanumeric segments joined by single `.` or `-`.
+fn is_valid_recipe_id(rid: &str) -> bool {
+    !rid.is_empty() && rid.split(['.', '-']).all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// Shared `flock(LOCK_SH)` hold on `$HOME/.local/state/omarchy/agent-local/holds/<rid>`.
+/// Prevents `omarchy models stop --unless-used` from evicting an `omarchy-local-ai` decision model mid-request.
+/// Never unlinked on drop (unlinking breaks inode identity against `LOCK_EX | LOCK_NB`).
+struct OmarchyHold {
+    _file: Option<std::fs::File>,
+}
+
+impl OmarchyHold {
+    fn acquire(home: &Path, recipe: &str) -> Self {
+        use std::os::unix::io::AsRawFd;
+        if !is_valid_recipe_id(recipe) {
+            return Self { _file: None };
+        }
+        let holds_dir = home.join(".local/state/omarchy/agent-local/holds");
+        if std::fs::create_dir_all(&holds_dir).is_err() {
+            return Self { _file: None };
+        }
+        let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(holds_dir.join(recipe)) else {
+            return Self { _file: None };
+        };
+        loop {
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
+            if rc == 0 {
+                return Self { _file: Some(file) };
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Self { _file: None };
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -136,15 +187,67 @@ pub(crate) fn llama_api_key(env: &Env) -> Option<String> {
     var(env, "LLAMA_API_KEY").and_then(valid_api_key)
 }
 
-fn llama_decision_targets(env: &Env) -> Vec<(String, Option<String>)> {
+fn read_omarchy_local_key(home: &Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(home.join(".config/omarchy/agent-local/key")).ok()?.take(16 * 1024).read_to_string(&mut text).ok()?;
+    valid_api_key(&text)
+}
+
+/// Active `kind == "decision"` models published by `omarchy-local-ai` in
+/// `$HOME/.local/state/omarchy/agent-local/status.json`.
+fn omarchy_decision_targets(home: &Path) -> Vec<LlamaTarget> {
+    let mut text = String::new();
+    let Ok(file) = std::fs::File::open(home.join(".local/state/omarchy/agent-local/status.json")) else {
+        return Vec::new();
+    };
+    if file.take(4 << 20).read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(models) = parsed["models"].as_object() else {
+        return Vec::new();
+    };
+    let key = read_omarchy_local_key(home);
+    let mut out = Vec::new();
+    for (rid, entry) in models {
+        if entry["kind"].as_str() != Some("decision") || entry["unit"].as_str() != Some("active") {
+            continue;
+        }
+        let raw_endpoint = entry["endpoint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| entry["port"].as_u64().filter(|p| *p > 0 && *p <= u16::MAX as u64).map(|p| format!("http://127.0.0.1:{p}")));
+        let Some(raw_endpoint) = raw_endpoint else { continue };
+        let root = normalize_llama_root(&raw_endpoint);
+        if ParsedUrl::parse(&root).is_err() {
+            continue;
+        }
+        let display_name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let ctx_hint = entry["ctx"].as_u64().filter(|n| *n > 0);
+        out.push(LlamaTarget { root, api_key: key.clone(), recipe: Some(rid.clone()), display_name, ctx_hint });
+    }
+    out
+}
+
+fn llama_decision_targets(env: &Env, home: &Path) -> Vec<LlamaTarget> {
     let decision_key = || var(env, "LLAMA_DECISION_API_KEY").or_else(|| var(env, "LLAMA_API_KEY")).and_then(valid_api_key);
     if let Some(raw) = var(env, "LLAMA_DECISION_BASE_URL") {
-        return vec![(normalize_llama_root(raw), decision_key())];
+        return vec![LlamaTarget { root: normalize_llama_root(raw), api_key: decision_key(), recipe: None, display_name: None, ctx_hint: None }];
     }
     if let Some(raw) = var(env, "LLAMA_BASE_URL") {
-        return vec![(normalize_llama_root(raw), llama_api_key(env))];
+        return vec![LlamaTarget { root: normalize_llama_root(raw), api_key: llama_api_key(env), recipe: None, display_name: None, ctx_hint: None }];
     }
-    vec![(DEFAULT_LLAMA_DECISION_BASE_URL.to_string(), decision_key()), (DEFAULT_LLAMA_BASE_URL.to_string(), llama_api_key(env))]
+    let mut targets = omarchy_decision_targets(home);
+    for (root, api_key) in [(DEFAULT_LLAMA_DECISION_BASE_URL.to_string(), decision_key()), (DEFAULT_LLAMA_BASE_URL.to_string(), llama_api_key(env))] {
+        if !targets.iter().any(|existing| existing.root == root) {
+            targets.push(LlamaTarget { root, api_key, recipe: None, display_name: None, ctx_hint: None });
+        }
+    }
+    targets
 }
 
 fn google_base_url(_env: &Env) -> String {
@@ -237,9 +340,9 @@ fn is_retryable_status(status: u16) -> bool {
 }
 
 /// Probe one `llama.cpp` server/router (`/v1/models`) for native decision and chat models.
-fn discover_llama_models_at(root: &str, key: Option<&str>) -> Vec<LlamaModel> {
-    let Ok(parsed) = ParsedUrl::parse(root) else { return Vec::new() };
-    let auth_header = key.map(|k| format!("Bearer {k}"));
+fn discover_llama_models_at(target: &LlamaTarget) -> Vec<LlamaModel> {
+    let Ok(parsed) = ParsedUrl::parse(&target.root) else { return Vec::new() };
+    let auth_header = target.api_key.as_deref().map(|k| format!("Bearer {k}"));
     let mut headers: Vec<(&str, &str)> = vec![("accept", "application/json")];
     if let Some(auth) = auth_header.as_deref() {
         headers.push(("authorization", auth));
@@ -270,14 +373,20 @@ fn discover_llama_models_at(root: &str, key: Option<&str>) -> Vec<LlamaModel> {
             .or_else(|| entry["contextWindow"].as_u64())
             .or_else(|| entry["meta"]["n_ctx_train"].as_u64())
             .or_else(|| entry["n_ctx_train"].as_u64())
-            .filter(|n| *n > 0);
-        let name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id).to_string();
+            .filter(|n| *n > 0)
+            .or(target.ctx_hint);
+        let api_name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let name = match api_name {
+            Some(n) if n != id => n.to_string(),
+            _ => target.display_name.clone().unwrap_or_else(|| id.to_string()),
+        };
         found.push(LlamaModel {
             id: id.to_string(),
             name,
-            root: root.to_string(),
+            root: target.root.clone(),
             context,
-            api_key: key.map(str::to_string),
+            api_key: target.api_key.clone(),
+            recipe: target.recipe.clone(),
             native_decision,
             chat_capable,
         });
@@ -285,10 +394,10 @@ fn discover_llama_models_at(root: &str, key: Option<&str>) -> Vec<LlamaModel> {
     found
 }
 
-fn discover_llama_models_for_decisions(env: &Env) -> Vec<LlamaModel> {
+fn discover_llama_models_for_decisions(env: &Env, home: &Path) -> Vec<LlamaModel> {
     let mut found = Vec::new();
-    for (root, key) in llama_decision_targets(env) {
-        found.extend(discover_llama_models_at(&root, key.as_deref()));
+    for target in llama_decision_targets(env, home) {
+        found.extend(discover_llama_models_at(&target));
     }
     found
 }
@@ -304,11 +413,11 @@ fn native_decision_only(models: Vec<LlamaModel>) -> Vec<LlamaModel> {
 }
 
 /// Reachable local `llama.cpp` native decision models (`output_modalities` includes `"decisions"`).
-/// Short-circuits once an earlier target (e.g. dedicated port 9932) advertises a native decision model.
-fn discover_llama_decision_models(env: &Env) -> Vec<LlamaModel> {
+/// Short-circuits once an earlier target (e.g. an active `omarchy-local-ai` decision unit or port 9932) advertises a native decision model.
+fn discover_llama_decision_models(env: &Env, home: &Path) -> Vec<LlamaModel> {
     let mut found = Vec::new();
-    for (root, key) in llama_decision_targets(env) {
-        let native = native_decision_only(discover_llama_models_at(&root, key.as_deref()));
+    for target in llama_decision_targets(env, home) {
+        let native = native_decision_only(discover_llama_models_at(&target));
         if !native.is_empty() {
             found.extend(native);
             break;
@@ -320,9 +429,8 @@ fn discover_llama_decision_models(env: &Env) -> Vec<LlamaModel> {
 /// Reachable local `llama.cpp` chat-capable models (excluding decision-only models like `qev-0.8b` or `Julia-1`).
 #[cfg(test)]
 pub(crate) fn discover_llama_chat_models(env: &Env) -> Vec<LlamaModel> {
-    let root = llama_root(env);
-    let key = llama_api_key(env);
-    discover_llama_models_at(&root, key.as_deref()).into_iter().filter(|m| m.chat_capable).collect()
+    let target = LlamaTarget { root: llama_root(env), api_key: llama_api_key(env), recipe: None, display_name: None, ctx_hint: None };
+    discover_llama_models_at(&target).into_iter().filter(|m| m.chat_capable).collect()
 }
 
 /// Parse a `google/gemini-decision-*` spec into its bare Google API model ID.
@@ -341,7 +449,7 @@ fn google_model_display_name(model_id: &str) -> String {
 
 /// List reachable local native `llama.cpp` decision models plus `google/gemini-decision-2` (when a Google key is configured).
 pub fn list_decision_models(env: &Env, home: &Path, search: &[String]) -> Vec<ListedDecisionModel> {
-    let mut combined: Vec<ListedDecisionModel> = discover_llama_decision_models(env)
+    let mut combined: Vec<ListedDecisionModel> = discover_llama_decision_models(env, home)
         .into_iter()
         .map(|m| {
             let local = ParsedUrl::parse(&m.root).is_ok_and(|u| u.is_loopback());
@@ -673,7 +781,7 @@ impl DecisionClient {
                 return models.clone();
             }
         }
-        let found = discover_llama_decision_models(&self.env);
+        let found = discover_llama_decision_models(&self.env, &self.home);
         *self.local_probe.lock().unwrap() = Some((Instant::now(), found.clone()));
         found
     }
@@ -684,7 +792,7 @@ impl DecisionClient {
             if let Some(model_id) = spec.strip_prefix("llama.cpp/") {
                 let found = self.probe_llama_cached().into_iter().find(|m| m.id == model_id);
                 let cloud = found.as_ref().map(|m| !ParsedUrl::parse(&m.root).is_ok_and(|u| u.is_loopback())).unwrap_or_else(|| {
-                    llama_decision_targets(&self.env).first().is_some_and(|(r, _)| !ParsedUrl::parse(r).is_ok_and(|u| u.is_loopback()))
+                    llama_decision_targets(&self.env, &self.home).first().is_some_and(|t| !ParsedUrl::parse(&t.root).is_ok_and(|u| u.is_loopback()))
                 });
                 return Some(Answering {
                     cloud,
@@ -726,7 +834,7 @@ impl DecisionClient {
                 if let Some(hit) = cached_hit {
                     return self.run_llama(&hit, request, abort);
                 }
-                let all = discover_llama_models_for_decisions(&self.env);
+                let all = discover_llama_models_for_decisions(&self.env, &self.home);
                 let native = native_decision_only(all.clone());
                 *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
                 if let Some(hit) = native.into_iter().find(|m| m.id == model_id) {
@@ -737,7 +845,7 @@ impl DecisionClient {
                         "Local llama.cpp model \"{spec}\" is not a native decision model (its /v1/models output_modalities does not include \"decisions\"); chat models are not used for decisions. {DECISION_WAY_OUT}"
                     ));
                 }
-                let roots: Vec<String> = llama_decision_targets(&self.env).into_iter().map(|(root, _)| root).collect();
+                let roots: Vec<String> = llama_decision_targets(&self.env, &self.home).into_iter().map(|t| t.root).collect();
                 return Err(format!("Local llama.cpp decision model \"{spec}\" is not reachable at {}. {DECISION_WAY_OUT}", roots.join(", ")));
             }
             if let Some(model_id) = parse_google_decision_model(&spec) {
@@ -754,7 +862,7 @@ impl DecisionClient {
         let picked = match cached_hit {
             Some(hit) => hit,
             None => {
-                let native = discover_llama_decision_models(&self.env);
+                let native = discover_llama_decision_models(&self.env, &self.home);
                 *self.local_probe.lock().unwrap() = Some((Instant::now(), native.clone()));
                 native.into_iter().next().ok_or_else(|| NO_DECISION_MODEL.to_string())?
             }
@@ -826,6 +934,7 @@ impl DecisionClient {
     }
 
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
+        let _hold = model.recipe.as_deref().map(|rid| OmarchyHold::acquire(&self.home, rid));
         let parsed = ParsedUrl::parse(&model.root)?;
         let wire_questions = system_one_wire_questions(&request.questions);
         let pool = shared_pool();
@@ -1084,10 +1193,10 @@ mod tests {
         .unwrap();
 
         // Default targets probe port 9932 first, then shared port 9931; explicit LLAMA_BASE_URL stays isolated.
-        let defaults: Vec<String> = llama_decision_targets(&Env::new()).into_iter().map(|(r, _)| r).collect();
+        let defaults: Vec<String> = llama_decision_targets(&Env::new(), &scratch.0).into_iter().map(|t| t.root).collect();
         assert_eq!(defaults, vec![DEFAULT_LLAMA_DECISION_BASE_URL, DEFAULT_LLAMA_BASE_URL]);
         let base_only = Env::from([("LLAMA_BASE_URL".into(), format!("http://{}", chat_srv.address))]);
-        assert_eq!(llama_decision_targets(&base_only).len(), 1);
+        assert_eq!(llama_decision_targets(&base_only, &scratch.0).len(), 1);
 
         let env = Env::from([
             ("LLAMA_BASE_URL".into(), format!("http://{}", chat_srv.address)),
@@ -1248,5 +1357,155 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(started.elapsed() < Duration::from_millis(500), "Retry-After: 0 should retry immediately");
         server.close();
+    }
+
+    #[test]
+    fn omarchy_local_ai_status_discovers_active_decision_model_with_key_and_flock_hold() {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+
+        let scratch = Scratch::new();
+        let state_dir = scratch.0.join(".local/state/omarchy/agent-local");
+        let cfg_dir = scratch.0.join(".config/omarchy/agent-local");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("key"), "  omarchy-secret-key\n").unwrap();
+
+        let hold_path = state_dir.join("holds/ghost-decision-0.8b");
+        let hold_path_srv = hold_path.clone();
+        let hold_observed = Arc::new(AtomicBool::new(false));
+        let hold_observed_srv = hold_observed.clone();
+
+        let srv = Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), move |mut req, resp| {
+            assert_eq!(req.header("authorization"), Some("Bearer omarchy-secret-key"));
+            match req.path.as_str() {
+                "/v1/models" => resp.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "architecture": { "output_modalities": ["decisions"] }
+                        }]
+                    }),
+                ),
+                "/v1/systemone" => {
+                    let body: Value = serde_json::from_slice(&req.read_body(1 << 20).unwrap()).unwrap();
+                    assert_eq!(body["model"], "ghost-decision-0.8b");
+                    // While in flight, `holds/ghost-decision-0.8b` must hold LOCK_SH so LOCK_EX | LOCK_NB fails.
+                    let f = std::fs::OpenOptions::new().read(true).write(true).open(&hold_path_srv).expect("hold file exists while in flight");
+                    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+                    assert_ne!(rc, 0, "expected LOCK_EX | LOCK_NB to fail while decision request holds LOCK_SH");
+                    hold_observed_srv.store(true, Ordering::SeqCst);
+                    resp.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "keep": { "type": "noul", "noul": 0.94 },
+                                "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.94, "archive": 0.06 }, "confidence": 0.94 },
+                                "priority": { "type": "score", "score": 0.85, "confidence": 0.9 }
+                            },
+                            "usage": { "input_tokens": 88, "output_tokens": 0 }
+                        }),
+                    )
+                }
+                other => panic!("unexpected endpoint: {other}"),
+            }
+        })
+        .unwrap();
+
+        let status_json = json!({
+            "models": {
+                "qwen-text": {
+                    "recipe": "qwen-text",
+                    "kind": "text",
+                    "unit": "active",
+                    "port": 11435,
+                    "endpoint": "http://127.0.0.1:11435/v1",
+                    "ctx": 32768,
+                    "name": "Qwen Text"
+                },
+                "stopped-decision": {
+                    "recipe": "stopped-decision",
+                    "kind": "decision",
+                    "unit": "inactive",
+                    "port": 11436,
+                    "endpoint": "http://127.0.0.1:11436/v1",
+                    "ctx": 8192,
+                    "name": "Stopped Decision"
+                },
+                "ghost-decision-0.8b": {
+                    "recipe": "ghost-decision-0.8b",
+                    "kind": "decision",
+                    "unit": "active",
+                    "port": srv.address.port(),
+                    "endpoint": format!("http://{}/v1", srv.address),
+                    "ctx": 8192,
+                    "name": "Ghost Decision 0.8B"
+                }
+            }
+        });
+        std::fs::write(state_dir.join("status.json"), status_json.to_string()).unwrap();
+
+        // Explicit LLAMA_DECISION_BASE_URL still isolates tests from status.json.
+        let isolated_env = Env::from([("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into())]);
+        let isolated_targets = llama_decision_targets(&isolated_env, &scratch.0);
+        assert_eq!(isolated_targets.len(), 1);
+        assert_eq!(isolated_targets[0].root, "http://127.0.0.1:1");
+        assert!(isolated_targets[0].recipe.is_none());
+
+        // Default discovery picks the active omarchy-local-ai decision model ahead of :9932/:9931.
+        let env = Env::new();
+        let targets = llama_decision_targets(&env, &scratch.0);
+        assert_eq!(targets[0].root, format!("http://{}", srv.address));
+        assert_eq!(targets[0].recipe.as_deref(), Some("ghost-decision-0.8b"));
+        assert_eq!(targets[0].api_key.as_deref(), Some("omarchy-secret-key"));
+
+        let listed = list_decision_models(&env, &scratch.0, &[]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].provider, "llama.cpp");
+        assert_eq!(listed[0].model, "ghost-decision-0.8b");
+        assert_eq!(listed[0].name, "Ghost Decision 0.8B");
+        assert_eq!(listed[0].context, Some(8192));
+        assert!(listed[0].local);
+
+        let client = DecisionClient::new(env, scratch.0.clone(), None);
+        let deciding = client.deciding().unwrap();
+        assert!(!deciding.cloud, "loopback omarchy-local-ai decision model must remain local (cloud=false)");
+        assert_eq!(deciding.name.as_deref(), Some("Ghost Decision 0.8B"));
+        assert_eq!(deciding.context, Some(8192));
+
+        let req = DecisionRequest {
+            items: vec![DecisionItem { state: json!({ "subject": "Urgent invoice" }), images: Vec::new() }],
+            questions: sample_questions(),
+            batch: false,
+        };
+        let res = client.decide(&req, &Abort::new()).unwrap();
+        assert!(!res.cloud);
+        assert_eq!(res.model, "llama.cpp/ghost-decision-0.8b");
+        assert_eq!(res.results[0]["answers"]["keep"]["probability"], 0.94);
+        assert!(hold_observed.load(Ordering::SeqCst));
+
+        // After decide() finishes, the hold file remains on disk (never unlinked) and LOCK_EX succeeds.
+        assert!(hold_path.is_file());
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&hold_path).unwrap();
+        assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        srv.close();
+
+        // When no local decision model is active (even if GEMINI_API_KEY is present), auto-local NEVER falls back to cloud.
+        let inactive_only = Scratch::new();
+        let inactive_state = inactive_only.0.join(".local/state/omarchy/agent-local");
+        std::fs::create_dir_all(&inactive_state).unwrap();
+        std::fs::write(
+            inactive_state.join("status.json"),
+            r#"{"models":{"ghost-decision-0.8b":{"recipe":"ghost-decision-0.8b","kind":"decision","unit":"inactive","port":1,"endpoint":"http://127.0.0.1:1/v1"}}}"#,
+        )
+        .unwrap();
+        assert!(omarchy_decision_targets(&inactive_only.0).is_empty());
+        let cloud_key_env =
+            Env::from([("GEMINI_API_KEY".into(), "unused-cloud-key".into()), ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into())]);
+        let auto_client = DecisionClient::new(cloud_key_env, inactive_only.0.clone(), None);
+        assert!(auto_client.deciding().is_none());
+        assert_eq!(auto_client.decide(&req, &Abort::new()).unwrap_err(), NO_DECISION_MODEL);
     }
 }

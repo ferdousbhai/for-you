@@ -16,8 +16,8 @@ Every app integration is optional — never install tools the user does not use.
    - If `ghostImportAvailable.available` is `true`, offer `foryou setup --import-ghost` first to carry over existing watchers/sources in one command.
 2. Ask the user (at most 1–2 concise questions, skipping anything already connected):
    - **Decision model**:
-     - **Local `ghost-decision-0.8b`** — runs privately on CPU (`774 MiB` download, ~1.1 GB RAM, free, offline; nothing leaves the machine).
-     - **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** — zero download, zero local RAM, frontier accuracy (~$0.10/1M input tokens, free tier at `https://aistudio.google.com/apikey`); sends item previews to Google (great low-effort option if the user already trusts Google with Gmail/Calendar).
+     - **Local `ghost-decision-0.8b`** — runs privately on CPU via `omarchy-local-ai` (`omarchy models use ghost-decision-0.8b`, `774 MiB` download, ~1.5 GB RAM, free, offline; nothing leaves the machine). Requires `omarchy-local-ai` (or a running `llama-server` via `LLAMA_DECISION_BASE_URL`).
+     - **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** — zero download, zero local RAM, works anywhere without `omarchy-local-ai`, frontier accuracy (~$0.10/1M input tokens, free tier at `https://aistudio.google.com/apikey`); sends item previews to Google.
      - **Skip** — For you still works unfiltered.
    - **Optional apps they actually use**:
      - Mail & Calendar: `gmail` (Gmail + Google Calendar via `gwscli`), `icloud` (Mail, Calendar, Reminders, Notes), `hey` (HEY Mail), `cloudmail`
@@ -53,7 +53,7 @@ When asked to review or handle For you items:
 
 ## Decision model (`foryou decide`)
 
-Zero-prose calibrated classifier running local `ghost-decision-0.8b` (`127.0.0.1:9932`) or cloud `google/gemini-decision-2`:
+Zero-prose calibrated classifier running local `ghost-decision-0.8b` (auto-discovered from `omarchy-local-ai` or `LLAMA_DECISION_BASE_URL` / `:9932`) or cloud `google/gemini-decision-2`:
 - `foryou decide model [list|local|<provider>/<model>]`
 - `foryou decide --question "..." --choice a="desc" --choice b="desc" --state '{"title":"..."}'`
 - `foryou decide --batch --spec spec.json < items.jsonl` (streams large batches safely)
@@ -62,7 +62,8 @@ Zero-prose calibrated classifier running local `ghost-decision-0.8b` (`127.0.0.1
 
 - `foryou decide audit [--teacher] [--sample 40] [--source <name>]` — inspect real-world triage accuracy, owner corrections (`undone`, `dismissed`, `manual_*`), and optional shadow diff against `google/gemini-decision-2` (or `--teacher-model <id>`).
 - `foryou decide audit --teacher --export overrides.jsonl` (add `--overrides-only` for owner corrections alone) — export a clean training shard from your overrides and/or latest Google decision model labels.
-- Retrain/distill with the repo's `training/` scripts (`build_dataset.py --extra-shard overrides.jsonl` -> `train.py` -> `eval.py`), then install with automatic backup + health-check rollback:
-  - `foryou setup --model-file ./updated-Q8_0.gguf --yes`
-  - `foryou setup --update-decision --yes` (pull latest published Hugging Face GGUF if newer)
-  - `foryou setup --rollback-decision --yes` (restore previous GGUF)
+- Manage the `omarchy-local-ai` local model via `foryou setup`:
+  - `foryou setup --decision local --yes` (delegates to `omarchy models use ghost-decision-0.8b`)
+  - `foryou setup --update-decision` (delegates to `omarchy-local-ai update ghost-decision-0.8b`)
+  - `foryou setup --remove-decision` (delegates to `omarchy-local-ai remove ghost-decision-0.8b` and cleans up legacy standalone files)
+- Retrain/distill custom weights with `training/` (`build_dataset.py --extra-shard overrides.jsonl` -> `train.py` -> `eval.py`) and serve via `llama-server` + `LLAMA_DECISION_BASE_URL`.

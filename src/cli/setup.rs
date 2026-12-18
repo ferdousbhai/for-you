@@ -1,6 +1,6 @@
 //! `foryou setup`: guided wizard and one-command setup for the decision model
-//! (local 0.8B CPU or cloud Gemini Decision 2), optional app CLIs, local
-//! Reminders, model updates/rollback, and Ghost config import.
+//! (local 0.8B CPU via `omarchy-local-ai` or cloud Gemini Decision 2), optional
+//! app CLIs, local Reminders, and Ghost config import.
 use super::common::{read_argument_file, typed_line};
 use super::output::{Rendered, table};
 use super::{CliError, Context, EXIT_SUCCESS};
@@ -9,10 +9,10 @@ use crate::decision_client::GOOGLE_MODEL_SPEC;
 use crate::env::{Env, which};
 use crate::setup::{
     self, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, GOOGLE_AI_STUDIO_KEY_URL,
-    GWSCLI_OAUTH_URL, InstallPlan, build_install_plan, default_events_for, default_sources_for, ensure_foryoud_running, ensure_llama_runtime,
-    find_latest_google_oauth_client, install_and_start_decision_service, install_local_model_file, model_download_spec, model_path,
-    open_url_in_browser, parse_app_selection, probe_apps, probe_decision, probe_integrations, probe_local_files, remove_local_decision,
-    rollback_decision_model, save_gemini_api_key, update_decision_model, wrap_terminal_command,
+    GWSCLI_OAUTH_URL, InstallPlan, OMARCHY_MODELS_USE_CMD, build_install_plan, default_events_for, default_sources_for, ensure_foryoud_running,
+    find_latest_google_oauth_client, missing_omarchy_local_ai_error, open_url_in_browser, parse_app_selection, probe_apps, probe_decision,
+    probe_integrations, probe_local_files, probe_omarchy_decision, remove_local_decision, save_gemini_api_key, setup_omarchy_decision,
+    update_decision_model, wrap_terminal_command,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -173,10 +173,16 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
         next_steps.push("Import existing Ghost watchers/sources: foryou setup --import-ghost".to_string());
     }
     if !has_active_decision {
-        next_steps.push(
-            "Choose a decision model: `foryou setup --decision local --yes` (private 774 MiB CPU) OR `foryou setup --decision google --yes` (cloud Gemini Decision 2, zero download)"
-                .to_string(),
-        );
+        if decision.omarchy_local_ai_installed || decision.local_reachable {
+            next_steps.push(
+                "Choose a decision model: `foryou setup --decision local --yes` (private 774 MiB CPU via omarchy-local-ai) OR `foryou setup --decision google --yes` (cloud Gemini Decision 2, zero download)"
+                    .to_string(),
+            );
+        } else {
+            next_steps.push(format!(
+                "Configure cloud Gemini Decision 2: `foryou setup --decision google --yes` (zero download, works without omarchy-local-ai), or install omarchy-local-ai (`{OMARCHY_MODELS_USE_CMD}`) / set `LLAMA_DECISION_BASE_URL` for local CPU triage"
+            ));
+        }
     }
     if !ready_unconfigured.is_empty() {
         next_steps.push(format!("Wire ready apps into For you: foryou setup --apps {} --yes", ready_unconfigured.join(",")));
@@ -188,22 +194,31 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
         next_steps.push("Install agent skill for agy / Claude Code / Codex / Ghost: foryou skill install".to_string());
     }
 
+    let local_available = decision.omarchy_local_ai_installed || decision.local_reachable;
     let decision_options = json!([
         {
             "id": "local",
             "model": DECISION_MODEL_ALIAS,
             "where": "local",
+            "managedBy": "omarchy-local-ai",
+            "available": local_available,
             "downloadSize": DECISION_MODEL_SIZE,
-            "privacy": "Runs privately on your CPU (127.0.0.1:9932); nothing leaves your machine and works offline.",
+            "privacy": "Runs privately on your CPU via omarchy-local-ai (`omarchy models use ghost-decision-0.8b`) or any llama-server (`LLAMA_DECISION_BASE_URL`); nothing leaves your machine and works offline.",
             "ready": decision.local_reachable,
-            "command": "foryou setup --decision local --yes",
+            "omarchyCommand": OMARCHY_MODELS_USE_CMD,
+            "command": if local_available {
+                "foryou setup --decision local --yes"
+            } else {
+                "Install omarchy-local-ai and run `omarchy models use ghost-decision-0.8b`, or use `--decision google`"
+            },
         },
         {
             "id": "google",
             "model": GOOGLE_MODEL_SPEC,
             "where": "cloud",
+            "recommended": !local_available,
             "downloadSize": "0 B",
-            "privacy": "Sends item previews to Google's Decisions API (~$0.10/1M input tokens, free tier in AI Studio). Great low-effort alternative if you already trust Google with Gmail/Calendar.",
+            "privacy": "Sends item previews to Google's Decisions API (~$0.10/1M input tokens, free tier in AI Studio). Works anywhere with zero local model runtime required.",
             "keyPresent": decision.google_key_present,
             "keyUrl": GOOGLE_AI_STUDIO_KEY_URL,
             "keyPath": setup::gemini_key_path(ctx.runtime.env, ctx.runtime.home).display().to_string(),
@@ -230,7 +245,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
         },
         "decision": {
             "active": active_decision,
-            "probe": decision.to_json(ctx.runtime.env, ctx.runtime.home),
+            "probe": decision.to_json(),
             "options": decision_options,
         },
         "apps": apps.iter().map(|a| a.to_json(ctx.runtime.env)).collect::<Vec<_>>(),
@@ -245,7 +260,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
             "filteredCount": for_you.as_ref().and_then(|f| f["filteredCount"].as_u64()).unwrap_or(0),
         },
         "agentGuide": [
-            "Every app is optional. Ask the user which apps they actually use (mail/calendar, chats, GitHub, local Markdown Reminders) and whether they prefer the local private 0.8B CPU model or cloud Gemini Decision 2 (zero download, great if they already trust Google).",
+            "Every app is optional. Ask the user which apps they actually use (mail/calendar, chats, GitHub, local Markdown Reminders) and whether they prefer the local private 0.8B CPU model (via omarchy-local-ai) or cloud Gemini Decision 2 (zero download, works without omarchy-local-ai).",
             "Preview the exact batched install & auth plan first: `foryou setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`.",
             "Execute non-interactive steps with `foryou setup --apps <csv|ready|none> --decision <local|google|none> --yes --json` (pass `--no-reminders` if they do not use ~/Documents/Reminders/*.md).",
             "For any returned `pendingInstallCommand` needing sudo or `needsAuth` sign-ins (or Google API key entry), launch `terminalCommand` in a terminal window so the user enters credentials directly; never ask for passwords, QR codes, or API keys in chat. Re-run `foryou setup --apps <csv> --yes --json` afterward to wire newly signed-in apps."
@@ -263,10 +278,12 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
         let name = obj.get("name").and_then(Value::as_str).or_else(|| obj.get("chosen").and_then(Value::as_str)).unwrap_or("active");
         let where_str = obj.get("where").and_then(Value::as_str).unwrap_or("local");
         format!("{name} ({where_str})")
-    } else if body["decision"]["probe"]["localModelPresent"] == Value::Bool(true) {
-        "installed locally, service stopped".to_string()
+    } else if body["decision"]["probe"]["omarchyModelInstalled"] == Value::Bool(true) {
+        "installed in omarchy-local-ai, currently stopped (`foryou setup --decision local --yes`)".to_string()
+    } else if body["decision"]["probe"]["omarchyLocalAiInstalled"] == Value::Bool(true) {
+        "not configured (local 0.8B via omarchy-local-ai or cloud Gemini Decision 2)".to_string()
     } else {
-        "not configured (local 0.8B CPU or cloud Gemini Decision 2)".to_string()
+        "not configured (cloud Gemini Decision 2 recommended; local 0.8B requires omarchy-local-ai or LLAMA_DECISION_BASE_URL)".to_string()
     };
     lines.push(format!("Decision model  {dm_line}"));
     let ev_n = body["forYou"]["configuredEvents"].as_array().map_or(0, Vec::len);
@@ -333,7 +350,7 @@ fn handle_remove_decision(ctx: &mut Context) -> Result<i32, CliError> {
     let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
     let body = json!({ "ok": true, "removed": removed });
     let msg = if removed {
-        "Removed local decision model, runtime, and foryou-decision.service.\n".to_string()
+        "Removed local decision model (`omarchy-local-ai` / legacy standalone files).\n".to_string()
     } else {
         "Local decision model was not installed.\n".to_string()
     };
@@ -382,42 +399,13 @@ fn handle_import_ghost(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-fn handle_model_file(ctx: &mut Context, raw: &str) -> Result<i32, CliError> {
-    let (dest, sha, had_prev) = install_local_model_file(ctx.runtime.env, ctx.runtime.home, Path::new(raw), true).map_err(CliError::failure)?;
-    let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
-    let body = json!({ "ok": true, "path": dest.display().to_string(), "sha256": sha, "backedUpPrevious": had_prev });
-    ctx.emit(&body, || {
-        Rendered::Secondary(format!(
-            "Installed updated decision model at {} (sha256 {}).{}\n",
-            dest.display(),
-            &sha[..12],
-            if had_prev { " Previous model backed up (`foryou setup --rollback-decision` to revert)." } else { "" }
-        ))
-    });
-    Ok(EXIT_SUCCESS)
-}
-
 fn handle_update_decision(ctx: &mut Context) -> Result<i32, CliError> {
-    let show_progress = !ctx.parsed.boolean("json") && !ctx.parsed.boolean("quiet") && ctx.runtime.stderr_is_tty;
-    let (updated, sha) = update_decision_model(ctx.runtime.env, ctx.runtime.home, show_progress, true).map_err(CliError::failure)?;
-    if updated {
-        let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
-    }
-    let body = json!({ "ok": true, "updated": updated, "sha256": sha });
-    let msg = if updated {
-        format!("Updated local decision model to sha256 {} (previous model backed up; `foryou setup --rollback-decision` to revert).\n", &sha[..12])
-    } else {
-        format!("Local decision model is already up to date (sha256 {}).\n", &sha[..12])
-    };
-    ctx.emit(&body, || Rendered::Secondary(msg));
-    Ok(EXIT_SUCCESS)
-}
-
-fn handle_rollback_decision(ctx: &mut Context) -> Result<i32, CliError> {
-    let restored = rollback_decision_model(ctx.runtime.env, ctx.runtime.home, true).map_err(CliError::failure)?;
+    let interactive = is_interactive(ctx);
+    let (recipe, detail) = update_decision_model(ctx.runtime.env, ctx.runtime.home, interactive).map_err(CliError::failure)?;
     let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
-    let body = json!({ "ok": true, "restored": restored.display().to_string() });
-    ctx.emit(&body, || Rendered::Secondary(format!("Rolled back local decision model to previous version at {}.\n", restored.display())));
+    let body = json!({ "ok": true, "recipe": recipe, "managedBy": "omarchy-local-ai", "detail": detail });
+    let msg = if detail.is_empty() { format!("Updated local decision model `{recipe}` via omarchy-local-ai.\n") } else { format!("{detail}\n") };
+    ctx.emit(&body, || Rendered::Secondary(msg));
     Ok(EXIT_SUCCESS)
 }
 
@@ -519,25 +507,47 @@ fn build_plan_response(
             })
         })
         .collect();
-    let (decision_action, decision_model_label, decision_size) = match decision_choice {
-        Some(DecisionChoice::Local) => (
-            if decision_probe.local_reachable { "use_existing_local" } else { "download_and_start_local" },
-            DECISION_MODEL_REPO.to_string(),
-            DECISION_MODEL_SIZE.to_string(),
-        ),
+    let (decision_action, decision_model_label, decision_size, decision_command, decision_note) = match decision_choice {
+        Some(DecisionChoice::Local) => {
+            if decision_probe.local_reachable {
+                ("use_existing_local", DECISION_MODEL_ALIAS.to_string(), "0 B".to_string(), None, None)
+            } else if decision_probe.omarchy_model_installed {
+                (
+                    "start_omarchy_local",
+                    DECISION_MODEL_ALIAS.to_string(),
+                    "0 B".to_string(),
+                    Some(format!("omarchy-local-ai start {}", decision_probe.omarchy_recipe.as_deref().unwrap_or(DECISION_MODEL_ALIAS))),
+                    None,
+                )
+            } else if decision_probe.omarchy_local_ai_installed {
+                (
+                    "install_omarchy_local",
+                    DECISION_MODEL_REPO.to_string(),
+                    DECISION_MODEL_SIZE.to_string(),
+                    Some(OMARCHY_MODELS_USE_CMD.to_string()),
+                    None,
+                )
+            } else {
+                ("local_unavailable_use_cloud", DECISION_MODEL_REPO.to_string(), "0 B".to_string(), None, Some(missing_omarchy_local_ai_error()))
+            }
+        }
         Some(DecisionChoice::Google(spec)) => (
             if decision_probe.google_key_present { "enable_google_existing_key" } else { "configure_google_api_key" },
             spec.clone(),
             "0 B".to_string(),
+            None,
+            None,
         ),
-        Some(DecisionChoice::Remove) => ("remove_local", DECISION_MODEL_REPO.to_string(), "0 B".to_string()),
-        Some(DecisionChoice::None) | None => ("skip", String::new(), "0 B".to_string()),
+        Some(DecisionChoice::Remove) => ("remove_local", DECISION_MODEL_ALIAS.to_string(), "0 B".to_string(), None, None),
+        Some(DecisionChoice::None) | None => ("skip", String::new(), "0 B".to_string(), None, None),
     };
     let plan = json!({
         "plan": true,
         "decisionAction": decision_action,
         "decisionModel": decision_model_label,
         "decisionSize": decision_size,
+        "decisionCommand": decision_command,
+        "decisionNote": decision_note,
         "googleKeyUrl": matches!(decision_choice, Some(DecisionChoice::Google(_))).then_some(GOOGLE_AI_STUDIO_KEY_URL),
         "selectedApps": selected.iter().map(|a| a.id).collect::<Vec<_>>(),
         "remindersEnabled": reminders_enabled,
@@ -552,46 +562,39 @@ fn build_plan_response(
     (plan, install_plan)
 }
 
-fn setup_local_decision(ctx: &mut Context, show_progress: bool, quiet_logs: bool) -> Result<Value, CliError> {
-    let (url, sha) = model_download_spec(ctx.runtime.env);
-    let dest = model_path(ctx.runtime.env, ctx.runtime.home);
+fn setup_local_decision(ctx: &mut Context, probe: &DecisionProbe, interactive: bool, quiet_logs: bool) -> Result<Value, CliError> {
     if !quiet_logs {
-        ctx.out(&format!("Downloading {DECISION_MODEL_ALIAS} ({DECISION_MODEL_SIZE}) from HuggingFace...\n"));
-    }
-    let downloaded_model = setup::download_verified(&url, &dest, sha.as_deref(), show_progress, ctx.runtime.env).map_err(CliError::failure)?;
-    if !quiet_logs {
-        if downloaded_model {
-            ctx.out(&format!("Verified SHA-256 and saved model to {}.\n", dest.display()));
-        } else {
-            ctx.out(&format!("Using verified local model at {}.\n", dest.display()));
+        if probe.local_reachable {
+            ctx.out("Using running local decision model...\n");
+        } else if probe.omarchy_model_installed {
+            ctx.out(&format!("Starting `{DECISION_MODEL_ALIAS}` via omarchy-local-ai...\n"));
+        } else if probe.omarchy_local_ai_installed {
+            ctx.out(&format!("Setting up `{DECISION_MODEL_ALIAS}` ({DECISION_MODEL_SIZE}) via `{OMARCHY_MODELS_USE_CMD}`...\n"));
         }
-        ctx.out("Ensuring local CPU llama-server runtime...\n");
     }
-    let (server_bin, downloaded_runtime) = ensure_llama_runtime(ctx.runtime.env, ctx.runtime.home, show_progress).map_err(CliError::failure)?;
-    if !quiet_logs {
-        if downloaded_runtime {
-            ctx.out(&format!("Installed llama-server runtime at {}.\n", server_bin.display()));
-        }
-        ctx.out("Starting foryou-decision.service on 127.0.0.1...\n");
-    }
-    let port = install_and_start_decision_service(ctx.runtime.env, ctx.runtime.home, &server_bin, &dest).map_err(CliError::failure)?;
+    let outcome = setup_omarchy_decision(ctx.runtime.env, ctx.runtime.home, interactive).map_err(CliError::failure)?;
 
     if try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" })).is_err() {
         config::save_decision_model(ctx.runtime.env, ctx.runtime.home, None).map_err(CliError::failure)?;
     }
     let smoke = verify_decision_smoke(ctx).ok();
     if !quiet_logs {
-        match &smoke {
-            Some((model, where_str)) => ctx.out(&format!("Decision model ready: {model} ({where_str}, port {port}).\n")),
-            None => ctx.out(&format!("Local decision service running on 127.0.0.1:{port}.\n")),
+        match (&smoke, outcome.port) {
+            (Some((model, where_str)), Some(port)) => ctx.out(&format!("Decision model ready: {model} ({where_str}, port {port}).\n")),
+            (Some((model, where_str)), None) => ctx.out(&format!("Decision model ready: {model} ({where_str}).\n")),
+            (None, Some(port)) => {
+                ctx.out(&format!("Local decision model `{}` running via {} on 127.0.0.1:{port}.\n", outcome.recipe, outcome.managed_by))
+            }
+            (None, None) => ctx.out(&format!("Local decision model `{}` ready via {}.\n", outcome.recipe, outcome.managed_by)),
         }
     }
     Ok(json!({
         "mode": "local",
-        "model": DECISION_MODEL_ALIAS,
-        "port": port,
-        "downloadedModel": downloaded_model,
-        "downloadedRuntime": downloaded_runtime,
+        "model": outcome.recipe,
+        "action": outcome.action,
+        "managedBy": outcome.managed_by,
+        "endpoint": outcome.endpoint,
+        "port": outcome.port,
         "verified": smoke.is_some(),
     }))
 }
@@ -724,8 +727,6 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let flag_remove_decision = ctx.parsed.boolean("remove-decision");
     let flag_import_ghost = ctx.parsed.boolean("import-ghost");
     let flag_update_decision = ctx.parsed.boolean("update-decision");
-    let flag_rollback_decision = ctx.parsed.boolean("rollback-decision");
-    let model_file_arg = ctx.parsed.string("model-file").map(str::to_string);
     let decision_arg = ctx.parsed.string("decision").map(str::to_string);
     let apps_arg = ctx.parsed.string("apps").map(str::to_string);
     let disconnect_arg = ctx.parsed.string("disconnect").map(str::to_string);
@@ -748,14 +749,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     if flag_import_ghost {
         return handle_import_ghost(ctx);
     }
-    if let Some(path) = model_file_arg.as_deref() {
-        return handle_model_file(ctx, path);
-    }
     if flag_update_decision {
         return handle_update_decision(ctx);
-    }
-    if flag_rollback_decision {
-        return handle_rollback_decision(ctx);
     }
     if let Some(raw) = disconnect_arg.as_deref() {
         return handle_disconnect(ctx, raw);
@@ -797,7 +792,13 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             Some(raw) => parse_app_selection(raw, &ready_ids).map_err(CliError::usage)?,
             None => parse_app_selection("ready", &ready_ids).map_err(CliError::usage)?,
         };
-        let decision_choice = explicit_decision.or(Some(if decision_probe.local_reachable { DecisionChoice::None } else { DecisionChoice::Local }));
+        let decision_choice = explicit_decision.or(Some(if decision_probe.local_reachable {
+            DecisionChoice::None
+        } else if decision_probe.omarchy_local_ai_installed {
+            DecisionChoice::Local
+        } else {
+            DecisionChoice::Google(GOOGLE_MODEL_SPEC.to_string())
+        }));
         let reminders_enabled = reminders_override
             .unwrap_or_else(|| config::read_for_you_config(&config::config_path(ctx.runtime.env, ctx.runtime.home)).map_or(true, |c| c.reminders));
         let (plan_json, install_plan) =
@@ -808,6 +809,12 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 plan_json["decisionAction"].as_str().unwrap_or("skip"),
                 plan_json["decisionModel"].as_str().unwrap_or("none")
             )];
+            if let Some(cmd) = plan_json["decisionCommand"].as_str() {
+                lines.push(format!("Decision cmd    {cmd}"));
+            }
+            if let Some(note) = plan_json["decisionNote"].as_str() {
+                lines.push(format!("Decision note   {note}"));
+            }
             let sel: Vec<&str> = selected.iter().map(|a| a.id).collect();
             let rem_suffix = if reminders_enabled { "+ local Reminders" } else { "local Reminders off" };
             lines.push(format!("Selected apps   {} ({rem_suffix})", if sel.is_empty() { "(none)".to_string() } else { sel.join(", ") }));
@@ -895,16 +902,30 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
         } else {
             ctx.out("Step 1/3 · Decision model (optional — filters noise & ranks For you items)\n");
-            let size_note =
-                if decision_probe.local_model_present { "already downloaded".to_string() } else { format!("{DECISION_MODEL_SIZE} download") };
-            ctx.out(&format!("  [1] Local {DECISION_MODEL_ALIAS} — private on CPU · {size_note} · free · works offline\n"));
+            let local_available = decision_probe.omarchy_local_ai_installed || decision_probe.local_reachable;
+            let local_note = if decision_probe.local_reachable {
+                "already running".to_string()
+            } else if decision_probe.omarchy_model_installed {
+                "installed in omarchy-local-ai (stopped)".to_string()
+            } else if decision_probe.omarchy_local_ai_installed {
+                format!("{DECISION_MODEL_SIZE} download via omarchy-local-ai")
+            } else {
+                "requires omarchy-local-ai (not installed) or LLAMA_DECISION_BASE_URL".to_string()
+            };
+            ctx.out(&format!("  [1] Local {DECISION_MODEL_ALIAS} — private on CPU · {local_note} · free · works offline\n"));
             let key_note = if decision_probe.google_key_present { "API key detected" } else { "Google AI Studio key" };
+            let cloud_tag = if !local_available { "recommended here · " } else { "" };
             ctx.out(&format!(
-                "  [2] Cloud Gemini Decision 2 ({GOOGLE_MODEL_SPEC}) — zero download · frontier accuracy · {key_note}\n      (sends item previews to Google · ~$0.10/1M tokens / free tier · great if you already use Gmail)\n"
+                "  [2] Cloud Gemini Decision 2 ({GOOGLE_MODEL_SPEC}) — {cloud_tag}zero download · frontier accuracy · {key_note}\n      (sends item previews to Google · ~$0.10/1M tokens / free tier · works without omarchy-local-ai)\n"
             ));
             ctx.out("  [3] Skip for now (For you still works, unfiltered)\n");
-            let default_choice =
-                if decision_probe.google_key_present && !decision_probe.local_model_present && !decision_probe.local_reachable { "2" } else { "1" };
+            let default_choice = if !local_available
+                || (decision_probe.google_key_present && !decision_probe.omarchy_model_installed && !decision_probe.local_reachable)
+            {
+                "2"
+            } else {
+                "1"
+            };
             ctx.out(&format!("Choice [{default_choice}]: "));
             let ans = typed_line(&mut ctx.runtime.stdin.reader);
             let picked = if ans.is_empty() { default_choice } else { ans.as_str() };
@@ -919,7 +940,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     };
 
     let decision_result = match &chosen_decision {
-        DecisionChoice::Local => setup_local_decision(ctx, interactive && !quiet_logs, quiet_logs)?,
+        DecisionChoice::Local => setup_local_decision(ctx, &decision_probe, interactive && !quiet_logs, quiet_logs)?,
         DecisionChoice::Google(model_spec) => setup_google_decision(ctx, model_spec, interactive, quiet_logs, gemini_key_file.as_deref())?,
         DecisionChoice::Remove => {
             let removed = remove_local_decision(ctx.runtime.env, ctx.runtime.home).map_err(CliError::failure)?;
@@ -1247,7 +1268,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         } else {
             lines.push("  Start foryoud to populate For you: systemctl --user enable --now foryoud.service".to_string());
         }
-        let local_present = model_path(ctx.runtime.env, ctx.runtime.home).is_file();
+        let local_present = probe_omarchy_decision(ctx.runtime.env, ctx.runtime.home).recipe.is_some();
         if local_present {
             lines.push("  Next: `foryou`, `foryou skill install`, or `foryou setup --remove-decision` to undo.".to_string());
         } else {

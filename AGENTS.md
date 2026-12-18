@@ -9,7 +9,7 @@ Standalone local-first attention and decision daemon (`foryoud`), CLI (`foryou`)
 | `src/server.rs`, `src/http.rs`, `src/token.rs`, `src/client.rs` | Loopback-only authenticated HTTP server (`127.0.0.1:7719`), mode-`0600` bearer token, CLI client |
 | `src/host.rs`, `src/daemon.rs`, `src/config.rs` | Runtime coordinator, `state.json` publisher (`$XDG_RUNTIME_DIR/foryou/state.json`), config & Ghost migration |
 | `src/for_you.rs`, `src/sources_poll.rs`, `src/inbox.rs` | Cross-app snapshot pollers, event watchers, `Reminders/` inotify, decision triage, reversible action & Undo ledger |
-| `src/decision.rs`, `src/decision_client.rs`, `src/setup.rs` | Decision API (`llama-server` `/v1/systemone` + Google `/v1beta/decisions`), model install/update/rollback |
+| `src/decision.rs`, `src/decision_client.rs`, `src/setup.rs` | Decision API (`omarchy-local-ai` / `llama-server` `/v1/systemone` + Google `/v1beta/decisions`), guided setup & `omarchy-local-ai` delegation |
 | `src/cli/` | `foryou` CLI (`list`, `open`, `done`, `snooze`, `dismiss`, `act`, `undo`, `actions`, `post`, `inbox`, `context`, `wake`, `decide`, `setup`, `skill`, `status`) |
 | `install.sh` | One-command installer for humans (launches guided `foryou setup`) and AI agents (`--non-interactive --status --json`) |
 | `plugin/` | Omarchy bar widget `ferdousbhai.foryou` (reads `$XDG_RUNTIME_DIR/foryou/state.json` + calls `foryou` CLI) |

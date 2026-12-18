@@ -6,16 +6,18 @@ Binary weights (`.gguf`, LoRA `.tar.gz`) live on Hugging Face (`ferdous/ghost-de
 
 ## 1. Pull an upstream model update (no GPU needed)
 
-Check Hugging Face `SHA256SUMS`, download + verify the latest Q8_0 GGUF, back up the active model to `.prev`, restart `foryou-decision.service`, and auto-rollback if `/health` fails:
+`ghost-decision-0.8b` is managed by `omarchy-local-ai`. Pull updates directly through `omarchy-local-ai` (or via `foryou setup`):
 
 ```sh
 foryou setup --update-decision
+# equivalent: omarchy models update ghost-decision-0.8b
 ```
 
-Roll back to the previous model at any time:
+To remove the local model:
 
 ```sh
-foryou setup --rollback-decision
+foryou setup --remove-decision
+# equivalent: omarchy models remove ghost-decision-0.8b
 ```
 
 ## 2. Export your local overrides and/or fresh Google teacher labels
@@ -65,8 +67,9 @@ bash training/run_colab_l4.sh
 python3 training/train.py --work-dir ./training --data-dir ./training/data_v3 --out-dir ./training/out
 ```
 
-Install the freshly built GGUF locally (validates GGUF header, backs up `.prev`, restarts `foryou-decision.service`, verifies `/health`):
+Serve a locally built custom GGUF for testing with `llama-server` (and point `LLAMA_DECISION_BASE_URL` at it, or bind port `9932`):
 
 ```sh
-foryou setup --model-file training/out/colab/ghost-decision-0.8b-Q8_0.gguf
+llama-server -m training/out/colab/ghost-decision-0.8b-Q8_0.gguf \
+  --alias ghost-decision-0.8b --host 127.0.0.1 --port 9932 -ngl 0 -c 8192 --no-webui
 ```

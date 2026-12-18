@@ -18,7 +18,6 @@ fn main() -> ExitCode {
         stderr: &mut stderr,
         stdin_is_tty: io::stdin().is_terminal(),
         stdout_is_tty: io::stdout().is_terminal(),
-        stderr_is_tty: io::stderr().is_terminal(),
         timeout: None,
     };
     let code = foryou::cli::main(&args, &mut runtime);

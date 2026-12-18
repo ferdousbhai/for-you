@@ -6,8 +6,8 @@ Cross-app attention and decision hub for Linux/Omarchy — usable standalone, fr
 
 - Connects **only the optional apps you use**: Gmail & Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY Mail (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
 - Triages everything into one ranked **For you** feed using your choice of decision model:
-  - **Local `ghost-decision-0.8b`** (`llama-server` on `127.0.0.1:9932`, `774 MiB` CPU, private & offline), **or**
-  - **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** (zero download, zero local RAM, frontier accuracy, ~$0.10/1M input tokens with free AI Studio tier — a great low-effort choice if you already trust Google with Gmail/Calendar).
+  - **Local `ghost-decision-0.8b`** (`774 MiB` CPU via `omarchy-local-ai`: `omarchy models use ghost-decision-0.8b`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`, private & offline), **or**
+  - **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** (zero download, zero local RAM, works anywhere without `omarchy-local-ai`, frontier accuracy, ~$0.10/1M input tokens with free AI Studio tier — a great low-effort choice if you already trust Google with Gmail/Calendar).
 - Executes reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full **Undo** ledger (`foryou log`, `foryou undo <id>`).
 - Exposes a general-purpose `foryou decide` classifier CLI + `POST /api/decide` HTTP API for any script or agent.
 - Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Gemini Decision 2 teacher labels (`foryou decide audit --teacher --export`) so you can retrain or update the local `0.8B` model over time.
@@ -48,18 +48,19 @@ foryou setup --decision local --apps ready --yes --json
 
 `foryou setup --status --json` is self-describing (`decision.options`, per-app `installCommand` / `terminalInstallCommand` / `authCommand` / `terminalAuthCommand`, `localFiles`, `agentGuide`, and `recommendedNextSteps`) and never blocks on stdin in non-interactive mode.
 
-## Updating the local decision model
+## Managing the local decision model
 
-- **Pull upstream HF release** (checks `SHA256SUMS`, backs up `.prev`, verifies `/health`, auto-rolls back on failure):
+- **Install, update, or remove via `omarchy-local-ai`** (delegated automatically by `foryou setup`):
   ```sh
-  foryou setup --update-decision
-  foryou setup --rollback-decision
+  foryou setup --decision local --yes   # runs `omarchy models use ghost-decision-0.8b`
+  foryou setup --update-decision        # runs `omarchy-local-ai update ghost-decision-0.8b`
+  foryou setup --remove-decision        # runs `omarchy-local-ai remove ghost-decision-0.8b` (also cleans up any legacy unit)
   ```
-- **Install a custom GGUF** (from retraining on your overrides and/or Gemini Decision 2 labels):
+- **No `omarchy-local-ai` on your machine?** Use cloud Gemini Decision 2 (`foryou setup --decision google --yes`) or run any `llama-server` with a native decision GGUF and point `LLAMA_DECISION_BASE_URL` at it (e.g. `http://127.0.0.1:9932`).
+- **Retrain on your overrides and/or Gemini Decision 2 labels**:
   ```sh
   foryou decide audit --teacher --export ~/.local/state/foryou/feedback.jsonl
-  # Rebuild dataset + fine-tune (see training/README.md), then install:
-  foryou setup --model-file training/out/colab/ghost-decision-0.8b-Q8_0.gguf
+  # Rebuild dataset + fine-tune (see training/README.md), then serve the GGUF via LLAMA_DECISION_BASE_URL
   ```
 
 ## Security & privacy

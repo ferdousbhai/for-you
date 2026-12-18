@@ -1,0 +1,250 @@
+//! `foryoud`: always-on local attention + decision triage daemon.
+use crate::config::{DaemonConfig, Overrides, load_config};
+use crate::env::Env;
+use crate::host::{ForYouHost, ForYouHostOptions};
+use crate::log::{Level, Logger, stderr_is_journal};
+use crate::server::{ServerOptions, start_server};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+pub const USAGE: &str = "foryoud — local-first decision-model triage daemon
+
+Usage:
+  foryoud [options]
+  foryoud api-token [--quiet]
+
+Options:
+  -p, --port <port>        TCP port to bind on 127.0.0.1 (default 7719)
+      --home <dir>         Data directory (default ~/.local/share/foryou)
+      --config <file>      Config file (default ~/.config/foryou/config.json)
+      --log-level <level>  info | warn | error (default info)
+  -h, --help               Show this message
+  -v, --version            Show the version
+
+Environment:
+  FORYOUD_PORT, FORYOU_HOME, FORYOUD_CONFIG, FORYOUD_API_TOKEN_FILE,
+  XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR,
+  XDG_DOCUMENTS_DIR
+";
+
+#[derive(Debug)]
+struct ParsedArgs {
+    overrides: Overrides,
+    log_level: Level,
+    help: bool,
+    version: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
+    let mut parsed = ParsedArgs { overrides: Overrides::default(), log_level: Level::Info, help: false, version: false };
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value =
+            |name: &str| inline.clone().or_else(|| rest.next().cloned()).ok_or_else(|| format!("Option '{name} <value>' argument missing"));
+        match name {
+            "-h" | "--help" => parsed.help = true,
+            "-v" | "--version" => parsed.version = true,
+            "-p" | "--port" => {
+                let raw = value(name)?;
+                parsed.overrides.port = Some(raw.parse::<u16>().map_err(|_| format!("Invalid port: {raw}"))?);
+            }
+            "--home" => parsed.overrides.home = Some(value(name)?),
+            "--config" => parsed.overrides.config_path = Some(PathBuf::from(value(name)?)),
+            "--log-level" => {
+                let raw = value(name)?;
+                parsed.log_level = Level::parse(&raw).ok_or_else(|| format!("Invalid log level: {raw}"))?;
+            }
+            other => return Err(format!("Unknown option '{other}'")),
+        }
+    }
+    Ok(parsed)
+}
+
+fn daemon_env(config: &DaemonConfig, mut env: Env) -> Env {
+    env.insert("FORYOUD_PORT".into(), config.port.to_string());
+    env.insert("FORYOUD_CONFIG".into(), config.config_path.to_string_lossy().into_owned());
+    env.insert("FORYOU_HOME".into(), config.home.to_string_lossy().into_owned());
+    env
+}
+
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(signal: libc::c_int) {
+    let byte = signal as u8;
+    unsafe {
+        libc::write(SIGNAL_PIPE.load(Ordering::Relaxed), (&raw const byte).cast(), 1);
+        libc::signal(signal, libc::SIG_DFL);
+    }
+}
+
+struct ShutdownSignal {
+    pipe: Option<libc::c_int>,
+}
+
+impl ShutdownSignal {
+    fn install() -> Self {
+        let mut ends = [0 as libc::c_int; 2];
+        unsafe {
+            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return Self { pipe: None };
+            }
+            let flags = libc::fcntl(ends[1], libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(ends[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            SIGNAL_PIPE.store(ends[1], Ordering::Relaxed);
+            libc::signal(libc::SIGINT, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t);
+        }
+        Self { pipe: Some(ends[0]) }
+    }
+
+    fn wait(&self) -> &'static str {
+        let Some(pipe) = self.pipe else { return "none" };
+        let mut byte = 0u8;
+        loop {
+            let read = unsafe { libc::read(pipe, (&raw mut byte).cast(), 1) };
+            if read == 1 {
+                break;
+            }
+            if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return "none";
+        }
+        if i32::from(byte) == libc::SIGINT { "SIGINT" } else { "SIGTERM" }
+    }
+}
+
+pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
+    let parsed = match parse_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprint!("{message}\n\n{USAGE}");
+            return 2;
+        }
+    };
+    if parsed.help {
+        print!("{USAGE}");
+        return 0;
+    }
+    if parsed.version {
+        println!("{}", crate::VERSION);
+        return 0;
+    }
+    let logger = Logger::stderr(parsed.log_level, stderr_is_journal(process_env.get("JOURNAL_STREAM").map(String::as_str)));
+    let mut config = match load_config(&parsed.overrides, &process_env, home) {
+        Ok(config) => config,
+        Err(error) => {
+            logger.error("configuration is invalid", json!({ "error": error }));
+            return 1;
+        }
+    };
+    if let Err(err) = crate::private_file::ensure_private_dir(&config.home) {
+        logger.error("cannot create data dir", json!({ "home": config.home.display().to_string(), "error": err.to_string() }));
+        return 1;
+    }
+    if config.port == 0 {
+        match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
+            Ok(address) => config.port = address.port(),
+            Err(error) => {
+                logger.error("could not bind", json!({ "port": 0, "error": error.to_string() }));
+                return 1;
+            }
+        }
+    }
+    let env = daemon_env(&config, process_env);
+    let host = ForYouHost::new(ForYouHostOptions {
+        home_dir: config.home.clone(),
+        config_path: config.config_path.clone(),
+        owner_home: home.to_path_buf(),
+        env: env.clone(),
+        logger: logger.clone(),
+        decision_model: config.decision_model.clone(),
+    });
+
+    let watching = crate::abort::Abort::new();
+    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
+    host.attach_inbox(inbox.clone());
+
+    let polled_host = host.clone();
+    let pollers = crate::sources_poll::Pollers {
+        for_you: host.for_you_store(),
+        inbox: Some(inbox.clone()),
+        env: env.clone(),
+        home: home.to_path_buf(),
+        changed: Arc::new(move || polled_host.notify_sources_changed()),
+        logger: logger.child(json!({ "part": "sources" })),
+    };
+    let poll_control = crate::sources_poll::watch(pollers, config.config_path.clone(), watching.clone());
+    host.attach_poll_control(poll_control.clone());
+
+    let told = host.clone();
+    let event_polls = poll_control.clone();
+    let watchers = crate::inbox::Watchers {
+        inbox,
+        env: env.clone(),
+        home: home.to_path_buf(),
+        on_event: Arc::new(move |sig| {
+            if let Some(outbound) = sig.outbound {
+                told.notify_outbound_activity(outbound);
+            }
+            if sig.inbox_changed {
+                told.notify_inbox_changed();
+            }
+            if sig.activity {
+                event_polls.notify_event(&sig.source, sig.app.as_deref(), sig.subcommand.as_deref());
+            }
+        }),
+        logger: logger.child(json!({ "part": "inbox" })),
+    };
+    let inbox_watcher = crate::inbox::watch(watchers, config.config_path.clone(), watching.clone());
+
+    let reminders_host = host.clone();
+    crate::sources_poll::watch_reminders_dir(
+        crate::xdg::documents_dir(&env, home),
+        Arc::new(move || reminders_host.notify_sources_changed()),
+        watching.clone(),
+    );
+
+    let shutdown = ShutdownSignal::install();
+    let listening = match start_server(ServerOptions { host: host.clone(), logger: logger.clone(), port: config.port, env, home: home.to_path_buf() })
+    {
+        Ok(l) => l,
+        Err(error) => {
+            logger.error("could not bind", json!({ "port": config.port, "error": error }));
+            watching.abort();
+            poll_control.join();
+            let _ = inbox_watcher.join();
+            host.shutdown();
+            return 1;
+        }
+    };
+    logger.info(
+        "listening",
+        json!({
+            "url": format!("http://127.0.0.1:{}", listening.port),
+            "home": config.home.to_string_lossy(),
+            "config": config.config_path.to_string_lossy(),
+            "version": crate::VERSION,
+        }),
+    );
+
+    let signal = shutdown.wait();
+    logger.info("shutting down", json!({ "signal": signal }));
+    listening.close();
+    watching.abort();
+    poll_control.join();
+    let _ = inbox_watcher.join();
+    host.shutdown();
+    logger.info("stopped", serde_json::Value::Null);
+    let _ = std::io::stderr().flush();
+    0
+}

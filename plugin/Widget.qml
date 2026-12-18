@@ -1,0 +1,635 @@
+// For you in the bar: neutral inbox glyph at rest, with a corner urgent red dot
+// whenever curated items wait. foryoud writes one small state file in
+// $XDG_RUNTIME_DIR/foryou/state.json whenever state changes and every 30s;
+// this widget watches that file with zero polling.
+//
+// Hover previews curated items when items wait; left click toggles the pinned
+// For you card; right click opens the settings view (decision model switcher,
+// recent inbox events, restart daemon).
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+
+BarWidget {
+  id: root
+  moduleName: "ferdousbhai.foryou"
+  implicitWidth: button.implicitWidth
+  implicitHeight: button.implicitHeight
+
+  readonly property int oldAfter: 120
+  property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/foryou" : ""
+  readonly property int nameLength: 64
+
+  // What foryoud last wrote: { at, forYou, inbox, decisionModel: false | { where, name, chosen },
+  // agentCommand: null | [...], handleAllCommand: null | [...] }.
+  property var said: ({})
+  property bool fresh: false
+  property string lastStateBody: ""
+
+  function clipped(value, length) {
+    return typeof value === "string" ? value.slice(0, length) : ""
+  }
+  function unmarked(text) {
+    return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+  }
+  function cleanCommand(raw) {
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return []
+    var out = []
+    for (var i = 0; i < raw.length; i++) {
+      var part = String(raw[i] || "")
+      if (part === "" || part.length > 256 || /[\x00-\x1f\x7f]/.test(part)) return []
+      out.push(part)
+    }
+    return out
+  }
+
+  readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
+  readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
+  readonly property bool forYouWaiting: fresh && forYouCount > 0
+  readonly property var agentCommand: fresh ? cleanCommand(said.agentCommand) : []
+  readonly property var handleAllCommand: fresh ? cleanCommand(said.handleAllCommand) : []
+
+  readonly property string decisionAnswering: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.name, nameLength) : ""
+  readonly property string decisionWhere: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.where, 16) : ""
+  readonly property bool decisionIsLocal: decisionWhere === "local"
+  readonly property string decisionChosen: fresh && said.decisionModel && typeof said.decisionModel === "object" ? clipped(said.decisionModel.chosen, 200) : ""
+
+  function read(text) {
+    var raw = String(text || "")
+    var atMatch = /(?:^|[{,\s])"at"\s*:\s*(\d+)/.exec(raw)
+    var at = atMatch ? Number(atMatch[1]) : 0
+    var left = at > 0 ? Math.min(root.oldAfter, at + root.oldAfter - Date.now() / 1000) : 0
+    var nextFresh = left > 0
+    var body = atMatch ? raw.replace(/(^|[{,\s])"at"\s*:\s*\d+/, "$1\"at\":0") : raw
+    if (!(nextFresh && root.fresh && body === root.lastStateBody)) {
+      var parsed
+      try { parsed = JSON.parse(raw) } catch (e) { parsed = {} }
+      if (!parsed || typeof parsed !== "object") parsed = {}
+      var parsedAt = Number(parsed.at)
+      if (parsedAt !== at) {
+        left = parsedAt > 0 ? Math.min(root.oldAfter, parsedAt + root.oldAfter - Date.now() / 1000) : 0
+        nextFresh = left > 0
+      }
+      root.lastStateBody = body
+      root.said = parsed
+      root.fresh = nextFresh
+      if (!nextFresh) root.lastForYouAtMs = 0
+    }
+    if (nextFresh) {
+      old.interval = Math.max(1000, Math.ceil(left * 1000))
+      old.restart()
+    } else {
+      old.stop()
+    }
+  }
+
+  FileView {
+    id: view
+    path: root.folder !== "" ? root.folder + "/state.json" : ""
+    watchChanges: root.folder !== ""
+    printErrors: false
+    onLoaded: root.read(view.text())
+    onLoadFailed: root.read("")
+    onFileChanged: reload()
+  }
+  Timer {
+    id: old
+    onTriggered: view.reload()
+  }
+  Process {
+    running: root.folder !== ""
+    command: ["mkdir", "-p", "-m", "700", "--", root.folder]
+    onExited: view.reload()
+  }
+
+  Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
+
+  property bool popupOpen: false
+  property bool hoverPreview: false
+  property bool settingsOpen: false
+  readonly property bool hasHoverContent: fresh && forYouCount > 0
+
+  function close() {
+    hoverOpenTimer.stop()
+    hoverCloseTimer.stop()
+    popupOpen = false
+    hoverPreview = false
+    settingsOpen = false
+  }
+
+  property double lastForYouAtMs: 0
+  function loadForYou(force) {
+    if (!fresh || loadingForYou.running) return
+    if (!force && lastForYouAtMs > 0 && (Date.now() - lastForYouAtMs) < 1000) return
+    loadingForYou.running = true
+  }
+  function loadDecisionModels() {
+    if (fresh) listingDecisions.running = true
+  }
+
+  onPopupOpenChanged: {
+    if (popupOpen && fresh) {
+      if (!settingsOpen) loadForYou(false)
+    } else if (!popupOpen) {
+      hoverOpenTimer.stop()
+      hoverCloseTimer.stop()
+      hoverPreview = false
+      settingsOpen = false
+      arrivedOpen = false
+      forYouActionsOpen = false
+      forYouError = ""
+    }
+  }
+
+  Timer {
+    id: hoverOpenTimer
+    interval: 180
+    onTriggered: {
+      if (!root.hasHoverContent || !button.tooltipHovered || root.popupOpen) return
+      if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
+      if (root.bar) root.bar.hideTooltip(button)
+      root.settingsOpen = false
+      root.hoverPreview = true
+      root.popupOpen = true
+    }
+  }
+  Timer {
+    id: hoverCloseTimer
+    interval: 280
+    onTriggered: {
+      if (root.popupOpen && root.hoverPreview && !button.tooltipHovered && !popup.containsMouse) {
+        root.close()
+      }
+    }
+  }
+  function updateHoverState() {
+    if (button.tooltipHovered) {
+      hoverCloseTimer.stop()
+      if (!root.popupOpen && root.hasHoverContent) {
+        if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
+        root.loadForYou(false)
+        hoverOpenTimer.restart()
+      }
+    } else {
+      hoverOpenTimer.stop()
+      if (root.popupOpen && root.hoverPreview && !popup.containsMouse) {
+        hoverCloseTimer.restart()
+      }
+    }
+  }
+  Connections {
+    target: button
+    function onTooltipHoveredChanged() { root.updateHoverState() }
+  }
+  Connections {
+    target: popup
+    function onContainsMouseChanged() {
+      if (popup.containsMouse) hoverCloseTimer.stop()
+      else if (root.popupOpen && root.hoverPreview && !button.tooltipHovered) hoverCloseTimer.restart()
+    }
+  }
+
+  // Available decision models (`foryou decide model list --json`) for the settings picker.
+  property var decisionModels: []
+  readonly property var decisionProviders: {
+    var seen = []
+    for (var i = 0; i < decisionModels.length; i++) if (seen.indexOf(decisionModels[i].provider) === -1) seen.push(decisionModels[i].provider)
+    return seen
+  }
+  property string decisionProvider: ""
+  readonly property string decisionShowing: decisionProvider !== "" && decisionProviders.indexOf(decisionProvider) !== -1 ? decisionProvider
+    : decisionChosen.indexOf("/") > 0 && decisionProviders.indexOf(decisionChosen.slice(0, decisionChosen.indexOf("/"))) !== -1 ? decisionChosen.slice(0, decisionChosen.indexOf("/"))
+    : decisionProviders.length > 0 ? decisionProviders[0] : ""
+  function decisionModelsOf(name) {
+    var out = []
+    for (var i = 0; i < decisionModels.length; i++) if (decisionModels[i].provider === name) out.push(decisionModels[i].model)
+    if (decisionChosen.indexOf(name + "/") === 0) {
+      var used = decisionChosen.slice(name.length + 1), at = out.indexOf(used)
+      if (at > 0) out.splice(at, 1)
+      if (at !== 0) out.unshift(used)
+    }
+    return out
+  }
+  Process {
+    id: listingDecisions
+    command: ["foryou", "decide", "model", "list", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = []
+        try {
+          var listed = JSON.parse(String(text)).latest
+          for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
+            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
+            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) {
+              kept.push({ provider: provider, model: model })
+            }
+          }
+        } catch (e) { kept = [] }
+        root.decisionModels = kept
+      }
+    }
+  }
+
+  // Curated For you items (`foryou --json`).
+  property var forYouItems: []
+  property var forYouActions: []
+  property bool forYouActionsOpen: false
+  property int forYouMore: 0
+  property bool forYouRefreshing: false
+  property string forYouError: ""
+
+  function validForYouAction(name) {
+    var clean = String(name || "").trim()
+    return ["archive", "spam", "trash", "block"].indexOf(clean) !== -1 ? clean : ""
+  }
+  function validForYouLoggedAction(name) {
+    var clean = String(name || "").trim()
+    return clean === "done" ? "done" : validForYouAction(clean)
+  }
+  function cleanForYouId(id) {
+    var clean = String(id || "").trim()
+    if (clean.length === 0 || clean.length > 200 || clean[0] === "-" || /[\x00-\x1f\x7f]/.test(clean)) return ""
+    return clean
+  }
+  function parseForYou(text) {
+    var kept = [], logged = [], all = 0
+    try {
+      var parsed = JSON.parse(String(text))
+      var items = parsed.items
+      all = Array.isArray(items) ? items.length : 0
+      for (var i = 0; i < all && kept.length < 12; i++) {
+        var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
+        var id = root.clipped(entry.id, 200)
+        if (id === "") continue
+        var hasOpen = !!(entry.open && typeof entry.open === "object" && typeof entry.open.kind === "string")
+        var canArchive = Array.isArray(entry.actions) && entry.actions.indexOf("archive") !== -1
+        kept.push({
+          id: id,
+          kind: root.clipped(entry.kind, 24),
+          source: root.clipped(entry.source, 32),
+          from: root.clipped(entry.from, 60),
+          title: root.clipped(entry.title, 160),
+          due: root.clipped(entry.due, 16),
+          canOpen: hasOpen,
+          canArchive: canArchive
+        })
+      }
+      var actions = parsed.recentActions
+      for (var j = 0; Array.isArray(actions) && j < actions.length; j++) {
+        var act = actions[j] && typeof actions[j] === "object" ? actions[j] : {}
+        var actId = root.clipped(act.id, 64)
+        var actName = root.validForYouLoggedAction(act.action)
+        if (actId === "" || actName === "") continue
+        var conf = Math.max(0, Math.min(100, Math.round((Number(act.confidence) || 0) * 100)))
+        logged.push({
+          id: actId,
+          itemId: root.clipped(act.itemId, 200),
+          source: root.clipped(act.source, 32),
+          action: actName,
+          title: root.clipped(act.title, 140),
+          confidence: conf,
+          evidence: root.clipped(act.evidence, 64),
+          dryRun: act.dryRun === true,
+          undone: act.undone === true,
+          canUndo: act.canUndo === true
+        })
+      }
+    } catch (e) { kept = []; logged = []; all = 0 }
+    root.forYouItems = kept
+    root.forYouActions = logged
+    root.forYouMore = Math.max(0, all - kept.length)
+    if (root.popupOpen && root.hoverPreview && kept.length === 0 && logged.length === 0) {
+      root.close()
+    }
+  }
+
+  onForYouCountChanged: {
+    if (forYouCount === 0) {
+      forYouItems = []
+      forYouMore = 0
+      if (popupOpen && !settingsOpen && !updatingItem.running && itemQueue.length === 0) {
+        if (hoverPreview && forYouActions.length === 0) close()
+        else loadingForYou.running = true
+      }
+    } else if (popupOpen && !settingsOpen) {
+      loadingForYou.running = true
+    }
+  }
+
+  Process {
+    id: loadingForYou
+    command: ["foryou", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        root.lastForYouAtMs = Date.now()
+        root.parseForYou(text)
+      }
+    }
+  }
+  Process {
+    id: refreshingForYou
+    command: ["foryou", "--refresh", "--json"]
+    onExited: root.forYouRefreshing = false
+    stdout: StdioCollector {
+      onStreamFinished: root.parseForYou(text)
+    }
+  }
+  function refreshForYou() {
+    if (!fresh || refreshingForYou.running) return
+    forYouRefreshing = true
+    refreshingForYou.running = true
+  }
+
+  Process { id: openingForYou }
+  function openForYou(id) {
+    var clean = cleanForYouId(id)
+    if (clean === "" || openingForYou.running) return
+    popupOpen = false
+    openingForYou.command = ["foryou", "open", "-q", "--", clean]
+    openingForYou.running = true
+  }
+
+  property var itemQueue: []
+  Process {
+    id: updatingItem
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        updatingItem.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (updatingItem.failed && updatingItem.lastErr !== "") root.forYouError = updatingItem.lastErr
+      }
+    }
+    onExited: function(code) {
+      updatingItem.failed = code !== 0
+      if (code !== 0) root.forYouError = updatingItem.lastErr || ("Action failed (exit " + code + ")")
+      if (root.itemQueue.length > 0) root.drainItemQueue()
+      else if (root.popupOpen) loadingForYou.running = true
+    }
+  }
+  function drainItemQueue() {
+    if (updatingItem.running || itemQueue.length === 0) return
+    var next = itemQueue[0]
+    itemQueue = itemQueue.slice(1)
+    updatingItem.failed = false
+    updatingItem.lastErr = ""
+    updatingItem.command = next.op === "snooze"
+      ? ["foryou", "snooze", "-q", "--", next.id]
+      : next.op === "archive"
+        ? ["foryou", "act", "-q", "--", next.id, "archive"]
+        : ["foryou", "done", "-q", "--", next.id]
+    updatingItem.running = true
+  }
+  function queueForYou(id, op) {
+    var clean = cleanForYouId(id)
+    if (clean === "") return
+    forYouError = ""
+    root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
+    itemQueue = itemQueue.concat([{ id: clean, op: op }])
+    drainItemQueue()
+  }
+  function doneForYou(id) { queueForYou(id, "done") }
+  function archiveForYou(id) { queueForYou(id, "archive") }
+  function snoozeForYou(id) { queueForYou(id, "snooze") }
+
+  Process {
+    id: actingForYou
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        actingForYou.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (actingForYou.failed && actingForYou.lastErr !== "") root.forYouError = actingForYou.lastErr
+      }
+    }
+    onExited: function(code) {
+      actingForYou.failed = code !== 0
+      if (code !== 0) root.forYouError = actingForYou.lastErr || ("Action failed (exit " + code + ")")
+      else root.forYouError = ""
+      if (root.popupOpen) loadingForYou.running = true
+    }
+  }
+  function actForYou(id, action) {
+    var cleanId = cleanForYouId(id)
+    var cleanAction = validForYouAction(action)
+    if (cleanId === "" || cleanAction === "" || actingForYou.running) return
+    forYouError = ""
+    actingForYou.failed = false
+    actingForYou.lastErr = ""
+    actingForYou.command = ["foryou", "act", "-q", "--", cleanId, cleanAction]
+    actingForYou.running = true
+  }
+
+  Process {
+    id: undoingForYou
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        undoingForYou.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (undoingForYou.failed && undoingForYou.lastErr !== "") root.forYouError = undoingForYou.lastErr
+      }
+    }
+    onExited: function(code) {
+      undoingForYou.failed = code !== 0
+      if (code !== 0) root.forYouError = undoingForYou.lastErr || ("Undo failed (exit " + code + ")")
+      else root.forYouError = ""
+      if (root.popupOpen) loadingForYou.running = true
+    }
+  }
+  function undoForYou(actionId) {
+    var clean = cleanForYouId(actionId)
+    if (clean === "" || undoingForYou.running) return
+    forYouError = ""
+    undoingForYou.failed = false
+    undoingForYou.lastErr = ""
+    undoingForYou.command = ["foryou", "undo", "-q", "--", clean]
+    undoingForYou.running = true
+  }
+
+  // Agent-agnostic handoff: passes only the validated item id or static prompt via direct argv.
+  readonly property bool forYouHandling: handlingForYou.running
+  Process {
+    id: handlingForYou
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        var msg = String(text || "").trim().replace(/\s+/g, " ")
+        if (msg !== "") handlingForYou.lastErr = root.clipped(msg, 160)
+      }
+    }
+    onExited: function(code) {
+      if (code !== 0) root.forYouError = handlingForYou.lastErr || ("Handle all failed (exit " + code + ")")
+      else root.forYouError = ""
+      if (root.popupOpen) loadingForYou.running = true
+    }
+  }
+  function handleAllForYou() {
+    if (!fresh || forYouCount <= 0 || handleAllCommand.length === 0 || handlingForYou.running) return
+    forYouError = ""
+    handlingForYou.lastErr = ""
+    close()
+    handlingForYou.command = handleAllCommand.concat(["Handle all For you items: run `foryou --json` and walk through them one by one."])
+    handlingForYou.running = true
+  }
+
+  Process { id: launchingAgent }
+  function prefillForYou(id) {
+    var cleanId = cleanForYouId(id)
+    if (cleanId === "" || agentCommand.length === 0) return
+    close()
+    launchingAgent.running = false
+    launchingAgent.command = agentCommand.concat(["Regarding For you item " + cleanId + ": "])
+    launchingAgent.running = true
+  }
+
+  // Waiting raw inbox events (shown in the settings card when For you is empty).
+  property var arrived: []
+  property int arrivedMore: 0
+  property bool arrivedOpen: false
+  function toggleArrived() {
+    arrivedOpen = !arrivedOpen
+    if (arrivedOpen) askingInbox.running = true
+  }
+  onWaitingChanged: {
+    if (waiting === 0) {
+      arrivedOpen = false
+      arrived = []
+    } else if (arrivedOpen) {
+      askingInbox.running = true
+    }
+  }
+  Process {
+    id: askingInbox
+    command: ["foryou", "inbox", "--json"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var kept = [], all = 0
+        try {
+          var items = JSON.parse(String(text)).items
+          all = Array.isArray(items) ? items.length : 0
+          for (var i = Math.max(0, all - 8); i < all; i++) {
+            var item = items[i] && typeof items[i] === "object" ? items[i] : {}
+            kept.push({ source: root.clipped(item.source, 32), from: root.clipped(item.from, 80), line: root.clipped(item.line, 160) })
+          }
+        } catch (e) { kept = []; all = 0 }
+        root.arrived = kept
+        root.arrivedMore = Math.max(0, all - kept.length)
+      }
+    }
+  }
+
+  Process { id: choosingDecision }
+  function chooseDecision(provider, model) {
+    var cleanProvider = String(provider), cleanModel = String(model)
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(cleanModel)) return
+    choosingDecision.running = false
+    choosingDecision.command = ["foryou", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]
+    choosingDecision.running = true
+  }
+  function chooseDecisionLocal() {
+    choosingDecision.running = false
+    choosingDecision.command = ["foryou", "decide", "model", "-q", "local"]
+    choosingDecision.running = true
+  }
+
+  Process { id: restarting; command: ["systemctl", "--user", "restart", "foryoud.service"] }
+  function restart() {
+    close()
+    restarting.running = true
+  }
+
+  WidgetButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    // md-inbox_full (U+F1272) when items wait, md-inbox (U+F0687) when empty or away.
+    text: root.forYouWaiting ? "󱉲" : "󰚇"
+    active: false
+    dimmed: !root.fresh
+    tooltipText: root.hasHoverContent || root.popupOpen ? ""
+      : !root.fresh ? strings.t("tooltip.hint").arg(strings.t("state.away"))
+      : strings.t("tooltip.empty")
+    onPressed: function(mouseButton) {
+      hoverOpenTimer.stop()
+      hoverCloseTimer.stop()
+      if (mouseButton === Qt.RightButton) {
+        if (root.popupOpen && !root.settingsOpen) {
+          root.hoverPreview = false
+          root.settingsOpen = true
+        } else {
+          root.hoverPreview = false
+          root.settingsOpen = !root.popupOpen
+          root.popupOpen = !root.popupOpen
+        }
+      } else if (mouseButton === Qt.LeftButton) {
+        if (root.popupOpen && !root.hoverPreview && !root.settingsOpen) {
+          root.close()
+        } else {
+          root.settingsOpen = false
+          root.hoverPreview = false
+          root.popupOpen = true
+          if (root.fresh) root.loadForYou(true)
+        }
+      }
+    }
+
+    Item {
+      anchors.centerIn: parent
+      width: button.iconPaintedWidth > 0 ? button.iconPaintedWidth : Style.bar.iconSize
+      height: button.iconPaintedHeight > 0 ? button.iconPaintedHeight : Style.bar.iconSize
+      scale: button.pressScale
+
+      Rectangle {
+        id: forYouDot
+        readonly property real size: Math.max(4, Math.round(Style.bar.iconSize * 0.34))
+        width: size
+        height: size
+        radius: width / 2
+        anchors.top: parent.top
+        anchors.topMargin: -Math.round(size * 0.45)
+        anchors.right: parent.right
+        anchors.rightMargin: -Math.round(size * 0.85)
+        color: root.bar ? root.bar.urgent : Commons.Color.urgent
+        opacity: root.forYouWaiting ? 1 : 0
+        visible: opacity > 0
+        Behavior on opacity {
+          NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }
+        }
+      }
+    }
+  }
+
+  property alias panel: card
+
+  PopupCard {
+    id: popup
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.popupOpen
+    triggerMode: root.hoverPreview ? "hover" : "click"
+    contentWidth: popup.fittedContentWidth(Style.space(400))
+    contentHeight: popup.fittedContentHeight(card.implicitHeight)
+
+    Flickable {
+      anchors.fill: parent
+      contentWidth: width
+      contentHeight: card.implicitHeight
+      clip: true
+      boundsBehavior: Flickable.StopAtBounds
+      flickableDirection: Flickable.VerticalFlick
+      interactive: contentHeight > height
+
+      Card {
+        id: card
+        width: parent.width
+        widget: root
+        words: strings
+      }
+    }
+  }
+}

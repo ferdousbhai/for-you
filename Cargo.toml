@@ -1,0 +1,32 @@
+[package]
+name = "foryou"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/ferdousbhai/foryou"
+description = "Local-first decision-model triage hub (`foryoud` + `foryou` CLI) across mail, chats, calendar, reminders, and GitHub"
+
+[lib]
+name = "foryou"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "foryoud"
+path = "src/bin/foryoud.rs"
+test = false
+
+[[bin]]
+name = "foryou"
+path = "src/bin/foryou.rs"
+test = false
+
+[dependencies]
+serde_json = { version = "1.0", features = ["preserve_order"] }
+libc = "0.2"
+httparse = "1.10"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

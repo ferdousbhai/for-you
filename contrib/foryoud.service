@@ -1,0 +1,30 @@
+[Unit]
+Description=For you attention and decision daemon (foryoud)
+Documentation=https://github.com/ferdousbhai/foryou
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+ExecStart=%h/.local/bin/foryoud
+SyslogIdentifier=foryoud
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=30s
+KillMode=mixed
+Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ReadWritePaths=%h %t
+UMask=0077
+Slice=session.slice
+
+[Install]
+WantedBy=graphical-session.target

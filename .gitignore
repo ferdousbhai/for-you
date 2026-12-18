@@ -1,0 +1,15 @@
+/target
+*.gguf
+*.tar.gz
+*.tmp
+*.pyc
+__pycache__/
+training/data*/
+training/out*/
+training/colab_out*/
+training/hf_stage/
+training/teacher_probe/
+training/qev_assets/
+training/llama.cpp/
+training/lora_ep*/
+training/ghost-decision-*/

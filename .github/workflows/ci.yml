@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install libcurl dev
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Validate training scripts & zero-overlap shards
+        run: |
+          python3 -m py_compile training/*.py
+          bash -n training/run_colab_l4.sh
+          python3 training/build_dataset.py --dry-run
+          python3 training/build_lanes_and_merge.py --dry-run

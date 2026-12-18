@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "ferdousbhai.foryou",
+  "name": "For you",
+  "version": "0.1.0",
+  "author": "Ferdous Bhai",
+  "license": "Apache-2.0",
+  "description": "Local-first attention hub in the bar: neutral inbox glyph with a corner urgent dot when curated items wait. Hover previews items; left click pins the card with Open, Ask, Snooze 24h, Archive, Done, Refresh, and Undo; right click opens settings and the decision model switcher. Needs the foryou package.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Widget.qml" },
+  "barWidget": {
+    "displayName": "For you",
+    "description": "Curated cross-app attention feed powered by a local decision model.",
+    "category": "Productivity",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1046,7 +1046,7 @@ mod tests {
         let waiter_store = store.clone();
         let waiter_stop = stop.clone();
         let waiter = std::thread::spawn(move || waiter_store.wait_update(seen2, &waiter_stop));
-        std::fs::write(&cfg_path, "{ invalid json").unwrap();
+        crate::private_file::write_text_atomic(&cfg_path, "{ invalid json").unwrap();
         let bad = waiter.join().unwrap().expect("expected error notification");
         assert!(bad.error.is_some());
         assert!(bad.config.sources.contains_key("mail"), "last valid config must stay active on parse error");

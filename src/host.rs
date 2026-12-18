@@ -20,12 +20,14 @@ use std::time::Duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
+const AUTO_REVIEW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_FEED_ITEMS: usize = 12;
 
 #[derive(Default)]
 struct State {
     shutting_down: bool,
     debouncer_active: bool,
+    auto_review_in_flight: bool,
     inbox: Option<Arc<Inbox>>,
     poll_control: Option<PollControl>,
     decision_model: Option<String>,
@@ -97,6 +99,25 @@ struct FeedFile<'a> {
     total: usize,
     items: Vec<FeedItem<'a>>,
     recent_actions: Vec<FeedAction<'a>>,
+}
+
+fn build_auto_review_argv(template: &[String], prompt: &str) -> Vec<String> {
+    let mut replaced = false;
+    let mut argv: Vec<String> = template
+        .iter()
+        .map(|arg| {
+            if arg.contains("{prompt}") {
+                replaced = true;
+                arg.replace("{prompt}", prompt)
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    if !replaced {
+        argv.push(prompt.to_string());
+    }
+    argv
 }
 
 fn render_feed_json(snapshot: &Snapshot) -> String {
@@ -395,7 +416,113 @@ impl ForYouHost {
             self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
         }
         self.publish_state();
+        if !abort.is_aborted() {
+            self.maybe_trigger_auto_review(&cfg);
+        }
         snapshot
+    }
+
+    fn resolve_handle_all_command(&self, cfg: &crate::config::ConfigFile) -> Option<Vec<String>> {
+        if let Some(cmd) = cfg.agent_command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            return Some(cmd.clone());
+        }
+        self.inner
+            .which_cache
+            .resolve("ghost", &self.inner.env)
+            .map(|_| vec!["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string()])
+    }
+
+    /// Launch `handle_all_command` on a background thread when `forYou.autoReviewAt` is configured
+    /// and at least that many decision-filtered items wait with at least one unreviewed/changed item.
+    /// Rolls back the claim via `unclaim_auto_review` if spawning or execution fails.
+    fn maybe_trigger_auto_review(&self, cfg: &crate::config::ConfigFile) {
+        let Some(threshold) = cfg.for_you.auto_review_at else {
+            return;
+        };
+        let Some(template) = self.resolve_handle_all_command(cfg) else {
+            return;
+        };
+        {
+            let state = self.inner.state.lock().unwrap();
+            if state.shutting_down || state.auto_review_in_flight {
+                return;
+            }
+        }
+        let Some(claim) = self.inner.for_you.claim_auto_review(threshold, cfg.for_you.auto_review_cooldown) else {
+            return;
+        };
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if state.shutting_down || state.auto_review_in_flight {
+                drop(state);
+                self.inner.for_you.unclaim_auto_review(claim);
+                return;
+            }
+            state.auto_review_in_flight = true;
+        }
+        let prompt = if cfg.agent_command.is_none() {
+            format!("For you has {} items waiting: follow `ghost help review`.", claim.count)
+        } else {
+            format!("For you has {} items waiting: run `for-you --json` and walk through them one by one.", claim.count)
+        };
+        let argv = build_auto_review_argv(&template, &prompt);
+        self.inner.logger.info(
+            "auto-review triggered for waiting For you items",
+            json!({ "count": claim.count, "newCount": claim.new_count, "threshold": threshold, "command": argv.first() }),
+        );
+        let host = self.clone();
+        let claim_slot = Arc::new(Mutex::new(Some(claim)));
+        let worker_claim = claim_slot.clone();
+        let spawned = std::thread::Builder::new().name("for-you-auto-review".into()).spawn(move || {
+            struct InFlightGuard(ForYouHost);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    self.0.inner.state.lock().unwrap().auto_review_in_flight = false;
+                }
+            }
+            let _guard = InFlightGuard(host.clone());
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let exit = crate::process::run_process(
+                crate::process::ProcessOptions {
+                    argv: &argv_refs,
+                    cwd: &host.inner.owner_home,
+                    env: &host.inner.env,
+                    abort: &host.inner.shutdown_abort,
+                    timeout: Some(AUTO_REVIEW_TIMEOUT),
+                    stdin: None,
+                    merge_stderr: false,
+                    tick: false,
+                },
+                |_| {},
+            );
+            if host.inner.shutdown_abort.is_aborted() {
+                return;
+            }
+            let succeeded = exit.spawn_error.is_none() && !exit.timed_out && exit.signal.is_none() && exit.code == Some(0);
+            if !succeeded {
+                if let Some(claim) = worker_claim.lock().unwrap().take() {
+                    host.inner.for_you.unclaim_auto_review(claim);
+                }
+                host.inner.logger.warn(
+                    "auto-review command failed; claim rolled back",
+                    json!({
+                        "command": argv.first(),
+                        "code": exit.code,
+                        "signal": exit.signal,
+                        "timedOut": exit.timed_out,
+                        "spawnError": exit.spawn_error,
+                        "stderr": exit.stderr.trim(),
+                    }),
+                );
+            }
+        });
+        if let Err(err) = spawned {
+            self.inner.state.lock().unwrap().auto_review_in_flight = false;
+            if let Some(claim) = claim_slot.lock().unwrap().take() {
+                self.inner.for_you.unclaim_auto_review(claim);
+            }
+            self.inner.logger.warn("failed to spawn auto-review worker thread", json!({ "error": err.to_string() }));
+        }
     }
 
     /// Serialize all `refresh_cached()` callers (background worker and sync routes) behind one
@@ -677,15 +804,8 @@ impl ForYouHost {
         let cfg = self.inner.config.current();
         let configured_agent = cfg.agent_command.clone();
         let has_ghost_bar = self.inner.which_cache.resolve("ghost-bar", &self.inner.env).is_some();
-        let has_ghost = self.inner.which_cache.resolve("ghost", &self.inner.env).is_some();
-        let agent_command = configured_agent.clone().or_else(|| has_ghost_bar.then(|| vec!["ghost-bar".to_string(), "--prefill".to_string()]));
-        let handle_all_command = if configured_agent.is_some() {
-            configured_agent
-        } else if has_ghost {
-            Some(vec!["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string()])
-        } else {
-            None
-        };
+        let agent_command = configured_agent.or_else(|| has_ghost_bar.then(|| vec!["ghost-bar".to_string(), "--prefill".to_string()]));
+        let handle_all_command = self.resolve_handle_all_command(&cfg);
         let snapshot = include_feed.then(|| self.inner.for_you.snapshot());
         let for_you_count = snapshot.as_ref().map_or_else(|| self.inner.for_you.count(), |s| s.items.len());
         let feed_body = snapshot.as_ref().map(render_feed_json);
@@ -1088,6 +1208,305 @@ mod tests {
         host.shutdown();
         assert!(!state_path.exists());
         assert!(!feed_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mock_keep_decision_server() -> crate::http::Server {
+        use std::net::{Ipv4Addr, SocketAddr};
+        crate::http::Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |req, res| {
+            if req.path == "/v1/models" {
+                res.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "name": "Ghost Decision",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192 }
+                        }]
+                    }),
+                );
+                return;
+            }
+            if req.path == "/v1/systemone" {
+                res.json(
+                    200,
+                    &json!({
+                        "answers": {
+                            "needs_attention": { "type": "noul", "noul": 0.92 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.91 }, "confidence": 0.91 },
+                            "auto_clear": { "type": "noul", "noul": 0.01 },
+                            "loss_risk": { "type": "noul", "noul": 0.95 },
+                            "block_sender": { "type": "noul", "noul": 0.01 },
+                            "priority": { "type": "score", "score": 3.0, "confidence": 0.9 }
+                        }
+                    }),
+                );
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap()
+    }
+
+    fn post_worker_item(host: &ForYouHost, id: &str, title: &str, at: i64) {
+        host.for_you_store().post_item(PostedItem {
+            id: id.into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: title.into(),
+            from: "bot".into(),
+            snippet: "Needs review".into(),
+            at,
+            url: None,
+        });
+    }
+
+    fn wait_until(what: &str, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn build_auto_review_argv_substitutes_placeholder_or_appends_prompt() {
+        let with_placeholder = build_auto_review_argv(&["my-agent".into(), "--prompt".into(), "{prompt}".into()], "review now");
+        assert_eq!(with_placeholder, vec!["my-agent", "--prompt", "review now"]);
+
+        let without_placeholder = build_auto_review_argv(&["ghost".into(), "say".into(), "--aside".into(), "--".into()], "review now");
+        assert_eq!(without_placeholder, vec!["ghost", "say", "--aside", "--", "review now"]);
+    }
+
+    #[test]
+    fn auto_review_triggers_at_threshold_without_blocking_and_respects_cooldown() {
+        let dir = std::env::temp_dir().join(format!("for-you-host-autoreview-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        let log_path = dir.join("invocations.log");
+        let script = format!("sleep 0.2; printf '%s\\n' \"$1\" >> '{}'", log_path.display());
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 1 },
+                "agentCommand": ["/bin/sh", "-c", script, "sh", "{prompt}"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock = mock_keep_decision_server();
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        let now = clock::now_ms();
+        // 1 item < threshold 2: must not trigger.
+        post_worker_item(&host, "worker:ar1", "Build 1", now);
+        let snap1 = host.refresh_for_you(&Abort::new());
+        assert_eq!(snap1.items.len(), 1);
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!log_path.exists(), "must not trigger below autoReviewAt threshold");
+
+        // 2nd item hits threshold: refresh must return promptly without waiting for the 200ms background command.
+        post_worker_item(&host, "worker:ar2", "Build 2", now + 1);
+        let started = Instant::now();
+        let snap2 = host.refresh_for_you(&Abort::new());
+        assert_eq!(snap2.items.len(), 2);
+        assert!(started.elapsed() < Duration::from_millis(150), "refresh blocked on auto-review command: {:?}", started.elapsed());
+
+        wait_until("auto-review command output", || log_path.exists());
+        wait_until("auto-review worker done", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("For you has 2 items waiting"), "unexpected prompt: {}", lines[0]);
+
+        // 3rd new item within 1h cooldown: suppressed.
+        post_worker_item(&host, "worker:ar3", "Build 3", now + 2);
+        let snap3 = host.refresh_for_you(&Abort::new());
+        assert_eq!(snap3.items.len(), 3);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&log_path).unwrap().lines().count(), 1, "cooldown must suppress second auto-review");
+
+        host.shutdown();
+        mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_review_unclaims_on_spawn_and_nonzero_exit_failures() {
+        let dir = std::env::temp_dir().join(format!("for-you-host-autoreview-fail-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        let ok_marker = dir.join("succeeded.txt");
+
+        // 1. Missing binary -> spawn error -> must call unclaim_auto_review().
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 4 },
+                "agentCommand": ["/nonexistent/for-you-auto-review-binary"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock = mock_keep_decision_server();
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path.clone(),
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        let now = clock::now_ms();
+        post_worker_item(&host, "worker:f1", "Fail 1", now);
+        post_worker_item(&host, "worker:f2", "Fail 2", now + 1);
+        let _ = host.refresh_for_you(&Abort::new());
+        wait_until("spawn failure worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+
+        // 2. Non-zero exit code -> execution failure -> must also call unclaim_auto_review().
+        let exit_marker = dir.join("exited.txt");
+        let fail_script = format!("printf 'tried\\n' > '{}'; exit 7", exit_marker.display());
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 4 },
+                "agentCommand": ["/bin/sh", "-c", fail_script, "sh"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        host.config_store().reload_now();
+        let _ = host.refresh_for_you(&Abort::new());
+        wait_until("failing command ran after spawn-error rollback", || exit_marker.exists());
+        wait_until("exit-7 worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+
+        // 3. Working command -> runs immediately because the exit-7 failure rolled back the claim.
+        let ok_script = format!("printf '%s\\n' \"$1\" > '{}'", ok_marker.display());
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 4 },
+                "agentCommand": ["/bin/sh", "-c", ok_script, "sh"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        host.config_store().reload_now();
+        let _ = host.refresh_for_you(&Abort::new());
+        wait_until("working command ran after non-zero rollback", || ok_marker.exists());
+        wait_until("working worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+        assert!(std::fs::read_to_string(&ok_marker).unwrap().contains("2 items waiting"));
+
+        host.shutdown();
+        mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_review_is_disabled_when_threshold_none_or_handle_all_command_empty() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("for-you-host-autoreview-off-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        std::fs::create_dir_all(dir.join("empty-bin")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        let ran_marker = dir.join("ran.txt");
+        let ghost_marker = dir.join("ghost.txt");
+
+        // Case A: autoReviewAt is None even with agentCommand configured -> disabled.
+        let mark_script = format!("printf 'ran\\n' > '{}'", ran_marker.display());
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false },
+                "agentCommand": ["/bin/sh", "-c", mark_script, "sh"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock = mock_keep_decision_server();
+        let mut env = Env::new();
+        // Empty PATH so default `ghost` lookup resolves to None.
+        env.insert("PATH".into(), dir.join("empty-bin").to_string_lossy().into_owned());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path.clone(),
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        let now = clock::now_ms();
+        post_worker_item(&host, "worker:d1", "Item 1", now);
+        post_worker_item(&host, "worker:d2", "Item 2", now + 1);
+        let _ = host.refresh_for_you(&Abort::new());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!ran_marker.exists(), "must not trigger when autoReviewAt is None");
+
+        // Case B: autoReviewAt is set, but agentCommand is absent and `ghost` is not on PATH -> handle_all_command is None.
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false, "autoReviewAt": 1 } }).to_string()).unwrap();
+        host.config_store().reload_now();
+        let _ = host.refresh_for_you(&Abort::new());
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!host.inner.state.lock().unwrap().auto_review_in_flight);
+
+        // Case C: once `ghost` appears on PATH and cache invalidates (via config reload), default ghost command runs
+        // (proving Case B did NOT consume the auto-review claim!).
+        let fake_ghost = dir.join("empty-bin/ghost");
+        std::fs::write(&fake_ghost, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", ghost_marker.display())).unwrap();
+        std::fs::set_permissions(&fake_ghost, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false, "autoReviewAt": 2 } }).to_string()).unwrap();
+        host.config_store().reload_now();
+        let _ = host.refresh_for_you(&Abort::new());
+        wait_until("default ghost auto-review invoked", || ghost_marker.exists());
+        wait_until("default ghost worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+        let args = std::fs::read_to_string(&ghost_marker).unwrap();
+        assert!(args.contains("say --aside -q --"), "unexpected default ghost args: {args}");
+        assert!(args.contains("ghost help review"), "expected ghost help review prompt: {args}");
+
+        host.shutdown();
+        mock.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

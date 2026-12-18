@@ -1,4 +1,4 @@
-//! Bearer token for `foryoud`'s loopback HTTP API (`$XDG_STATE_HOME/foryou/api-token`, mode 0600).
+//! Bearer token for `for-youd`'s loopback HTTP API (`$XDG_STATE_HOME/for-you/api-token`, mode 0600).
 use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir};
 use std::io::{self, Read, Write};
@@ -19,11 +19,11 @@ pub(crate) fn token_matches(expected: &str, presented: &str) -> bool {
 
 const TOKEN_FILE_BYTES: u64 = 65;
 
-/// `$FORYOUD_API_TOKEN_FILE`, else `$XDG_STATE_HOME/foryou/api-token`, else under `~/.local/state`.
+/// `$FOR_YOU_API_TOKEN_FILE`, else `$XDG_STATE_HOME/for-you/api-token`, else under `~/.local/state`.
 pub fn api_token_path(env: &Env, home: &Path) -> PathBuf {
-    match var(env, "FORYOUD_API_TOKEN_FILE") {
+    match var(env, "FOR_YOU_API_TOKEN_FILE") {
         Some(explicit) => PathBuf::from(explicit),
-        None => base_dir(env, Base::State, home).join("foryou").join("api-token"),
+        None => base_dir(env, Base::State, home).join("for-you").join("api-token"),
     }
 }
 
@@ -46,7 +46,7 @@ pub fn read_api_token(path: &Path) -> Result<Option<String>, String> {
     let token = text.strip_suffix('\n').filter(|token| token.len() == 64 && token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     match token {
         Some(token) if read => Ok(Some(token.to_string())),
-        _ => Err(format!("Token file {} is malformed; delete it and restart foryoud.", path.display())),
+        _ => Err(format!("Token file {} is malformed; delete it and restart for-youd.", path.display())),
     }
 }
 
@@ -89,7 +89,7 @@ pub fn api_token_command(args: &[String], path: &Path, out: &mut dyn Write, err:
             let _ = if args.is_empty() {
                 write!(
                     out,
-                    "{token}\n\nLocal API clients read this file directly; this printout is for debugging and scripts.\nStored at {} (mode 0600). To replace it, delete the file and restart foryoud.\n",
+                    "{token}\n\nLocal API clients read this file directly; this printout is for debugging and scripts.\nStored at {} (mode 0600). To replace it, delete the file and restart for-youd.\n",
                     path.display()
                 )
             } else {

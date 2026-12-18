@@ -1,4 +1,4 @@
-//! HTTP/1.1, both ways, for `foryoud` and `foryou`: the daemon's
+//! HTTP/1.1, both ways, for `for-youd` and `for-you`: the daemon's
 //! loopback server (persistent keep-alive for request/response exchanges with
 //! idle timeout and connection cap; event streams still end when the connection
 //! closes) and pooled keep-alive client over plain TCP and TLS (`curl`: the

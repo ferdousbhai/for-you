@@ -123,7 +123,7 @@ fn redact_value(value: Value) -> Value {
 fn format(record: &Record) -> String {
     let message = record.message.replace(['\r', '\n'], " ");
     let suffix = if record.fields.is_empty() { String::new() } else { format!(" {}", Value::Object(record.fields.clone())) };
-    format!("foryoud: {message}{suffix}")
+    format!("for-youd: {message}{suffix}")
 }
 
 /// A record as stderr gets it: for the journal, its priority and no time.
@@ -205,7 +205,7 @@ mod tests {
     fn drops_what_is_below_its_level_and_formats_a_record_as_one_line() {
         let (logger, records) = Logger::recording();
         logger.child(json!({ "ghost": "casper" })).info("hello", json!({ "n": 1 }));
-        assert_eq!(format(&records.lock().unwrap()[0]), r#"foryoud: hello {"ghost":"casper","n":1}"#);
+        assert_eq!(format(&records.lock().unwrap()[0]), r#"for-youd: hello {"ghost":"casper","n":1}"#);
         let kept = Arc::new(std::sync::Mutex::new(0));
         let count = kept.clone();
         let quiet = Logger::new(Level::Warn, move |_| *count.lock().unwrap() += 1);
@@ -235,17 +235,17 @@ mod tests {
         let stalled =
             Record { level: Level::Warn, message: "stalled".to_string(), fields: json!({ "ghost": "casper" }).as_object().unwrap().clone() };
         // journald adds the time itself.
-        assert_eq!(stderr_line(&stalled, true), r#"<4>foryoud: stalled {"ghost":"casper"}"#);
+        assert_eq!(stderr_line(&stalled, true), r#"<4>for-youd: stalled {"ghost":"casper"}"#);
         let priority = |level: Level| stderr_line(&Record { level, message: "m".to_string(), fields: Map::new() }, true);
-        assert_eq!((priority(Level::Info).as_str(), priority(Level::Error).as_str()), ("<6>foryoud: m", "<3>foryoud: m"));
+        assert_eq!((priority(Level::Info).as_str(), priority(Level::Error).as_str()), ("<6>for-youd: m", "<3>for-youd: m"));
         let plain = stderr_line(&stalled, false);
         let (time, rest) = plain.split_once(' ').unwrap();
-        assert_eq!(rest, r#"warn  foryoud: stalled {"ghost":"casper"}"#);
+        assert_eq!(rest, r#"warn  for-youd: stalled {"ghost":"casper"}"#);
         // 2026-11-25T08:15:30.123Z
         let shape: String = time.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
         assert_eq!(shape, "0000-00-00T00:00:00.000Z");
         let failed = stderr_line(&Record { level: Level::Error, message: "m".to_string(), fields: Map::new() }, false);
-        assert!(failed.ends_with("Z error foryoud: m"), "{failed}");
+        assert!(failed.ends_with("Z error for-youd: m"), "{failed}");
     }
 
     #[test]

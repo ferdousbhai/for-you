@@ -1,4 +1,4 @@
-//! `foryou setup`: guided wizard and one-command setup for the decision model
+//! `for-you setup`: guided wizard and one-command setup for the decision model
 //! (local 0.8B CPU via `omarchy-local-ai` or cloud Gemini Decision 2), optional
 //! app CLIs, local Reminders, and Ghost config import.
 use super::common::{read_argument_file, typed_line};
@@ -9,7 +9,7 @@ use crate::decision_client::GOOGLE_MODEL_SPEC;
 use crate::env::{Env, which};
 use crate::setup::{
     self, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, GOOGLE_AI_STUDIO_KEY_URL,
-    GWSCLI_OAUTH_URL, InstallPlan, OMARCHY_MODELS_USE_CMD, build_install_plan, default_events_for, default_sources_for, ensure_foryoud_running,
+    GWSCLI_OAUTH_URL, InstallPlan, OMARCHY_MODELS_USE_CMD, build_install_plan, default_events_for, default_sources_for, ensure_for_youd_running,
     find_latest_google_oauth_client, missing_omarchy_local_ai_error, open_url_in_browser, parse_app_selection, probe_apps, probe_decision,
     probe_integrations, probe_local_files, probe_omarchy_decision, remove_local_decision, save_gemini_api_key, setup_omarchy_decision,
     update_decision_model, wrap_terminal_command,
@@ -167,31 +167,31 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
 
     let mut next_steps: Vec<String> = Vec::new();
     if !daemon_reachable {
-        next_steps.push("Start foryoud: systemctl --user enable --now foryoud.service".to_string());
+        next_steps.push("Start for-youd: systemctl --user enable --now for-youd.service".to_string());
     }
     if !ghost_import_keys.is_empty() {
-        next_steps.push("Import existing Ghost watchers/sources: foryou setup --import-ghost".to_string());
+        next_steps.push("Import existing Ghost watchers/sources: for-you setup --import-ghost".to_string());
     }
     if !has_active_decision {
         if decision.omarchy_local_ai_installed || decision.local_reachable {
             next_steps.push(
-                "Choose a decision model: `foryou setup --decision local --yes` (private 774 MiB CPU via omarchy-local-ai) OR `foryou setup --decision google --yes` (cloud Gemini Decision 2, zero download)"
+                "Choose a decision model: `for-you setup --decision local --yes` (private 774 MiB CPU via omarchy-local-ai) OR `for-you setup --decision google --yes` (cloud Gemini Decision 2, zero download)"
                     .to_string(),
             );
         } else {
             next_steps.push(format!(
-                "Configure cloud Gemini Decision 2: `foryou setup --decision google --yes` (zero download, works without omarchy-local-ai), or install omarchy-local-ai (`{OMARCHY_MODELS_USE_CMD}`) / set `LLAMA_DECISION_BASE_URL` for local CPU triage"
+                "Configure cloud Gemini Decision 2: `for-you setup --decision google --yes` (zero download, works without omarchy-local-ai), or install omarchy-local-ai (`{OMARCHY_MODELS_USE_CMD}`) / set `LLAMA_DECISION_BASE_URL` for local CPU triage"
             ));
         }
     }
     if !ready_unconfigured.is_empty() {
-        next_steps.push(format!("Wire ready apps into For you: foryou setup --apps {} --yes", ready_unconfigured.join(",")));
+        next_steps.push(format!("Wire ready apps into For you: for-you setup --apps {} --yes", ready_unconfigured.join(",")));
     }
     if !installed_unauthed.is_empty() {
         next_steps.push(format!("Sign in to installed apps: {}", installed_unauthed.join(", ")));
     }
     if integrations["agentSkill"]["installed"] != Value::Bool(true) {
-        next_steps.push("Install agent skill for agy / Claude Code / Codex / Ghost: foryou skill install".to_string());
+        next_steps.push("Install agent skill for agy / Claude Code / Codex / Ghost: for-you skill install".to_string());
     }
 
     let local_available = decision.omarchy_local_ai_installed || decision.local_reachable;
@@ -207,7 +207,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
             "ready": decision.local_reachable,
             "omarchyCommand": OMARCHY_MODELS_USE_CMD,
             "command": if local_available {
-                "foryou setup --decision local --yes"
+                "for-you setup --decision local --yes"
             } else {
                 "Install omarchy-local-ai and run `omarchy models use ghost-decision-0.8b`, or use `--decision google`"
             },
@@ -223,25 +223,25 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
             "keyUrl": GOOGLE_AI_STUDIO_KEY_URL,
             "keyPath": setup::gemini_key_path(ctx.runtime.env, ctx.runtime.home).display().to_string(),
             "ready": decision.google_key_present,
-            "command": "foryou setup --decision google --yes",
+            "command": "for-you setup --decision google --yes",
         },
         {
             "id": "none",
             "where": "none",
             "privacy": "Skip for now; For you still surfaces items unfiltered.",
-            "command": "foryou setup --decision none --yes",
+            "command": "for-you setup --decision none --yes",
         }
     ]);
 
     json!({
         "daemon": {
             "reachable": daemon_reachable,
-            "serviceActive": setup::systemd_unit_active("foryoud.service", ctx.runtime.env),
+            "serviceActive": setup::systemd_unit_active("for-youd.service", ctx.runtime.env),
         },
         "ghostImportAvailable": {
             "available": !ghost_import_keys.is_empty(),
             "keys": ghost_import_keys,
-            "command": "foryou setup --import-ghost",
+            "command": "for-you setup --import-ghost",
         },
         "decision": {
             "active": active_decision,
@@ -261,9 +261,9 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
         },
         "agentGuide": [
             "Every app is optional. Ask the user which apps they actually use (mail/calendar, chats, GitHub, local Markdown Reminders) and whether they prefer the local private 0.8B CPU model (via omarchy-local-ai) or cloud Gemini Decision 2 (zero download, works without omarchy-local-ai).",
-            "Preview the exact batched install & auth plan first: `foryou setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`.",
-            "Execute non-interactive steps with `foryou setup --apps <csv|ready|none> --decision <local|google|none> --yes --json` (pass `--no-reminders` if they do not use ~/Documents/Reminders/*.md).",
-            "For any returned `pendingInstallCommand` needing sudo or `needsAuth` sign-ins (or Google API key entry), launch `terminalCommand` in a terminal window so the user enters credentials directly; never ask for passwords, QR codes, or API keys in chat. Re-run `foryou setup --apps <csv> --yes --json` afterward to wire newly signed-in apps."
+            "Preview the exact batched install & auth plan first: `for-you setup --apps <csv|ready|none> --decision <local|google|none> --plan --json`.",
+            "Execute non-interactive steps with `for-you setup --apps <csv|ready|none> --decision <local|google|none> --yes --json` (pass `--no-reminders` if they do not use ~/Documents/Reminders/*.md).",
+            "For any returned `pendingInstallCommand` needing sudo or `needsAuth` sign-ins (or Google API key entry), launch `terminalCommand` in a terminal window so the user enters credentials directly; never ask for passwords, QR codes, or API keys in chat. Re-run `for-you setup --apps <csv> --yes --json` afterward to wire newly signed-in apps."
         ],
         "recommendedNextSteps": next_steps,
     })
@@ -272,14 +272,14 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
 fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool) -> String {
     let mut lines = Vec::new();
     let daemon_ok = body["daemon"]["reachable"] == Value::Bool(true);
-    lines.push(format!("Daemon          {}", if daemon_ok { "running" } else { "not reachable (systemctl --user enable --now foryoud.service)" }));
+    lines.push(format!("Daemon          {}", if daemon_ok { "running" } else { "not reachable (systemctl --user enable --now for-youd.service)" }));
     let dm = &body["decision"]["active"];
     let dm_line = if let Some(obj) = dm.as_object() {
         let name = obj.get("name").and_then(Value::as_str).or_else(|| obj.get("chosen").and_then(Value::as_str)).unwrap_or("active");
         let where_str = obj.get("where").and_then(Value::as_str).unwrap_or("local");
         format!("{name} ({where_str})")
     } else if body["decision"]["probe"]["omarchyModelInstalled"] == Value::Bool(true) {
-        "installed in omarchy-local-ai, currently stopped (`foryou setup --decision local --yes`)".to_string()
+        "installed in omarchy-local-ai, currently stopped (`for-you setup --decision local --yes`)".to_string()
     } else if body["decision"]["probe"]["omarchyLocalAiInstalled"] == Value::Bool(true) {
         "not configured (local 0.8B via omarchy-local-ai or cloud Gemini Decision 2)".to_string()
     } else {
@@ -297,7 +297,7 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
     lines.push(format!(
         "Integrations    bar plugin: {} · agent skill: {}",
         if plugin_ok { "installed" } else { "not installed" },
-        if skill_ok { "installed" } else { "not installed (`foryou skill install`)" }
+        if skill_ok { "installed" } else { "not installed (`for-you skill install`)" }
     ));
     lines.push(String::new());
 
@@ -338,7 +338,7 @@ fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool
     if show_non_tty_hint {
         lines.push(String::new());
         lines.push(
-            "Run `foryou setup` in a terminal for the interactive wizard, or pass `--decision local|google|none --apps <list|ready|none> --yes` (add `--plan --json` to preview)."
+            "Run `for-you setup` in a terminal for the interactive wizard, or pass `--decision local|google|none --apps <list|ready|none> --yes` (add `--plan --json` to preview)."
                 .to_string(),
         );
     }
@@ -361,7 +361,7 @@ fn handle_remove_decision(ctx: &mut Context) -> Result<i32, CliError> {
 fn handle_disconnect(ctx: &mut Context, raw: &str) -> Result<i32, CliError> {
     let selected = parse_app_selection(raw, &[]).map_err(CliError::usage)?;
     if selected.is_empty() {
-        return Err(CliError::usage("Specify one or more apps to disconnect (e.g. `foryou setup --disconnect whatsapp,hey`)."));
+        return Err(CliError::usage("Specify one or more apps to disconnect (e.g. `for-you setup --disconnect whatsapp,hey`)."));
     }
     let event_names: Vec<&str> = selected.iter().flat_map(|a| a.event_names.iter().copied()).collect();
     let source_names: Vec<&str> = selected.iter().flat_map(|a| a.source_names.iter().copied()).collect();
@@ -375,10 +375,10 @@ fn handle_disconnect(ctx: &mut Context, raw: &str) -> Result<i32, CliError> {
     });
     let total = rem_events.len() + rem_sources.len();
     let msg = if total == 0 {
-        "None of those apps were connected in foryou config.\n".to_string()
+        "None of those apps were connected in for-you config.\n".to_string()
     } else {
         format!(
-            "Disconnected {} and {} from foryou config (foryoud hot-reloads automatically).\n",
+            "Disconnected {} and {} from for-you config (for-youd hot-reloads automatically).\n",
             plural(rem_events.len(), "watcher", "watchers"),
             plural(rem_sources.len(), "source", "sources"),
         )
@@ -393,7 +393,7 @@ fn handle_import_ghost(ctx: &mut Context) -> Result<i32, CliError> {
     let msg = if imported.is_empty() {
         "Nothing new to import from ~/.config/ghost/config.json.\n".to_string()
     } else {
-        format!("Imported {} into ~/.config/foryou/config.json: {}.\n", plural(imported.len(), "entry", "entries"), imported.join(", "))
+        format!("Imported {} into ~/.config/for-you/config.json: {}.\n", plural(imported.len(), "entry", "entries"), imported.join(", "))
     };
     ctx.emit(&body, || Rendered::Secondary(msg));
     Ok(EXIT_SUCCESS)
@@ -614,7 +614,7 @@ fn setup_google_decision(
     } else if crate::decision_client::resolve_google_api_key(ctx.runtime.env, ctx.runtime.home).is_none() {
         if !interactive {
             return Err(CliError::usage(format!(
-                "No Google API key found for {model_spec}. Create one at {GOOGLE_AI_STUDIO_KEY_URL}, then set GEMINI_API_KEY, pass --gemini-key-file <path>, or save it mode 0600 at ~/.config/foryou/gemini-api-key."
+                "No Google API key found for {model_spec}. Create one at {GOOGLE_AI_STUDIO_KEY_URL}, then set GEMINI_API_KEY, pass --gemini-key-file <path>, or save it mode 0600 at ~/.config/for-you/gemini-api-key."
             )));
         }
         ctx.out(&format!("  Get a Google AI Studio API key (free tier available): {GOOGLE_AI_STUDIO_KEY_URL}\n"));
@@ -623,7 +623,7 @@ fn setup_google_decision(
         if open_ans.is_empty() || open_ans.eq_ignore_ascii_case("y") || open_ans.eq_ignore_ascii_case("yes") {
             let _ = open_url_in_browser(GOOGLE_AI_STUDIO_KEY_URL, ctx.runtime.env);
         }
-        ctx.out("  Paste your Google Gemini API key (input hidden, saved mode 0600 to ~/.config/foryou/gemini-api-key): ");
+        ctx.out("  Paste your Google Gemini API key (input hidden, saved mode 0600 to ~/.config/for-you/gemini-api-key): ");
         let typed = read_secret_line(ctx);
         if typed.is_empty() {
             return Err(CliError::usage("No Google API key entered."));
@@ -845,9 +845,9 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let about_initial = try_daemon_get(ctx, "/api/config");
     if about_initial.is_none() {
         if !quiet_logs {
-            ctx.out("Starting foryoud.service...\n");
+            ctx.out("Starting for-youd.service...\n");
         }
-        if ensure_foryoud_running(ctx.runtime.env) {
+        if ensure_for_youd_running(ctx.runtime.env) {
             daemon_started = true;
             for _ in 0..20 {
                 if try_daemon_get(ctx, "/api/config").is_some() {
@@ -869,12 +869,12 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 plural(ghost_keys.len(), "setting", "settings"),
                 ghost_keys.join(", ")
             ));
-            ctx.out("Import them into ~/.config/foryou/config.json now? [Y/n]: ");
+            ctx.out("Import them into ~/.config/for-you/config.json now? [Y/n]: ");
             let ans = typed_line(&mut ctx.runtime.stdin.reader);
             if ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
                 match config::import_from_ghost_config(ctx.runtime.env, ctx.runtime.home) {
                     Ok(imported) => {
-                        ctx.out(&format!("Imported {} into foryou.\n\n", plural(imported.len(), "entry", "entries")));
+                        ctx.out(&format!("Imported {} into for-you.\n\n", plural(imported.len(), "entry", "entries")));
                         apps = probe_apps(ctx.runtime.env, ctx.runtime.home);
                     }
                     Err(err) => ctx.out(&format!("Could not import Ghost config ({err}); continuing.\n\n")),
@@ -952,7 +952,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         DecisionChoice::None => {
             if !quiet_logs && interactive && active_dm.is_none() {
-                ctx.out("Skipped decision model (run `foryou setup --decision local` or `--decision google` anytime).\n");
+                ctx.out("Skipped decision model (run `for-you setup --decision local` or `--decision google` anytime).\n");
             }
             json!({ "mode": if active_dm.is_some() { "kept" } else { "skipped" } })
         }
@@ -1231,7 +1231,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         if !added_events.is_empty() || !added_sources.is_empty() {
             lines.push(format!(
-                "  Wired into ~/.config/foryou/config.json: {}, {} (shadow mode dryRun: true)",
+                "  Wired into ~/.config/for-you/config.json: {}, {} (shadow mode dryRun: true)",
                 plural(added_events.len(), "watcher", "watchers"),
                 plural(added_sources.len(), "source", "sources"),
             ));
@@ -1246,7 +1246,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             lines.push(format!("  Note: {warn}"));
         }
         if !needs_auth.is_empty() {
-            lines.push("  Finish sign-in, then re-run `foryou setup` to connect:".to_string());
+            lines.push("  Finish sign-in, then re-run `for-you setup` to connect:".to_string());
             for item in &needs_auth {
                 lines.push(format!("    - {}: {}", item["app"].as_str().unwrap_or(""), item["authCommand"].as_str().unwrap_or("")));
             }
@@ -1266,13 +1266,13 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         } else if let Some(err) = &for_you_error {
             lines.push(format!("  For you refresh note: {err}"));
         } else {
-            lines.push("  Start foryoud to populate For you: systemctl --user enable --now foryoud.service".to_string());
+            lines.push("  Start for-youd to populate For you: systemctl --user enable --now for-youd.service".to_string());
         }
         let local_present = probe_omarchy_decision(ctx.runtime.env, ctx.runtime.home).recipe.is_some();
         if local_present {
-            lines.push("  Next: `foryou`, `foryou skill install`, or `foryou setup --remove-decision` to undo.".to_string());
+            lines.push("  Next: `for-you`, `for-you skill install`, or `for-you setup --remove-decision` to undo.".to_string());
         } else {
-            lines.push("  Next: `foryou` or `foryou skill install`.".to_string());
+            lines.push("  Next: `for-you` or `for-you skill install`.".to_string());
         }
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet: "ok\n".to_string() }
     });

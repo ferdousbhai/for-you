@@ -1,14 +1,14 @@
 [Unit]
-Description=For you attention and decision daemon (foryoud)
-Documentation=https://github.com/ferdousbhai/foryou
+Description=For you attention and decision daemon (for-youd)
+Documentation=https://github.com/ferdousbhai/for-you
 PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
 Type=simple
 WorkingDirectory=%h
-ExecStart=%h/.local/bin/foryoud
-SyslogIdentifier=foryoud
+ExecStart=%h/.local/bin/for-youd
+SyslogIdentifier=for-youd
 Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30s

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Install `foryou` + `foryoud`, enable the user daemon, install the Omarchy bar
+# Install `for-you` + `for-youd`, enable the user daemon, install the Omarchy bar
 # plugin and agent skill, and walk through optional decision-model + app setup.
 #
 # Works for both humans (interactive wizard) and AI agents (non-interactive JSON):
-#   curl -fsSL https://raw.githubusercontent.com/ferdousbhai/foryou/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/ferdousbhai/for-you/main/install.sh | bash
 #   bash install.sh --non-interactive --status --json
 #   bash install.sh --non-interactive --decision google --apps gmail,github --yes --json
 #   bash install.sh --non-interactive --decision local --apps ready --yes --json
 set -euo pipefail
 
-REPO_URL="${FORYOU_REPO_URL:-https://github.com/ferdousbhai/foryou.git}"
-BIN_DIR="${FORYOU_BIN_DIR:-$HOME/.local/bin}"
-SRC_DIR="${FORYOU_SRC_DIR:-$HOME/.local/src/foryou}"
+REPO_URL="${FOR_YOU_REPO_URL:-https://github.com/ferdousbhai/for-you.git}"
+BIN_DIR="${FOR_YOU_BIN_DIR:-$HOME/.local/bin}"
+SRC_DIR="${FOR_YOU_SRC_DIR:-$HOME/.local/src/for-you}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 
 NON_INTERACTIVE=0
@@ -24,20 +24,20 @@ SETUP_ARGS=()
 
 usage() {
   cat <<'EOF'
-Usage: install.sh [installer flags] [foryou setup flags...]
+Usage: install.sh [installer flags] [for-you setup flags...]
 
 Installer flags:
   --bin-dir <dir>      Install binaries into <dir> (default: ~/.local/bin)
   --non-interactive    Never prompt; pass setup flags or print setup status
-  --no-setup           Install binaries/service/plugin/skill without running `foryou setup`
+  --no-setup           Install binaries/service/plugin/skill without running `for-you setup`
   --no-plugin          Skip installing the Omarchy bar plugin
-  --no-skill           Skip installing ~/.agents/skills/foryou/SKILL.md
-  --no-service         Skip enabling/starting systemd user service `foryoud.service`
+  --no-skill           Skip installing ~/.agents/skills/for-you/SKILL.md
+  --no-service         Skip enabling/starting systemd user service `for-youd.service`
   -h, --help           Show this help
 
 All other flags (e.g. --status, --plan, --decision local|google|none,
 --apps <list|ready|all|none>, --reminders, --no-reminders, --import-ghost,
---gemini-key-file <path>, --yes, --json, -q) are forwarded to `foryou setup`.
+--gemini-key-file <path>, --yes, --json, -q) are forwarded to `for-you setup`.
 EOF
 }
 
@@ -86,7 +86,7 @@ done
 
 log() {
   if ((WANT_JSON)); then
-    printf '[foryou-install] %s\n' "$*" >&2
+    printf '[for-you-install] %s\n' "$*" >&2
   else
     printf '%s\n' "$*"
   fi
@@ -98,7 +98,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && -f "$SCRIPT_DIR/contrib/foryoud.service" ]]; then
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && -f "$SCRIPT_DIR/contrib/for-youd.service" ]]; then
   BUILD_DIR="$SCRIPT_DIR"
 else
   command -v git >/dev/null || { echo "install.sh: git is required" >&2; exit 1; }
@@ -120,29 +120,29 @@ if ! command -v cargo >/dev/null; then
   exit 1
 fi
 
-log "Building foryou and foryoud (release)..."
+log "Building for-you and for-youd (release)..."
 (cd -- "$BUILD_DIR" && cargo build --release --locked >&2)
 
 log "Installing binaries to $BIN_DIR..."
-install -Dm755 "$BUILD_DIR/target/release/foryou" "$BIN_DIR/foryou"
-install -Dm755 "$BUILD_DIR/target/release/foryoud" "$BIN_DIR/foryoud"
+install -Dm755 "$BUILD_DIR/target/release/for-you" "$BIN_DIR/for-you"
+install -Dm755 "$BUILD_DIR/target/release/for-youd" "$BIN_DIR/for-youd"
 export PATH="$BIN_DIR:$PATH"
 
-if (( ! SKIP_SERVICE )) && [[ -f "$BUILD_DIR/contrib/foryoud.service" ]]; then
+if (( ! SKIP_SERVICE )) && [[ -f "$BUILD_DIR/contrib/for-youd.service" ]]; then
   UNIT_DIR="$CONFIG_HOME/systemd/user"
   mkdir -p "$UNIT_DIR"
-  sed "s|^ExecStart=.*|ExecStart=$BIN_DIR/foryoud|" "$BUILD_DIR/contrib/foryoud.service" > "$UNIT_DIR/foryoud.service"
+  sed "s|^ExecStart=.*|ExecStart=$BIN_DIR/for-youd|" "$BUILD_DIR/contrib/for-youd.service" > "$UNIT_DIR/for-youd.service"
   if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
-    log "Enabling and starting foryoud.service..."
+    log "Enabling and starting for-youd.service..."
     systemctl --user daemon-reload >&2 || true
-    systemctl --user enable --now foryoud.service >&2 || true
+    systemctl --user enable --now for-youd.service >&2 || true
   else
-    log "Installed $UNIT_DIR/foryoud.service (start with: systemctl --user enable --now foryoud.service)."
+    log "Installed $UNIT_DIR/for-youd.service (start with: systemctl --user enable --now for-youd.service)."
   fi
 fi
 
 if (( ! SKIP_PLUGIN )) && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/omarchy" || -n "$(command -v omarchy 2>/dev/null || true)" ]]; then
-  PLUGIN_DST="$CONFIG_HOME/omarchy/plugins/ferdousbhai.foryou"
+  PLUGIN_DST="$CONFIG_HOME/omarchy/plugins/ferdousbhai.for-you"
   mkdir -p "$PLUGIN_DST/i18n"
   install -Dm644 "$BUILD_DIR/plugin/manifest.json" "$PLUGIN_DST/manifest.json"
   install -Dm644 "$BUILD_DIR/plugin/Widget.qml" "$PLUGIN_DST/Widget.qml"
@@ -152,12 +152,12 @@ if (( ! SKIP_PLUGIN )) && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/om
 fi
 
 if (( ! SKIP_SKILL )); then
-  log "Installing agent skill to ~/.agents/skills/foryou/SKILL.md..."
-  "$BIN_DIR/foryou" skill install -q >&2 || true
+  log "Installing agent skill to ~/.agents/skills/for-you/SKILL.md..."
+  "$BIN_DIR/for-you" skill install -q >&2 || true
 fi
 
 if (( SKIP_SETUP )); then
-  log "Install complete. Run \`foryou setup\` anytime to pick your decision model and optional apps."
+  log "Install complete. Run \`for-you setup\` anytime to pick your decision model and optional apps."
   exit 0
 fi
 
@@ -167,16 +167,16 @@ HAS_SETUP_FLAGS=0
 
 if (( ! NON_INTERACTIVE && ! HAS_SETUP_FLAGS && ! WANT_JSON )); then
   if [[ -t 0 && -t 1 ]]; then
-    exec "$BIN_DIR/foryou" setup
+    exec "$BIN_DIR/for-you" setup
   elif [[ -t 1 && -r /dev/tty && -w /dev/tty ]]; then
     # Supports `curl -fsSL .../install.sh | bash` interactively for humans.
-    exec "$BIN_DIR/foryou" setup </dev/tty >/dev/tty
+    exec "$BIN_DIR/for-you" setup </dev/tty >/dev/tty
   fi
 fi
 
 # Non-interactive or explicit setup flags (AI agent / scripted flow).
 if (( HAS_SETUP_FLAGS )); then
-  exec "$BIN_DIR/foryou" setup "${SETUP_ARGS[@]}"
+  exec "$BIN_DIR/for-you" setup "${SETUP_ARGS[@]}"
 else
-  exec "$BIN_DIR/foryou" setup --status
+  exec "$BIN_DIR/for-you" setup --status
 fi

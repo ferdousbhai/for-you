@@ -1,4 +1,4 @@
-//! Top-level `foryou` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `log`, `dismiss`, `snooze`.
+//! Top-level `for-you` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `log`, `dismiss`, `snooze`.
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
 use crate::for_you::OpenTarget;
@@ -41,9 +41,9 @@ fn reject_flags(ctx: &Context, flags: &[&str], where_used: &str) -> Result<(), C
 }
 
 pub fn list_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou")?;
+    reject_flags(ctx, &["undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you")?;
     if !ctx.parsed.positionals.is_empty() {
-        return Err(CliError::usage("foryou list takes no positional arguments."));
+        return Err(CliError::usage("for-you list takes no positional arguments."));
     }
     let refresh = ctx.parsed.boolean("refresh");
     let body = if refresh {
@@ -66,7 +66,7 @@ pub fn list_command(ctx: &mut Context) -> Result<i32, CliError> {
                 notes.push(format!("{} snoozed", snoozed.len()));
             }
             let human = if !filtered && notes.is_empty() {
-                "Nothing in For you. Run `foryou setup` to set up the local decision model (or Google API) and connect your apps.\n".to_string()
+                "Nothing in For you. Run `for-you setup` to set up the local decision model (or Google API) and connect your apps.\n".to_string()
             } else if !notes.is_empty() {
                 format!("Nothing urgent in For you ({}).\n", notes.join(", "))
             } else {
@@ -80,7 +80,7 @@ pub fn list_command(ctx: &mut Context) -> Result<i32, CliError> {
             lines.push(format!("and {filtered_count} lower-priority items filtered"));
         }
         if !snoozed.is_empty() {
-            lines.push(format!("and {} snoozed (`foryou snooze --undo <id>`)", snoozed.len()));
+            lines.push(format!("and {} snoozed (`for-you snooze --undo <id>`)", snoozed.len()));
         }
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet }
     });
@@ -88,11 +88,11 @@ pub fn list_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn add_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours"], "foryou add")?;
+    reject_flags(ctx, &["refresh", "undo", "hours"], "for-you add")?;
     let title = ctx.parsed.positionals.join(" ").trim().to_string();
     if title.is_empty() {
         return Err(CliError::usage(
-            "foryou add <title> [--source <name>] [--from <who>] [--snippet <text>] [--url <https://...>] [--kind <kind>] [--id <id>]",
+            "for-you add <title> [--source <name>] [--from <who>] [--snippet <text>] [--url <https://...>] [--kind <kind>] [--id <id>]",
         ));
     }
     let mut payload = Map::new();
@@ -109,9 +109,9 @@ pub fn add_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn done_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou done")?;
+    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you done")?;
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("foryou done <id> [--undo]"));
+        return Err(CliError::usage("for-you done <id> [--undo]"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let undo = ctx.parsed.boolean("undo");
@@ -123,14 +123,14 @@ pub fn done_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn act_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou act")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you act")?;
     if ctx.parsed.positionals.len() != 2 {
-        return Err(CliError::usage("foryou act <id> <archive|spam|trash|block>"));
+        return Err(CliError::usage("for-you act <id> <archive|spam|trash|block>"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let action = ctx.parsed.positionals[1].clone();
     if !crate::config::SOURCE_ACTIONS.contains(&action.as_str()) {
-        return Err(CliError::usage("foryou act <id> <archive|spam|trash|block>"));
+        return Err(CliError::usage("for-you act <id> <archive|spam|trash|block>"));
     }
     let body = ctx.request("POST", "/api/for-you/act", Some(&json!({ "id": id, "action": action })))?;
     let entry_id = body["entry"]["id"].as_str().unwrap_or("");
@@ -139,9 +139,9 @@ pub fn act_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn undo_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou undo")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you undo")?;
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("foryou undo <action-id>"));
+        return Err(CliError::usage("for-you undo <action-id>"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let body = ctx.request("POST", "/api/for-you/undo", Some(&json!({ "id": id })))?;
@@ -183,9 +183,9 @@ fn format_action_line(entry: &Value) -> String {
 }
 
 pub fn log_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou log")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you log")?;
     if !ctx.parsed.positionals.is_empty() {
-        return Err(CliError::usage("foryou log [--json] [-q]"));
+        return Err(CliError::usage("for-you log [--json] [-q]"));
     }
     let body = ctx.request("GET", "/api/for-you/actions", None)?;
     let actions = body["actions"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -201,9 +201,9 @@ pub fn log_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou open")?;
+    reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you open")?;
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("foryou open <id>"));
+        return Err(CliError::usage("for-you open <id>"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let feed = ctx.request("GET", "/api/for-you", None)?;
@@ -244,9 +244,9 @@ pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn dismiss_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "foryou dismiss")?;
+    reject_flags(ctx, &["refresh", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you dismiss")?;
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("foryou dismiss <id> [--undo]"));
+        return Err(CliError::usage("for-you dismiss <id> [--undo]"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let undo = ctx.parsed.boolean("undo");
@@ -257,9 +257,9 @@ pub fn dismiss_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 pub fn snooze_command(ctx: &mut Context) -> Result<i32, CliError> {
-    reject_flags(ctx, &["refresh", "source", "from", "snippet", "kind", "id", "url"], "foryou snooze")?;
+    reject_flags(ctx, &["refresh", "source", "from", "snippet", "kind", "id", "url"], "for-you snooze")?;
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("foryou snooze <id> [--hours <n>] [--undo]"));
+        return Err(CliError::usage("for-you snooze <id> [--hours <n>] [--undo]"));
     }
     let id = ctx.parsed.positionals[0].clone();
     let undo = ctx.parsed.boolean("undo");

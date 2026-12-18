@@ -1,8 +1,8 @@
-//! `foryou setup` core: detects daemon, decision model, and companion CLI status,
+//! `for-you setup` core: detects daemon, decision model, and companion CLI status,
 //! delegates local `ghost-decision-0.8b` lifecycle to `omarchy-local-ai`
 //! (`omarchy models use ghost-decision-0.8b`) while offering cloud Gemini Decision 2
 //! (`google/gemini-decision-2`) anywhere, generates minimal one-command selective app
-//! installs, and wires `events` and `sources` in `~/.config/foryou/config.json`.
+//! installs, and wires `events` and `sources` in `~/.config/for-you/config.json`.
 use crate::abort::Abort;
 use crate::config::{self, Overrides};
 use crate::decision_client;
@@ -49,7 +49,7 @@ impl InstallKind {
     }
 }
 
-/// One optional companion app integration supported by `foryou setup`.
+/// One optional companion app integration supported by `for-you setup`.
 #[derive(Clone, Copy, Debug)]
 pub struct AppSpec {
     pub id: &'static str,
@@ -484,7 +484,7 @@ pub fn probe_local_files(env: &Env, home: &Path) -> Value {
             "exists": reminders_dir.is_dir(),
             "fileCount": reminder_files,
             "enabled": fy_cfg.reminders,
-            "toggleHint": "Pass --no-reminders or --reminders to `foryou setup` (stored at forYou.reminders in config.json).",
+            "toggleHint": "Pass --no-reminders or --reminders to `for-you setup` (stored at forYou.reminders in config.json).",
         },
         "notes": {
             "optional": true,
@@ -498,8 +498,8 @@ pub fn probe_local_files(env: &Env, home: &Path) -> Value {
 
 /// Inspect whether the Omarchy bar plugin and universal agent skill are installed.
 pub fn probe_integrations(env: &Env, home: &Path) -> Value {
-    let plugin_dir = base_dir(env, Base::Config, home).join("omarchy/plugins/ferdousbhai.foryou");
-    let skill_path = home.join(".agents/skills/foryou/SKILL.md");
+    let plugin_dir = base_dir(env, Base::Config, home).join("omarchy/plugins/ferdousbhai.for-you");
+    let skill_path = home.join(".agents/skills/for-you/SKILL.md");
     json!({
         "barPlugin": {
             "installed": plugin_dir.join("manifest.json").is_file(),
@@ -508,7 +508,7 @@ pub fn probe_integrations(env: &Env, home: &Path) -> Value {
         "agentSkill": {
             "installed": skill_path.is_file(),
             "path": skill_path.display().to_string(),
-            "installCommand": "foryou skill install",
+            "installCommand": "for-you skill install",
         }
     })
 }
@@ -656,22 +656,22 @@ pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
 // ── Local decision model (`omarchy-local-ai` delegation + legacy cleanup) ──
 
 fn legacy_decision_dir(env: &Env, home: &Path) -> PathBuf {
-    base_dir(env, Base::Data, home).join("foryou").join("decision")
+    base_dir(env, Base::Data, home).join("for-you").join("decision")
 }
 
 fn legacy_decision_unit_path(env: &Env, home: &Path) -> PathBuf {
-    base_dir(env, Base::Config, home).join("systemd").join("user").join("foryou-decision.service")
+    base_dir(env, Base::Config, home).join("systemd").join("user").join("for-you-decision.service")
 }
 
 pub fn gemini_key_path(env: &Env, home: &Path) -> PathBuf {
-    base_dir(env, Base::Config, home).join("foryou").join("gemini-api-key")
+    base_dir(env, Base::Config, home).join("for-you").join("gemini-api-key")
 }
 
 /// Actionable error shown when a user asks for local model management without `omarchy-local-ai`.
 pub fn missing_omarchy_local_ai_error() -> String {
     format!(
         "Local decision models are managed by `{OMARCHY_LOCAL_AI_CMD}`, which is not installed on this machine. \
-         Use cloud Gemini Decision 2 instead (`foryou setup --decision google --yes`, zero download), \
+         Use cloud Gemini Decision 2 instead (`for-you setup --decision google --yes`, zero download), \
          install `omarchy-local-ai` and run `{OMARCHY_MODELS_USE_CMD}`, or point `LLAMA_DECISION_BASE_URL` at a running llama-server."
     )
 }
@@ -854,7 +854,7 @@ pub fn setup_omarchy_decision(env: &Env, home: &Path, interactive: bool) -> Resu
     }
     // Hand off cleanly if an older standalone unit is still active so we don't run two CPU servers.
     if let Some(systemctl) = which("systemctl", env) {
-        for legacy_unit in ["foryou-decision.service", "ghost-decision.service"] {
+        for legacy_unit in ["for-you-decision.service", "ghost-decision.service"] {
             if systemd_unit_active(legacy_unit, env) {
                 let _ = Command::new(&systemctl).args(["--user", "disable", "--now", legacy_unit]).env_clear().envs(env.iter()).output();
             }
@@ -887,7 +887,7 @@ pub fn update_decision_model(env: &Env, home: &Path, interactive: bool) -> Resul
     let recipe = omarchy.recipe.ok_or_else(|| {
         format!(
             "Local decision model `{DECISION_MODEL_RECIPE}` is not set up in `{OMARCHY_LOCAL_AI_CMD}` yet. \
-             Run `foryou setup --decision local --yes` (or `{OMARCHY_MODELS_USE_CMD}`) first."
+             Run `for-you setup --decision local --yes` (or `{OMARCHY_MODELS_USE_CMD}`) first."
         )
     })?;
     let detail = run_omarchy_local_ai(&["update", &recipe], env, interactive)?;
@@ -895,7 +895,7 @@ pub fn update_decision_model(env: &Env, home: &Path, interactive: bool) -> Resul
 }
 
 /// Reversible removal: removes `ghost-decision-0.8b` via `omarchy-local-ai remove` (if installed),
-/// cleans up any legacy standalone `foryou-decision.service` / `$XDG_DATA_HOME/foryou/decision/` files,
+/// cleans up any legacy standalone `for-you-decision.service` / `$XDG_DATA_HOME/for-you/decision/` files,
 /// and resets `decisionModel` if it was pinned to `llama.cpp/*`.
 pub fn remove_local_decision(env: &Env, home: &Path) -> Result<bool, String> {
     let mut removed_anything = false;
@@ -910,7 +910,7 @@ pub fn remove_local_decision(env: &Env, home: &Path) -> Result<bool, String> {
     let unit = legacy_decision_unit_path(env, home);
     let data = legacy_decision_dir(env, home);
     if let Some(systemctl) = which("systemctl", env) {
-        for legacy_unit in ["foryou-decision.service", "ghost-decision.service"] {
+        for legacy_unit in ["for-you-decision.service", "ghost-decision.service"] {
             if systemd_unit_active(legacy_unit, env) {
                 let _ = Command::new(&systemctl).args(["--user", "disable", "--now", legacy_unit]).env_clear().envs(env.iter()).output();
                 removed_anything = true;
@@ -949,14 +949,14 @@ pub fn save_gemini_api_key(env: &Env, home: &Path, raw_key: &str) -> Result<Path
     Ok(path)
 }
 
-/// Ensure `foryoud.service` is running if installed via systemd. Returns true if started or already active.
-pub fn ensure_foryoud_running(env: &Env) -> bool {
-    if systemd_unit_active("foryoud.service", env) {
+/// Ensure `for-youd.service` is running if installed via systemd. Returns true if started or already active.
+pub fn ensure_for_youd_running(env: &Env) -> bool {
+    if systemd_unit_active("for-youd.service", env) {
         return true;
     }
     let Some(systemctl) = which("systemctl", env) else { return false };
     Command::new(systemctl)
-        .args(["--user", "enable", "--now", "foryoud.service"])
+        .args(["--user", "enable", "--now", "for-youd.service"])
         .env_clear()
         .envs(env.iter())
         .stdout(Stdio::null())
@@ -1055,7 +1055,7 @@ mod tests {
 
     #[test]
     fn omarchy_local_ai_delegation_installs_starts_updates_removes_and_guides_when_absent() {
-        let dir = std::env::temp_dir().join(format!("foryou-setup-omarchy-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-setup-omarchy-{}", crate::random::uuid()));
         let bin = dir.join("bin");
         let empty_bin = dir.join("empty-bin");
         std::fs::create_dir_all(&bin).unwrap();

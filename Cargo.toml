@@ -1,24 +1,24 @@
 [package]
-name = "foryou"
+name = "for-you"
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/ferdousbhai/foryou"
-description = "Local-first decision-model triage hub (`foryoud` + `foryou` CLI) across mail, chats, calendar, reminders, and GitHub"
+repository = "https://github.com/ferdousbhai/for-you"
+description = "Local-first decision-model triage hub (`for-youd` + `for-you` CLI) across mail, chats, calendar, reminders, and GitHub"
 
 [lib]
-name = "foryou"
+name = "for_you"
 path = "src/lib.rs"
 doctest = false
 
 [[bin]]
-name = "foryoud"
-path = "src/bin/foryoud.rs"
+name = "for-youd"
+path = "src/bin/for-youd.rs"
 test = false
 
 [[bin]]
-name = "foryou"
-path = "src/bin/foryou.rs"
+name = "for-you"
+path = "src/bin/for-you.rs"
 test = false
 
 [dependencies]

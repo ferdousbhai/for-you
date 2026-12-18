@@ -35,7 +35,7 @@ pub fn table(rows: &[Vec<String>], headers: Option<&[&str]>) -> String {
     all.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
-/// One verb as the usage screen and `foryou help <verb>` describe it.
+/// One verb as the usage screen and `for-you help <verb>` describe it.
 pub struct CommandDoc {
     pub verb: &'static str,
     pub usage: &'static str,
@@ -48,11 +48,11 @@ pub fn render_usage(commands: &[&CommandDoc]) -> String {
     let rows: Vec<String> =
         commands.iter().map(|command| format!("  {}{}  {}", command.usage, " ".repeat(widest - width(command.usage)), command.summary)).collect();
     format!(
-        "foryou — local-first decision-model triage hub
+        "for-you — local-first decision-model triage hub
 
 Usage:
-  foryou [verb] [args] [flags]
-  foryou help [command|exit-codes]
+  for-you [verb] [args] [flags]
+  for-you help [command|exit-codes]
 
 Commands:
 {}
@@ -63,18 +63,18 @@ Common flags:
   -h, --help               Show command help
   -v, --version            Show version
 
-Running `foryou` with no verb lists current urgent items (`foryou --refresh` forces a poll + rescore).
+Running `for-you` with no verb lists current urgent items (`for-you --refresh` forces a poll + rescore).
 ",
         rows.join("\n")
     )
 }
 
 pub fn render_command_help(command: &CommandDoc) -> String {
-    format!("Usage: foryou {}\n\n{}\n\nExample: {}\n", command.usage, command.summary, command.example)
+    format!("Usage: for-you {}\n\n{}\n\nExample: {}\n", command.usage, command.summary, command.example)
 }
 
 pub fn render_exit_codes(exit_codes: &[(i32, &str)]) -> String {
     let widest = exit_codes.iter().map(|(code, _)| code.to_string().len()).max().unwrap_or(0);
     let rows: Vec<String> = exit_codes.iter().map(|(code, meaning)| format!("  {code:>widest$}  {meaning}")).collect();
-    format!("foryou exit codes\n\n{}\n", rows.join("\n"))
+    format!("for-you exit codes\n\n{}\n", rows.join("\n"))
 }

@@ -1,4 +1,4 @@
-// Card content for the ferdousbhai.foryou bar widget:
+// Card content for the ferdousbhai.for-you bar widget:
 // - Feed view (hover or left click): curated items with Open, Ask, Snooze 24h, Archive, Done,
 //   Refresh, Handle all (when an agent command is configured/detected), and collapsible Handled Undo drawer.
 // - Settings view (right click): decision model switcher, waiting raw events, and Restart daemon.
@@ -198,28 +198,28 @@ Column {
         visible: fyHover.hovered && card.widget.agentCommand.length > 0
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰍪"
-        tooltip: card.words.t("card.foryou.ask")
+        tooltip: card.words.t("card.for-you.ask")
         onClicked: if (fyRow.entry.id) card.widget.prefillForYou(fyRow.entry.id)
       }
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰒲"
-        tooltip: card.words.t("card.foryou.snooze")
+        tooltip: card.words.t("card.for-you.snooze")
         onClicked: if (fyRow.entry.id) card.widget.snoozeForYou(fyRow.entry.id)
       }
       IconTile {
         visible: fyHover.hovered && fyRow.entry.canArchive === true
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󱉚"
-        tooltip: card.words.t("card.foryou.archive")
+        tooltip: card.words.t("card.for-you.archive")
         onClicked: if (fyRow.entry.id) card.widget.archiveForYou(fyRow.entry.id)
       }
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰄬"
-        tooltip: card.words.t("card.foryou.done")
+        tooltip: card.words.t("card.for-you.done")
         onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id)
       }
     }
@@ -283,7 +283,7 @@ Column {
     }
   }
 
-  // Settings hero (shown on right click or when foryoud is away).
+  // Settings hero (shown on right click or when for-youd is away).
   PanelHero {
     visible: card.settings || !card.widget.fresh
     width: parent.width
@@ -304,7 +304,7 @@ Column {
     }
   }
 
-  // Curated For you feed view (hover or left click when foryoud is running).
+  // Curated For you feed view (hover or left click when for-youd is running).
   Column {
     visible: !card.settings && card.widget.fresh
     width: parent.width
@@ -319,7 +319,7 @@ Column {
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width - forYouHeaderRight.width - Style.space(8)
-        text: card.words.tn("card.foryou", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
+        text: card.words.tn("card.for-you", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
         foreground: card.ink
         elide: Text.ElideRight
       }
@@ -333,13 +333,13 @@ Column {
           visible: card.widget.forYouCount > 0 && card.widget.handleAllCommand.length > 0
           anchors.verticalCenter: parent.verticalCenter
           opacity: card.widget.forYouHandling ? card.faint : 1
-          text: card.widget.forYouHandling ? card.words.t("card.foryou.handling") : card.words.t("card.foryou.handleAll")
+          text: card.widget.forYouHandling ? card.words.t("card.for-you.handling") : card.words.t("card.for-you.handleAll")
           onClicked: card.widget.handleAllForYou()
         }
         Plain {
           id: forYouRefresh
           anchors.verticalCenter: parent.verticalCenter
-          text: card.widget.forYouRefreshing ? "…" : card.words.t("card.foryou.refresh")
+          text: card.widget.forYouRefreshing ? "…" : card.words.t("card.for-you.refresh")
           font.pixelSize: Style.font.caption
           opacity: forYouRefreshMouse.containsMouse ? 1 : card.faint
           MouseArea {
@@ -390,7 +390,7 @@ Column {
       visible: card.widget.forYouMore > 0
       width: parent.width
       leftPadding: Style.space(4)
-      text: card.words.tn("card.foryou.more", card.widget.forYouMore).arg(card.widget.forYouMore)
+      text: card.words.tn("card.for-you.more", card.widget.forYouMore).arg(card.widget.forYouMore)
       font.pixelSize: Style.font.caption
       opacity: card.faint
     }
@@ -412,7 +412,7 @@ Column {
           anchors.right: handledArrow.left
           anchors.rightMargin: Style.space(6)
           anchors.verticalCenter: parent.verticalCenter
-          text: card.words.tn("card.foryou.handled", card.widget.forYouActions.length).arg(Commons.I18n.formatNumber(card.widget.forYouActions.length))
+          text: card.words.tn("card.for-you.handled", card.widget.forYouActions.length).arg(Commons.I18n.formatNumber(card.widget.forYouActions.length))
           font.pixelSize: Style.font.bodySmall
           opacity: card.faint
         }
@@ -462,14 +462,14 @@ Column {
             Plain {
               width: parent.width
               text: actRow.modelData.undone
-                ? card.words.t("card.foryou.undone").arg(actRow.modelData.source)
+                ? card.words.t("card.for-you.undone").arg(actRow.modelData.source)
                 : actRow.modelData.dryRun
-                  ? card.words.t("card.foryou.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                  ? card.words.t("card.for-you.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
                   : actRow.modelData.action === "done"
                     ? (actRow.modelData.evidence !== ""
-                      ? card.words.t("card.foryou.autoDone").arg(actRow.modelData.source).arg(actRow.modelData.evidence).arg(actRow.modelData.confidence)
-                      : card.words.t("card.foryou.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source))
-                    : card.words.t("card.foryou.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                      ? card.words.t("card.for-you.autoDone").arg(actRow.modelData.source).arg(actRow.modelData.evidence).arg(actRow.modelData.confidence)
+                      : card.words.t("card.for-you.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source))
+                    : card.words.t("card.for-you.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
               font.pixelSize: Style.font.caption
               opacity: card.faint
             }
@@ -483,7 +483,7 @@ Column {
 
             Plain {
               visible: actRow.modelData.dryRun && !actRow.modelData.undone
-              text: card.words.t("card.foryou.apply")
+              text: card.words.t("card.for-you.apply")
               font.pixelSize: Style.font.caption
               font.bold: true
               opacity: applyMouse.containsMouse ? 1 : 0.85
@@ -498,7 +498,7 @@ Column {
             }
             Plain {
               visible: actRow.modelData.dryRun && !actRow.modelData.undone
-              text: card.words.t("card.foryou.keep")
+              text: card.words.t("card.for-you.keep")
               font.pixelSize: Style.font.caption
               opacity: keepMouse.containsMouse ? 1 : card.faint
               MouseArea {
@@ -512,7 +512,7 @@ Column {
             }
             Plain {
               visible: !actRow.modelData.dryRun && actRow.modelData.canUndo && !actRow.modelData.undone
-              text: card.words.t("card.foryou.undo")
+              text: card.words.t("card.for-you.undo")
               font.pixelSize: Style.font.caption
               opacity: undoMouse.containsMouse ? 1 : card.faint
               MouseArea {
@@ -700,7 +700,7 @@ Column {
         onClicked: card.widget.restart()
       }
       PillButton {
-        text: card.words.t("card.foryou.refresh")
+        text: card.words.t("card.for-you.refresh")
         onClicked: { card.widget.settingsOpen = false; card.widget.refreshForYou() }
       }
     }

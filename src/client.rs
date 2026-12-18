@@ -1,4 +1,4 @@
-//! Loopback HTTP client for `foryoud`.
+//! Loopback HTTP client for `for-youd`.
 use crate::abort::Abort;
 use crate::config::{Overrides, load_config};
 use crate::env::Env;
@@ -26,9 +26,9 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreachable(why) => write!(f, "cannot reach foryoud: {why}"),
+            Self::Unreachable(why) => write!(f, "cannot reach for-youd: {why}"),
             Self::Unauthorized { token_path } => {
-                write!(f, "unauthorized; run `foryoud api-token` as the machine owner (token file: {})", token_path.display())
+                write!(f, "unauthorized; run `for-youd api-token` as the machine owner (token file: {})", token_path.display())
             }
             Self::Status { message, .. } | Self::Configuration(message) | Self::Protocol(message) => f.write_str(message),
         }
@@ -49,7 +49,7 @@ pub struct Client {
 impl Client {
     pub fn discover(env: &Env, home: &Path) -> Result<Self, ClientError> {
         let config = load_config(&Overrides::default(), env, home)
-            .map_err(|error| ClientError::Configuration(format!("invalid foryou configuration: {error}")))?;
+            .map_err(|error| ClientError::Configuration(format!("invalid for-you configuration: {error}")))?;
         let token_path = api_token_path(env, home);
         let token = read_api_token(&token_path).map_err(ClientError::Configuration)?;
         Ok(Self { env: env.clone(), home: home.to_path_buf(), address: SocketAddr::from((Ipv4Addr::LOCALHOST, config.port)), token_path, token })
@@ -142,7 +142,7 @@ impl Client {
                 return Ok(value);
             }
             let code = value["error"]["code"].as_str().map(str::to_string);
-            let message = value["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("foryoud returned HTTP {status}"));
+            let message = value["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("for-youd returned HTTP {status}"));
             return Err(ClientError::Status { status, code, message });
         }
         Err(ClientError::Unreachable("request failed".to_string()))
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn post_timeout_is_never_retried_while_401_token_rotation_retries_once() {
-        let dir = std::env::temp_dir().join(format!("foryou-client-retry-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-client-retry-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let cfg = dir.join("config.json");
         let tok_path = dir.join("api-token");
@@ -191,7 +191,7 @@ mod tests {
 
         std::fs::write(&cfg, json!({ "port": server.address.port() }).to_string()).unwrap();
         let env =
-            Env::from([("FORYOUD_CONFIG".into(), cfg.display().to_string()), ("FORYOUD_API_TOKEN_FILE".into(), tok_path.display().to_string())]);
+            Env::from([("FOR_YOU_CONFIG".into(), cfg.display().to_string()), ("FOR_YOU_API_TOKEN_FILE".into(), tok_path.display().to_string())]);
         let mut client = Client::discover(&env, &dir).unwrap();
 
         // A timed-out POST must fail without retrying so non-idempotent actions cannot duplicate.

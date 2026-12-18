@@ -1,6 +1,6 @@
 // For you in the bar: neutral inbox glyph at rest, with a corner urgent red dot
-// whenever curated items wait. foryoud writes one small state file in
-// $XDG_RUNTIME_DIR/foryou/state.json whenever state changes and every 30s;
+// whenever curated items wait. for-youd writes one small state file in
+// $XDG_RUNTIME_DIR/for-you/state.json whenever state changes and every 30s;
 // this widget watches that file with zero polling.
 //
 // Hover previews curated items when items wait; left click toggles the pinned
@@ -15,15 +15,15 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "ferdousbhai.foryou"
+  moduleName: "ferdousbhai.for-you"
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
 
   readonly property int oldAfter: 120
-  property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/foryou" : ""
+  property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/for-you" : ""
   readonly property int nameLength: 64
 
-  // What foryoud last wrote: { at, forYou, inbox, decisionModel: false | { where, name, chosen },
+  // What for-youd last wrote: { at, forYou, inbox, decisionModel: false | { where, name, chosen },
   // agentCommand: null | [...], handleAllCommand: null | [...] }.
   property var said: ({})
   property bool fresh: false
@@ -192,7 +192,7 @@ BarWidget {
     }
   }
 
-  // Available decision models (`foryou decide model list --json`) for the settings picker.
+  // Available decision models (`for-you decide model list --json`) for the settings picker.
   property var decisionModels: []
   readonly property var decisionProviders: {
     var seen = []
@@ -215,7 +215,7 @@ BarWidget {
   }
   Process {
     id: listingDecisions
-    command: ["foryou", "decide", "model", "list", "--json"]
+    command: ["for-you", "decide", "model", "list", "--json"]
     stdout: StdioCollector {
       onStreamFinished: {
         var kept = []
@@ -233,7 +233,7 @@ BarWidget {
     }
   }
 
-  // Curated For you items (`foryou --json`).
+  // Curated For you items (`for-you --json`).
   property var forYouItems: []
   property var forYouActions: []
   property bool forYouActionsOpen: false
@@ -321,7 +321,7 @@ BarWidget {
 
   Process {
     id: loadingForYou
-    command: ["foryou", "--json"]
+    command: ["for-you", "--json"]
     stdout: StdioCollector {
       onStreamFinished: {
         root.lastForYouAtMs = Date.now()
@@ -331,7 +331,7 @@ BarWidget {
   }
   Process {
     id: refreshingForYou
-    command: ["foryou", "--refresh", "--json"]
+    command: ["for-you", "--refresh", "--json"]
     onExited: root.forYouRefreshing = false
     stdout: StdioCollector {
       onStreamFinished: root.parseForYou(text)
@@ -348,7 +348,7 @@ BarWidget {
     var clean = cleanForYouId(id)
     if (clean === "" || openingForYou.running) return
     popupOpen = false
-    openingForYou.command = ["foryou", "open", "-q", "--", clean]
+    openingForYou.command = ["for-you", "open", "-q", "--", clean]
     openingForYou.running = true
   }
 
@@ -377,10 +377,10 @@ BarWidget {
     updatingItem.failed = false
     updatingItem.lastErr = ""
     updatingItem.command = next.op === "snooze"
-      ? ["foryou", "snooze", "-q", "--", next.id]
+      ? ["for-you", "snooze", "-q", "--", next.id]
       : next.op === "archive"
-        ? ["foryou", "act", "-q", "--", next.id, "archive"]
-        : ["foryou", "done", "-q", "--", next.id]
+        ? ["for-you", "act", "-q", "--", next.id, "archive"]
+        : ["for-you", "done", "-q", "--", next.id]
     updatingItem.running = true
   }
   function queueForYou(id, op) {
@@ -419,7 +419,7 @@ BarWidget {
     forYouError = ""
     actingForYou.failed = false
     actingForYou.lastErr = ""
-    actingForYou.command = ["foryou", "act", "-q", "--", cleanId, cleanAction]
+    actingForYou.command = ["for-you", "act", "-q", "--", cleanId, cleanAction]
     actingForYou.running = true
   }
 
@@ -446,7 +446,7 @@ BarWidget {
     forYouError = ""
     undoingForYou.failed = false
     undoingForYou.lastErr = ""
-    undoingForYou.command = ["foryou", "undo", "-q", "--", clean]
+    undoingForYou.command = ["for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
   }
 
@@ -472,7 +472,7 @@ BarWidget {
     forYouError = ""
     handlingForYou.lastErr = ""
     close()
-    handlingForYou.command = handleAllCommand.concat(["Handle all For you items: run `foryou --json` and walk through them one by one."])
+    handlingForYou.command = handleAllCommand.concat(["Handle all For you items: run `for-you --json` and walk through them one by one."])
     handlingForYou.running = true
   }
 
@@ -504,7 +504,7 @@ BarWidget {
   }
   Process {
     id: askingInbox
-    command: ["foryou", "inbox", "--json"]
+    command: ["for-you", "inbox", "--json"]
     stdout: StdioCollector {
       onStreamFinished: {
         var kept = [], all = 0
@@ -527,16 +527,16 @@ BarWidget {
     var cleanProvider = String(provider), cleanModel = String(model)
     if (!/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(cleanProvider) || !/^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(cleanModel)) return
     choosingDecision.running = false
-    choosingDecision.command = ["foryou", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]
+    choosingDecision.command = ["for-you", "decide", "model", "-q", "--", cleanProvider + "/" + cleanModel]
     choosingDecision.running = true
   }
   function chooseDecisionLocal() {
     choosingDecision.running = false
-    choosingDecision.command = ["foryou", "decide", "model", "-q", "local"]
+    choosingDecision.command = ["for-you", "decide", "model", "-q", "local"]
     choosingDecision.running = true
   }
 
-  Process { id: restarting; command: ["systemctl", "--user", "restart", "foryoud.service"] }
+  Process { id: restarting; command: ["systemctl", "--user", "restart", "for-youd.service"] }
   function restart() {
     close()
     restarting.running = true

@@ -5,12 +5,12 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let environment: foryou::env::Env = env::vars().collect();
+    let environment: for_you::env::Env = env::vars().collect();
     let home = environment.get("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let mut stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
     let mut stderr = io::stderr().lock();
-    let mut runtime = foryou::cli::Runtime {
+    let mut runtime = for_you::cli::Runtime {
         env: &environment,
         home: &home,
         stdin: &mut stdin,
@@ -20,6 +20,6 @@ fn main() -> ExitCode {
         stdout_is_tty: io::stdout().is_terminal(),
         timeout: None,
     };
-    let code = foryou::cli::main(&args, &mut runtime);
+    let code = for_you::cli::main(&args, &mut runtime);
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

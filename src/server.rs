@@ -1,4 +1,4 @@
-//! Authenticated loopback-only HTTP API for `foryoud`.
+//! Authenticated loopback-only HTTP API for `for-youd`.
 use crate::abort::Abort;
 use crate::clock;
 use crate::config;
@@ -296,10 +296,10 @@ mod tests {
 
     #[test]
     fn authenticated_http_round_trips_for_you_context_wake_and_audit() {
-        let dir = std::env::temp_dir().join(format!("foryou-server-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-server-{}", crate::random::uuid()));
         std::fs::create_dir_all(dir.join("Documents/Reminders")).unwrap();
         let today = clock::now_iso()[..10].to_string();
-        std::fs::write(dir.join("Documents/Reminders/Work.md"), format!("- [ ] Ship foryou 📅 {today}\n")).unwrap();
+        std::fs::write(dir.join("Documents/Reminders/Work.md"), format!("- [ ] Ship for-you 📅 {today}\n")).unwrap();
 
         let mut env = Env::new();
         env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
@@ -311,8 +311,8 @@ mod tests {
         env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
         env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
 
-        let home_dir = dir.join("data/foryou");
-        let cfg_path = dir.join("config/foryou/config.json");
+        let home_dir = dir.join("data/for-you");
+        let cfg_path = dir.join("config/for-you/config.json");
         let host = ForYouHost::new(ForYouHostOptions {
             home_dir,
             config_path: cfg_path,
@@ -330,7 +330,7 @@ mod tests {
         })
         .unwrap();
 
-        env.insert("FORYOUD_PORT".into(), listening.port.to_string());
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
         let mut client = Client::discover(&env, &dir).unwrap();
 
         let st = client.request("GET", "/api/status", None, None).unwrap();
@@ -343,10 +343,10 @@ mod tests {
         let feed = client.request("GET", "/api/for-you", None, None).unwrap();
         let items = feed["items"].as_array().unwrap();
         assert!(items.iter().any(|i| i["id"] == "worker:build"));
-        assert!(items.iter().any(|i| i["kind"] == "reminder" && i["title"] == "Ship foryou"));
+        assert!(items.iter().any(|i| i["kind"] == "reminder" && i["title"] == "Ship for-you"));
 
         // Verify state.json was published atomically for the bar plugin.
-        let state_raw = std::fs::read_to_string(dir.join("runtime/foryou/state.json")).unwrap();
+        let state_raw = std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap();
         let state_json: Value = serde_json::from_str(&state_raw).unwrap();
         assert!(state_json["forYou"].as_u64().unwrap() >= 2);
 

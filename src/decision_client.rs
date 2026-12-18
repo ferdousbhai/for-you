@@ -40,7 +40,8 @@ const CLOUD_POOL_IDLE_TTL: Duration = Duration::from_secs(45);
 const CLOUD_MAX_RETRIES: usize = 2;
 const MAX_RESPONSE_BYTES: u64 = 4 * 1_048_576;
 
-const DECISION_WAY_OUT: &str = "To use another decision model, run `foryou decide model <provider>/<model>` (`foryou decide model list` shows them).";
+const DECISION_WAY_OUT: &str =
+    "To use another decision model, run `for-you decide model <provider>/<model>` (`for-you decide model list` shows them).";
 
 /// One available decision model discovered locally or via configured credentials.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -108,6 +109,17 @@ impl OmarchyHold {
             if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
                 return Self { _file: None };
             }
+        }
+    }
+}
+
+impl Drop for OmarchyHold {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        if let Some(file) = &self._file {
+            // Explicitly unlock so a concurrent fork() in another thread before exec() cannot linger the hold.
+            // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `self`.
+            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
         }
     }
 }
@@ -259,7 +271,7 @@ fn google_base_url(_env: &Env) -> String {
 }
 
 /// Resolve the Google API key from env (`GEMINI_API_KEY`, `GOOGLE_API_KEY`),
-/// `~/.config/foryou/gemini-api-key`, or read-only fallback `~/.config/ghost/gemini-api-key`.
+/// `~/.config/for-you/gemini-api-key`, or read-only fallback `~/.config/ghost/gemini-api-key`.
 pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
     for key in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
         if let Some(val) = var(env, key).and_then(valid_api_key) {
@@ -267,7 +279,7 @@ pub fn resolve_google_api_key(env: &Env, home: &Path) -> Option<String> {
         }
     }
     let cfg_root = base_dir(env, Base::Config, home);
-    for dir_name in ["foryou", "ghost"] {
+    for dir_name in ["for-you", "ghost"] {
         let key_file = cfg_root.join(dir_name).join("gemini-api-key");
         if let Ok(Some(text)) = crate::private_file::read_text(&key_file)
             && let Some(val) = valid_api_key(&text)
@@ -873,7 +885,7 @@ impl DecisionClient {
     fn run_google(&self, model_id: &str, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let api_key = resolve_google_api_key(&self.env, &self.home).ok_or_else(|| {
             format!(
-                "No Google API key configured for google/{model_id}: set GEMINI_API_KEY or write ~/.config/foryou/gemini-api-key. {DECISION_WAY_OUT}"
+                "No Google API key configured for google/{model_id}: set GEMINI_API_KEY or write ~/.config/for-you/gemini-api-key. {DECISION_WAY_OUT}"
             )
         })?;
         let base = google_base_url(&self.env);

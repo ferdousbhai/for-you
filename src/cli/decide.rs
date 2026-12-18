@@ -1,4 +1,4 @@
-//! `foryou decide`: choose or inspect the decision model (`foryou decide model ...`),
+//! `for-you decide`: choose or inspect the decision model (`for-you decide model ...`),
 //! classify one JSON item or a batch (`POST /api/decide`), and audit or export
 //! owner overrides + Google teacher targets for updating the local decision model.
 use super::common::{read_argument_json, stdin_text};
@@ -103,11 +103,11 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
     match (model["where"].as_str(), model["name"].as_str()) {
         (Some("cloud"), name) => {
             let shown = name.or_else(|| model["chosen"].as_str().filter(|chosen| !chosen.is_empty())).unwrap_or("A cloud decision model");
-            format!("{shown} classifies decisions, a cloud model: data sent to `foryou decide` leaves {place}.")
+            format!("{shown} classifies decisions, a cloud model: data sent to `for-you decide` leaves {place}.")
         }
         _ if *model == Value::Bool(false) => {
             format!(
-                "No decision model on {place}: run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`) or use cloud `google/gemini-decision-2` (`foryou setup --decision google`)."
+                "No decision model on {place}: run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`) or use cloud `google/gemini-decision-2` (`for-you setup --decision google`)."
             )
         }
         (_, name) => {
@@ -139,7 +139,7 @@ fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, Cli
     ctx.emit(&json!({ "models": models, "latest": latest }), || {
         if listed.is_empty() {
             return Rendered::Both {
-                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`foryou setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/foryou/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
+                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/for-you/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
                 quiet: String::new(),
             };
         }
@@ -177,7 +177,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         "overrides-only",
     ] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is not valid with `foryou decide model`.")));
+            return Err(CliError::usage(format!("--{flag} is not valid with `for-you decide model`.")));
         }
     }
     let rest = &ctx.parsed.positionals[1..];
@@ -186,7 +186,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         return list_decision_models(ctx, &search);
     }
     if rest.len() > 1 {
-        return Err(CliError::usage("foryou decide model takes at most one model argument, or `list [search...]`."));
+        return Err(CliError::usage("for-you decide model takes at most one model argument, or `list [search...]`."));
     }
     let chosen = rest.first().cloned();
     let body = match chosen.as_deref() {
@@ -197,7 +197,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "foryou decide model does not know \"{other}\"; use local, a model as `foryou decide model list` names it (<provider>/<model>), or list."
+                "for-you decide model does not know \"{other}\"; use local, a model as `for-you decide model list` names it (<provider>/<model>), or list."
             )));
         }
     };
@@ -401,11 +401,11 @@ fn export_training_shard(
 fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     for flag in ["batch", "bool", "question", "choice", "score", "true", "false", "spec", "state"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is not valid with `foryou decide audit`.")));
+            return Err(CliError::usage(format!("--{flag} is not valid with `for-you decide audit`.")));
         }
     }
     if ctx.parsed.positionals.len() > 1 {
-        return Err(CliError::usage("foryou decide audit takes no extra arguments."));
+        return Err(CliError::usage("for-you decide audit takes no extra arguments."));
     }
     if ctx.parsed.boolean("clear") {
         let body = ctx.request("DELETE", "/api/decide/audit", None)?;
@@ -474,7 +474,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     let mut teacher_scores: HashMap<String, CachedScore> = HashMap::new();
     if run_teacher && !entries.is_empty() {
         if let Some(machine) = ctx.client()?.machine() {
-            return Err(CliError::usage(format!("Run `foryou decide audit --teacher` on {machine} where the credentials live.")));
+            return Err(CliError::usage(format!("Run `for-you decide audit --teacher` on {machine} where the credentials live.")));
         }
         let sample = stratified_audit_sample(&entries, sample_limit);
         let client = DecisionClient::new(ctx.runtime.env.clone(), ctx.runtime.home.to_path_buf(), Some(teacher_model.clone()));
@@ -876,12 +876,12 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     for flag in ["teacher", "teacher-model", "sample", "source", "clear", "redact", "export", "overrides-only"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
-            return Err(CliError::usage(format!("--{flag} is only valid with `foryou decide audit`.")));
+            return Err(CliError::usage(format!("--{flag} is only valid with `for-you decide audit`.")));
         }
     }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "foryou decide does not take positional \"{}\"; use `foryou decide model ...`, `foryou decide audit ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin.",
+            "for-you decide does not take positional \"{}\"; use `for-you decide model ...`, `for-you decide audit ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin.",
             ctx.parsed.positionals[0]
         )));
     }
@@ -944,7 +944,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         // Raw JSON request on stdin: `{ state|items, questions, images? }`.
         let raw = read_stdin(ctx)?.ok_or_else(|| {
             CliError::usage(
-                "Provide --question with --choice/--bool/--score, --spec <file>, a raw JSON request on stdin, or `foryou decide model ...`.",
+                "Provide --question with --choice/--bool/--score, --spec <file>, a raw JSON request on stdin, or `for-you decide model ...`.",
             )
         })?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -1094,7 +1094,7 @@ mod tests {
     fn export_training_shard_prioritizes_owner_overrides_over_teacher_and_writes_mode_0600() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = std::env::temp_dir().join(format!("foryou-export-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-export-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("shard.jsonl");
 

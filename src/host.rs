@@ -1,5 +1,5 @@
-//! Core runtime coordinator for `foryoud`: owns `ForYou`, `Inbox`, `PollControl`,
-//! `DecisionClient`, background refresh scheduling, and `$XDG_RUNTIME_DIR/foryou/state.json`.
+//! Core runtime coordinator for `for-youd`: owns `ForYou`, `Inbox`, `PollControl`,
+//! `DecisionClient`, background refresh scheduling, and `$XDG_RUNTIME_DIR/for-you/state.json`.
 use crate::abort::Abort;
 use crate::clock;
 use crate::config;
@@ -418,7 +418,7 @@ impl ForYouHost {
 
     fn state_path(&self) -> Option<PathBuf> {
         let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
-        Some(Path::new(runtime).join("foryou").join("state.json"))
+        Some(Path::new(runtime).join("for-you").join("state.json"))
     }
 
     fn publish_state(&self) {
@@ -475,12 +475,12 @@ mod tests {
 
     #[test]
     fn act_and_undo_return_immediately_without_blocking_on_slow_poller() {
-        let dir = std::env::temp_dir().join(format!("foryou-host-act-{}", crate::random::uuid()));
-        std::fs::create_dir_all(dir.join("config/foryou")).unwrap();
-        std::fs::create_dir_all(dir.join("data/foryou")).unwrap();
+        let dir = std::env::temp_dir().join(format!("for-you-host-act-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
         std::fs::create_dir_all(dir.join("runtime")).unwrap();
 
-        let cfg_path = dir.join("config/foryou/config.json");
+        let cfg_path = dir.join("config/for-you/config.json");
         let cfg = json!({
             "sources": {
                 "mail": {
@@ -505,7 +505,7 @@ mod tests {
         env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
 
         let host = ForYouHost::new(ForYouHostOptions {
-            home_dir: dir.join("data/foryou"),
+            home_dir: dir.join("data/for-you"),
             config_path: cfg_path.clone(),
             owner_home: dir.clone(),
             env: env.clone(),

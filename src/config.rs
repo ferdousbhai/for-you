@@ -1,4 +1,4 @@
-//! Configuration for `foryoud` and `foryou` (`~/.config/foryou/config.json`).
+//! Configuration for `for-youd` and `for-you` (`~/.config/for-you/config.json`).
 use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Map, Value};
@@ -78,15 +78,15 @@ struct ConfigFile {
 }
 
 pub fn default_home(env: &Env, home: &Path) -> PathBuf {
-    base_dir(env, Base::Data, home).join("foryou")
+    base_dir(env, Base::Data, home).join("for-you")
 }
 
 pub fn default_config_path(env: &Env, home: &Path) -> PathBuf {
-    base_dir(env, Base::Config, home).join("foryou").join("config.json")
+    base_dir(env, Base::Config, home).join("for-you").join("config.json")
 }
 
 pub fn config_path(env: &Env, home: &Path) -> PathBuf {
-    var(env, "FORYOUD_CONFIG").map(|path| expand_home(path, home)).unwrap_or_else(|| default_config_path(env, home))
+    var(env, "FOR_YOU_CONFIG").map(|path| expand_home(path, home)).unwrap_or_else(|| default_config_path(env, home))
 }
 
 fn resolve(cwd: &Path, path: &Path) -> PathBuf {
@@ -493,7 +493,7 @@ pub fn save_reminders_enabled(env: &Env, home: &Path, enabled: bool) -> Result<(
     })
 }
 
-/// Preview which keys in `~/.config/ghost/config.json` are not yet present in `~/.config/foryou/config.json`.
+/// Preview which keys in `~/.config/ghost/config.json` are not yet present in `~/.config/for-you/config.json`.
 pub fn ghost_config_importable_keys(env: &Env, home: &Path) -> Vec<String> {
     let ghost_cfg = base_dir(env, Base::Config, home).join("ghost").join("config.json");
     let Ok(Some(text)) = crate::private_file::read_text(&ghost_cfg) else { return Vec::new() };
@@ -525,7 +525,7 @@ pub fn ghost_config_importable_keys(env: &Env, home: &Path) -> Vec<String> {
 }
 
 /// Import `events`, `sources`, `decisionModel`, and `forYou` from an existing `~/.config/ghost/config.json`
-/// without overwriting already-configured keys in `~/.config/foryou/config.json`.
+/// without overwriting already-configured keys in `~/.config/for-you/config.json`.
 pub fn import_from_ghost_config(env: &Env, home: &Path) -> Result<Vec<String>, String> {
     let ghost_cfg = base_dir(env, Base::Config, home).join("ghost").join("config.json");
     let Some(text) = crate::private_file::read_text(&ghost_cfg).map_err(|e| format!("Cannot read {}: {e}", ghost_cfg.display()))? else {
@@ -569,14 +569,14 @@ pub fn import_from_ghost_config(env: &Env, home: &Path) -> Result<Vec<String>, S
 pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<DaemonConfig, String> {
     let cfg_path = overrides.config_path.clone().unwrap_or_else(|| config_path(env, home));
     let file = read_config_file(&cfg_path)?.unwrap_or_default();
-    let env_port = var(env, "FORYOUD_PORT")
-        .map(|raw| raw.parse::<u16>().map_err(|_| format!("Invalid port from FORYOUD_PORT: {}", Value::String(raw.to_string()))))
+    let env_port = var(env, "FOR_YOU_PORT")
+        .map(|raw| raw.parse::<u16>().map_err(|_| format!("Invalid port from FOR_YOU_PORT: {}", Value::String(raw.to_string()))))
         .transpose()?;
     let port = overrides.port.or(env_port).or(file.port).unwrap_or(DEFAULT_PORT);
     let raw_home = overrides
         .home
         .clone()
-        .or_else(|| var(env, "FORYOU_HOME").map(str::to_string))
+        .or_else(|| var(env, "FOR_YOU_HOME").map(str::to_string))
         .or(file.home)
         .unwrap_or_else(|| default_home(env, home).to_string_lossy().into_owned());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
@@ -596,11 +596,11 @@ mod tests {
 
     #[test]
     fn loads_defaults_validates_agent_command_and_imports_ghost_config() {
-        let dir = std::env::temp_dir().join(format!("foryou-config-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-config-{}", crate::random::uuid()));
         let env = Env::new();
         let cfg = load_config(&Overrides::default(), &env, &dir).unwrap();
         assert_eq!(cfg.port, DEFAULT_PORT);
-        assert_eq!(cfg.home, dir.join(".local/share/foryou"));
+        assert_eq!(cfg.home, dir.join(".local/share/for-you"));
 
         std::fs::create_dir_all(dir.join(".config/ghost")).unwrap();
         std::fs::write(

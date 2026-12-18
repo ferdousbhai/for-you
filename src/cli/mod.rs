@@ -1,4 +1,4 @@
-//! The `foryou` CLI: direct verbs for For you triage, decision classification, setup, and agent integration.
+//! The `for-you` CLI: direct verbs for For you triage, decision classification, setup, and agent integration.
 mod args;
 mod common;
 mod decide;
@@ -26,12 +26,12 @@ const EXIT_CODES: &[(i32, &str)] = &[
     (EXIT_SUCCESS, "Success."),
     (EXIT_FAILURE, "General failure."),
     (EXIT_USAGE, "Invalid command or flags."),
-    (EXIT_UNREACHABLE, "Cannot reach foryoud."),
+    (EXIT_UNREACHABLE, "Cannot reach for-youd."),
     (EXIT_UNAUTHORIZED, "Unauthorized (invalid or missing API token)."),
     (EXIT_NOT_FOUND, "Requested item or resource not found."),
 ];
 
-const EMBEDDED_SKILL: &str = include_str!("../../skills/foryou/SKILL.md");
+const EMBEDDED_SKILL: &str = include_str!("../../skills/for-you/SKILL.md");
 
 pub struct Stdin<'a> {
     pub reader: &'a mut dyn BufRead,
@@ -159,7 +159,7 @@ fn commands() -> Vec<Command> {
             "list",
             "list [--refresh] [--json] [-q]",
             "List curated For you items (default when called with no verb).",
-            "foryou --refresh",
+            "for-you --refresh",
             fy_bool,
             fy_val,
             for_you::list_command,
@@ -168,7 +168,7 @@ fn commands() -> Vec<Command> {
             "add",
             "add <title> [--source <name>] [--from <who>] [--snippet <text>] [--url <https://...>] [--kind <kind>] [--id <id>]",
             "Post an item into For you.",
-            "foryou add \"CI green\" --source ci",
+            "for-you add \"CI green\" --source ci",
             fy_bool,
             fy_val,
             for_you::add_command,
@@ -177,7 +177,7 @@ fn commands() -> Vec<Command> {
             "open",
             "open <id>",
             "Open a For you item in its local app, browser, or editor.",
-            "foryou open reminder:Work:1234",
+            "for-you open reminder:Work:1234",
             fy_bool,
             fy_val,
             for_you::open_command,
@@ -186,7 +186,7 @@ fn commands() -> Vec<Command> {
             "done",
             "done <id> [--undo] [--json] [-q]",
             "Mark a For you item handled (ticks Reminders or clears by fingerprint).",
-            "foryou done reminder:Work:1234",
+            "for-you done reminder:Work:1234",
             fy_bool,
             fy_val,
             for_you::done_command,
@@ -195,7 +195,7 @@ fn commands() -> Vec<Command> {
             "act",
             "act <id> <archive|spam|trash|block> [--json] [-q]",
             "Execute a configured source action on an item.",
-            "foryou act source:mail:42 archive",
+            "for-you act source:mail:42 archive",
             fy_bool,
             fy_val,
             for_you::act_command,
@@ -204,17 +204,17 @@ fn commands() -> Vec<Command> {
             "undo",
             "undo <action-id> [--json] [-q]",
             "Undo a logged action and protect the sender on source actions.",
-            "foryou undo act-12345678",
+            "for-you undo act-12345678",
             fy_bool,
             fy_val,
             for_you::undo_command,
         ),
-        command("log", "log [--json] [-q]", "Show the recent reversible action ledger.", "foryou log", fy_bool, fy_val, for_you::log_command),
+        command("log", "log [--json] [-q]", "Show the recent reversible action ledger.", "for-you log", fy_bool, fy_val, for_you::log_command),
         command(
             "dismiss",
             "dismiss <id> [--undo] [--json] [-q]",
             "Hide an item until its content changes.",
-            "foryou dismiss source:mail:42",
+            "for-you dismiss source:mail:42",
             fy_bool,
             fy_val,
             for_you::dismiss_command,
@@ -223,17 +223,17 @@ fn commands() -> Vec<Command> {
             "snooze",
             "snooze <id> [--hours <n>] [--undo] [--json] [-q]",
             "Snooze an item for 1–720 hours (default 24).",
-            "foryou snooze source:mail:42 --hours 48",
+            "for-you snooze source:mail:42 --hours 48",
             fy_bool,
             fy_val,
             for_you::snooze_command,
         ),
-        command("inbox", "inbox [--json] [-q]", "List raw waiting event-watcher arrivals.", "foryou inbox", none, none, inbox_command),
+        command("inbox", "inbox [--json] [-q]", "List raw waiting event-watcher arrivals.", "for-you inbox", none, none, inbox_command),
         command(
             "context",
             "context <prompt...> [--mark-reviewed] [--json] [-q]",
             "Return curated <for-you> or <inbox> context for an agent turn.",
-            "foryou context \"What is urgent today?\"",
+            "for-you context \"What is urgent today?\"",
             &["mark-reviewed"],
             none,
             context_command,
@@ -242,7 +242,7 @@ fn commands() -> Vec<Command> {
             "wake",
             "wake [--source <name>] [--app <app>] [--subcommand <sub>] [--json] [-q]",
             "Wake matching snapshot pollers immediately.",
-            "foryou wake --app cloudmail --subcommand archive",
+            "for-you wake --app cloudmail --subcommand archive",
             none,
             &["source", "app", "subcommand"],
             wake_command,
@@ -251,7 +251,7 @@ fn commands() -> Vec<Command> {
             "decide",
             "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--teacher-model <m>] [--export <file.jsonl>] [--overrides-only] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
             "Classify items with the decision model, inspect/switch models, or audit & export overrides/teacher labels for retraining.",
-            "foryou decide audit --teacher --export overrides.jsonl",
+            "for-you decide audit --teacher --export overrides.jsonl",
             &["batch", "bool", "teacher", "clear", "redact", "overrides-only"],
             &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source", "export"],
             decide::decide_command,
@@ -260,7 +260,7 @@ fn commands() -> Vec<Command> {
             "setup",
             "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--update-decision] [--remove-decision] [--yes] [--json] [-q]",
             "Guided or one-command setup for the decision model (local 0.8B via omarchy-local-ai or cloud Gemini Decision 2), optional app CLIs, and local reminders.",
-            "foryou setup --apps whatsapp,icloud,github --decision local --yes",
+            "for-you setup --apps whatsapp,icloud,github --decision local --yes",
             &[
                 "status",
                 "plan",
@@ -280,8 +280,8 @@ fn commands() -> Vec<Command> {
         command(
             "skill",
             "skill [install] [--json] [-q]",
-            "Install the agent skill to ~/.agents/skills/foryou/SKILL.md.",
-            "foryou skill install",
+            "Install the agent skill to ~/.agents/skills/for-you/SKILL.md.",
+            "for-you skill install",
             none,
             none,
             skill_command,
@@ -289,13 +289,13 @@ fn commands() -> Vec<Command> {
         command(
             "status",
             "status [--json] [-q]",
-            "Check foryoud health, active decision model, and waiting counts.",
-            "foryou status --json",
+            "Check for-youd health, active decision model, and waiting counts.",
+            "for-you status --json",
             none,
             none,
             status_command,
         ),
-        command("help", "help [command|exit-codes]", "Show command help or exit codes.", "foryou help decide", none, none, help_command),
+        command("help", "help [command|exit-codes]", "Show command help or exit codes.", "for-you help decide", none, none, help_command),
     ]
 }
 
@@ -307,7 +307,7 @@ fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
     ctx.emit(&body, || {
         if items.is_empty() {
             let human = if watching.is_empty() {
-                "Nothing waiting in inbox (no event watchers configured; run `foryou setup`).\n".to_string()
+                "Nothing waiting in inbox (no event watchers configured; run `for-you setup`).\n".to_string()
             } else {
                 "Nothing waiting in inbox.\n".to_string()
             };
@@ -355,17 +355,17 @@ fn wake_command(ctx: &mut Context) -> Result<i32, CliError> {
 fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
     match ctx.parsed.positionals.first().map(String::as_str) {
         None | Some("install") => {
-            let dest = ctx.runtime.home.join(".agents").join("skills").join("foryou").join("SKILL.md");
+            let dest = ctx.runtime.home.join(".agents").join("skills").join("for-you").join("SKILL.md");
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| CliError::failure(format!("Cannot create {}: {e}", parent.display())))?;
             }
             crate::private_file::write_text_atomic(&dest, EMBEDDED_SKILL)
                 .map_err(|e| CliError::failure(format!("Cannot write {}: {e}", dest.display())))?;
             let body = json!({ "ok": true, "path": dest.display().to_string() });
-            ctx.emit(&body, || Rendered::Secondary(format!("Installed foryou skill to {}.\n", dest.display())));
+            ctx.emit(&body, || Rendered::Secondary(format!("Installed for-you skill to {}.\n", dest.display())));
             Ok(EXIT_SUCCESS)
         }
-        Some(other) => Err(CliError::usage(format!("foryou skill does not know \"{other}\"; use `foryou skill install`."))),
+        Some(other) => Err(CliError::usage(format!("for-you skill does not know \"{other}\"; use `for-you skill install`."))),
     }
 }
 
@@ -383,7 +383,7 @@ fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         "none".to_string()
     };
     ctx.emit(&body, || Rendered::Both {
-        human: format!("foryoud {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox}\n"),
+        human: format!("for-youd {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox}\n"),
         quiet: format!("{fy}\n"),
     });
     Ok(EXIT_SUCCESS)
@@ -416,14 +416,14 @@ pub fn main(args: &[String], runtime: &mut Runtime<'_>) -> i32 {
         return EXIT_SUCCESS;
     }
 
-    // Default to `list` when called with no args or only flags (e.g. `foryou`, `foryou --refresh`, `foryou --json`).
+    // Default to `list` when called with no args or only flags (e.g. `for-you`, `for-you --refresh`, `for-you --json`).
     let (cmd, rest) = match first {
         None => (&cmds[0], args),
         Some(word) if word.starts_with('-') => (&cmds[0], args),
         Some(word) => match cmds.iter().find(|c| c.doc.verb == word) {
             Some(found) => (found, &args[1..]),
             None => {
-                let _ = writeln!(runtime.stderr, "Unknown command '{word}'. Run `foryou help` for commands.");
+                let _ = writeln!(runtime.stderr, "Unknown command '{word}'. Run `for-you help` for commands.");
                 return EXIT_USAGE;
             }
         },
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn skill_install_writes_skill_markdown_into_owner_home() {
-        let dir = std::env::temp_dir().join(format!("foryou-skill-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-skill-{}", crate::random::uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let env = Env::new();
         let mut stdin = std::io::empty();
@@ -495,17 +495,17 @@ mod tests {
         };
         let code = main(&["skill".into(), "install".into()], &mut runtime);
         assert_eq!(code, EXIT_SUCCESS, "stderr: {}", String::from_utf8_lossy(&stderr));
-        let skill_file = dir.join(".agents/skills/foryou/SKILL.md");
+        let skill_file = dir.join(".agents/skills/for-you/SKILL.md");
         let body = std::fs::read_to_string(&skill_file).unwrap();
-        assert!(body.contains("name: foryou"));
+        assert!(body.contains("name: for-you"));
         assert!(body.contains("google/gemini-decision-2"));
-        assert!(body.contains("foryou decide"));
+        assert!(body.contains("for-you decide"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn setup_status_plan_and_reminders_toggle_work_for_agents_with_gemini_decision_2() {
-        let dir = std::env::temp_dir().join(format!("foryou-setup-cli-{}", crate::random::uuid()));
+        let dir = std::env::temp_dir().join(format!("for-you-setup-cli-{}", crate::random::uuid()));
         std::fs::create_dir_all(dir.join("Documents/Reminders")).unwrap();
         std::fs::create_dir_all(dir.join("empty-bin")).unwrap();
         let env = Env::from([
@@ -516,7 +516,7 @@ mod tests {
             ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
             ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
             ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
-            ("FORYOUD_PORT".into(), "1".into()),
+            ("FOR_YOU_PORT".into(), "1".into()),
         ]);
 
         let run_cli = |args: &[&str]| -> (i32, Value, String) {

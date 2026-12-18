@@ -1,4 +1,4 @@
-//! `foryoud`: always-on local attention + decision triage daemon.
+//! `for-youd`: always-on local attention + decision triage daemon.
 use crate::config::{DaemonConfig, Overrides, load_config};
 use crate::env::Env;
 use crate::host::{ForYouHost, ForYouHostOptions};
@@ -10,22 +10,22 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-pub const USAGE: &str = "foryoud — local-first decision-model triage daemon
+pub const USAGE: &str = "for-youd — local-first decision-model triage daemon
 
 Usage:
-  foryoud [options]
-  foryoud api-token [--quiet]
+  for-youd [options]
+  for-youd api-token [--quiet]
 
 Options:
   -p, --port <port>        TCP port to bind on 127.0.0.1 (default 7719)
-      --home <dir>         Data directory (default ~/.local/share/foryou)
-      --config <file>      Config file (default ~/.config/foryou/config.json)
+      --home <dir>         Data directory (default ~/.local/share/for-you)
+      --config <file>      Config file (default ~/.config/for-you/config.json)
       --log-level <level>  info | warn | error (default info)
   -h, --help               Show this message
   -v, --version            Show the version
 
 Environment:
-  FORYOUD_PORT, FORYOU_HOME, FORYOUD_CONFIG, FORYOUD_API_TOKEN_FILE,
+  FOR_YOU_PORT, FOR_YOU_HOME, FOR_YOU_CONFIG, FOR_YOU_API_TOKEN_FILE,
   XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, XDG_RUNTIME_DIR,
   XDG_DOCUMENTS_DIR
 ";
@@ -68,9 +68,9 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 }
 
 fn daemon_env(config: &DaemonConfig, mut env: Env) -> Env {
-    env.insert("FORYOUD_PORT".into(), config.port.to_string());
-    env.insert("FORYOUD_CONFIG".into(), config.config_path.to_string_lossy().into_owned());
-    env.insert("FORYOU_HOME".into(), config.home.to_string_lossy().into_owned());
+    env.insert("FOR_YOU_PORT".into(), config.port.to_string());
+    env.insert("FOR_YOU_CONFIG".into(), config.config_path.to_string_lossy().into_owned());
+    env.insert("FOR_YOU_HOME".into(), config.home.to_string_lossy().into_owned());
     env
 }
 

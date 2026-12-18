@@ -1,4 +1,4 @@
-//! Local-first decision-model triage hub (`foryoud` + `foryou` CLI).
+//! Local-first decision-model triage hub (`for-youd` + `for-you` CLI).
 pub mod abort;
 pub mod cli;
 pub mod client;

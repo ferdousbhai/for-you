@@ -1,4 +1,4 @@
-//! Static checks for the `ferdousbhai.foryou` Omarchy bar plugin (`plugin/`).
+//! Static checks for the `ferdousbhai.for-you` Omarchy bar plugin (`plugin/`).
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -12,7 +12,7 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     let dir = plugin_dir();
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["schemaVersion"], 1);
-    assert_eq!(manifest["id"], "ferdousbhai.foryou");
+    assert_eq!(manifest["id"], "ferdousbhai.for-you");
     assert_eq!(manifest["entryPoints"]["barWidget"], "Widget.qml");
 
     let en: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("i18n/en.json")).unwrap()).unwrap();

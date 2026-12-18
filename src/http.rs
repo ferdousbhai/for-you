@@ -1,31 +1,158 @@
-//! HTTP/1.1, both ways, and nothing more than Ghost uses: the daemon's
-//! loopback server (one request per connection, answered and closed, so an
-//! event stream simply ends when the connection does) and the client the CLI
-//! uses for the daemon. Tailscale Serve is
-//! the only thing that ever fronts the server, and it speaks to it the same
-//! way; the client reaches a ghost on another machine through that Serve
-//! address, over TLS (`curl`: the system's libcurl and its trust store).
+//! HTTP/1.1, both ways, for `foryoud` and `foryou`: the daemon's
+//! loopback server (persistent keep-alive for request/response exchanges with
+//! idle timeout and connection cap; event streams still end when the connection
+//! closes) and pooled keep-alive client over plain TCP and TLS (`curl`: the
+//! system's libcurl and its trust store).
 use crate::abort::{Abort, AbortGuard};
 use crate::error::GhostError;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::io::AsRawFd;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 const MAX_SERVER_CONNECTIONS: usize = 128;
+const KEEP_ALIVE_BUSY_THRESHOLD: usize = (MAX_SERVER_CONNECTIONS * 3) / 4;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_KEEP_ALIVE_REQUESTS: usize = 1000;
+const POOL_IDLE_TTL: Duration = Duration::from_secs(45);
+const POOL_MAX_IDLE: usize = 16;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 #[cfg(test)]
 const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 #[cfg(test)]
 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Non-blocking Linux `eventfd` used to wake blocking `poll()` loops immediately without polling timers.
+struct WakeFd(OwnedFd);
+
+impl WakeFd {
+    fn new() -> io::Result<Self> {
+        // SAFETY: `eventfd` returns a fresh file descriptor or -1 on error.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` is a valid owned file descriptor just returned by `eventfd`.
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(raw) }))
+    }
+
+    fn wake(&self) {
+        let one: u64 = 1;
+        // SAFETY: `self.0` is an open eventfd and `one` points to 8 readable bytes.
+        let _ = unsafe { libc::write(self.0.as_raw_fd(), (&raw const one).cast(), size_of::<u64>()) };
+    }
+
+    fn as_raw_fd(&self) -> libc::c_int {
+        self.0.as_raw_fd()
+    }
+}
+
+/// Enable OS TCP keepalive probes when read timeouts are disabled so dead peers are still detected.
+fn enable_tcp_keepalive(socket: &TcpStream) {
+    let fd = socket.as_raw_fd();
+    let one: libc::c_int = 1;
+    let idle: libc::c_int = 30;
+    let interval: libc::c_int = 10;
+    let count: libc::c_int = 3;
+    let len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is a valid open socket owned by `socket` and each optval points to a `c_int`.
+    unsafe {
+        let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const one).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, (&raw const idle).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (&raw const interval).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, (&raw const count).cast(), len);
+    }
+}
+
+/// Parse an HTTP `Retry-After` header (delta-seconds or RFC 9110 IMF-fixdate), capped at `MAX_RETRY_AFTER`.
+pub(crate) fn parse_retry_after(headers: &[(String, String)]) -> Option<Duration> {
+    let raw = headers.iter().find(|(k, _)| k == "retry-after").map(|(_, v)| v.trim()).filter(|v| !v.is_empty())?;
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    let target = parse_http_date(raw)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(Duration::from_secs(target.saturating_sub(now)).min(MAX_RETRY_AFTER))
+}
+
+/// Compute a jittered retry delay respecting `retry_after` when present and bounded by `cap`.
+pub(crate) fn retry_delay(base: Duration, retry_after: Option<Duration>, cap: Duration) -> Duration {
+    let rand = u64::from_le_bytes(crate::random::bytes::<8>());
+    if let Some(after) = retry_after {
+        if after.is_zero() {
+            return Duration::ZERO;
+        }
+        let floor = after.min(cap);
+        let jitter = Duration::from_millis(rand % 251);
+        return floor.saturating_add(jitter).min(cap);
+    }
+    let base_ms = u64::try_from(base.min(cap).as_millis()).unwrap_or(u64::MAX);
+    if base_ms <= 1 {
+        return Duration::from_millis(base_ms);
+    }
+    let half = base_ms / 2;
+    let span = (base_ms - half).max(1);
+    Duration::from_millis(half + (rand % (span + 1))).min(cap)
+}
+
+/// Parse IMF-fixdate (`Wed, 21 Oct 2015 07:28:00 GMT`) into Unix seconds.
+fn parse_http_date(raw: &str) -> Option<u64> {
+    let (_, rest) = raw.split_once(',')?;
+    let mut parts = rest.split_whitespace();
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month: u32 = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let tz = parts.next()?;
+    if tz != "GMT" || parts.next().is_some() || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    let mut hms = time.split(':');
+    let hour: u64 = hms.next()?.parse().ok()?;
+    let minute: u64 = hms.next()?.parse().ok()?;
+    let second: u64 = hms.next()?.parse().ok()?;
+    if hms.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    Some((days as u64) * 86_400 + hour * 3600 + minute * 60 + second.min(59))
+}
+
+fn connection_header_has(headers: &[(String, String)], token: &str) -> bool {
+    headers.iter().filter(|(k, _)| k == "connection").flat_map(|(_, v)| v.split(',')).any(|part| part.trim().eq_ignore_ascii_case(token))
+}
 
 fn bad(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
@@ -70,6 +197,9 @@ impl Connection {
     }
 
     fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        if timeout.is_none() {
+            enable_tcp_keepalive(self.socket());
+        }
         match self {
             Self::Plain(socket) => socket.set_read_timeout(timeout),
             Self::Tls(stream) => {
@@ -134,12 +264,17 @@ fn read_line_bounded<R: Read>(reader: &mut BufReader<R>, out: &mut Vec<u8>, max:
 }
 
 /// Bytes up to and including the blank line that ends a head.
+/// Returns `UnexpectedEof` only when zero bytes were received (clean idle close before a response/request);
+/// a disconnect mid-head returns `InvalidData` so callers never retry a half-answered request.
 fn read_head(reader: &mut BufReader<Connection>) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     loop {
         let before = head.len();
         if read_line_bounded(reader, &mut head, MAX_HEAD_BYTES, "head too large")? == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed before a full head"));
+            if before == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed before a full head"));
+            }
+            return Err(bad("connection closed mid-head"));
         }
         let line = &head[before..];
         if line == b"\r\n" || line == b"\n" {
@@ -271,6 +406,14 @@ pub(crate) fn percent_decode(text: &str) -> Option<String> {
 
 // ── Server ──────────────────────────────────────────────────────────────
 
+/// Shared keep-alive handoff between one `Request`, its `Responder`, and the connection loop.
+struct ConnSlot {
+    allow_keep_alive: bool,
+    body_done: AtomicBool,
+    keep_alive_sent: AtomicBool,
+    reader: Mutex<Option<BufReader<Connection>>>,
+}
+
 pub struct Request {
     pub(crate) method: String,
     /// The path as sent, without its query.
@@ -280,6 +423,7 @@ pub struct Request {
     #[allow(dead_code)]
     pub(crate) peer: SocketAddr,
     body: Option<Body>,
+    conn: Arc<ConnSlot>,
 }
 
 impl Request {
@@ -322,6 +466,10 @@ impl Request {
         if bytes.len() > max {
             return Err(too_large());
         }
+        if matches!(body.framing, Framing::Length(0) | Framing::Chunked { done: true, .. }) {
+            *self.conn.reader.lock().unwrap() = Some(body.reader);
+            self.conn.body_done.store(true, Ordering::Release);
+        }
         Ok(bytes)
     }
 }
@@ -331,11 +479,13 @@ pub struct Responder {
     stream: TcpStream,
     headers: Vec<(String, String)>,
     done: Arc<AtomicBool>,
+    wake: Mutex<Option<Arc<WakeFd>>>,
+    conn: Arc<ConnSlot>,
 }
 
 impl Drop for Responder {
     fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
+        self.finish_watch();
     }
 }
 
@@ -361,13 +511,20 @@ fn reason(status: u16) -> &'static str {
 }
 
 impl Responder {
+    fn finish_watch(&self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(wake) = self.wake.lock().unwrap().as_ref() {
+            wake.wake();
+        }
+    }
+
     /// A header every answer to this request carries (CORS, `WWW-Authenticate`).
     pub(crate) fn set_header(&mut self, name: &str, value: &str) {
         self.headers.push((name.to_string(), value.to_string()));
     }
 
-    fn head(&self, status: u16, headers: &[(&str, &str)]) -> String {
-        let mut head = format!("HTTP/1.1 {status} {}\r\nconnection: close\r\n", reason(status));
+    fn head(&self, status: u16, connection: &str, headers: &[(&str, &str)]) -> String {
+        let mut head = format!("HTTP/1.1 {status} {}\r\nconnection: {connection}\r\n", reason(status));
         for (name, value) in self.headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).chain(headers.iter().copied()) {
             if !has_crlf_or_nul(name) && !has_crlf_or_nul(value) {
                 let _ = write!(head, "{name}: {value}\r\n");
@@ -379,13 +536,18 @@ impl Responder {
 
     /// A whole response. A peer that has gone away is not an error worth a caller's time.
     pub fn bytes(mut self, status: u16, headers: &[(&str, &str)], body: &[u8]) {
-        self.done.store(true, Ordering::Release);
+        self.finish_watch();
+        let keep_alive = self.conn.allow_keep_alive && self.conn.body_done.load(Ordering::Acquire) && status != 413;
+        let connection = if keep_alive { "keep-alive" } else { "close" };
         let length = body.len().to_string();
         let mut all = headers.to_vec();
         all.push(("content-length", &length));
-        let head = self.head(status, &all);
-        let _ = write_both(&mut self.stream, head.as_bytes(), body);
-        let _ = self.stream.shutdown(Shutdown::Write);
+        let head = self.head(status, connection, &all);
+        if write_both(&mut self.stream, head.as_bytes(), body).is_ok() && keep_alive {
+            self.conn.keep_alive_sent.store(true, Ordering::Release);
+        } else {
+            let _ = self.stream.shutdown(Shutdown::Write);
+        }
     }
 
     pub(crate) fn json(self, status: u16, body: &Value) {
@@ -405,9 +567,10 @@ impl Responder {
 
     /// Start an event stream; it ends when the returned writer is dropped.
     pub fn event_stream(mut self) -> io::Result<EventStream> {
-        self.done.store(true, Ordering::Release);
+        self.finish_watch();
         let head = self.head(
             200,
+            "close",
             &[
                 ("content-type", "text/event-stream; charset=utf-8"),
                 ("cache-control", "no-store"),
@@ -420,20 +583,42 @@ impl Responder {
     }
 
     /// A signal that fires when the peer closes its end before the answer: a
-    /// request whose work is only for that caller stops with it. Stops watching
-    /// as soon as this `Responder` answers or drops so the watcher thread and
-    /// socket descriptor never leak.
+    /// request whose work is only for that caller stops with it. Blocks in
+    /// `poll` with zero timer wakeups and exits immediately via `eventfd` as
+    /// soon as this `Responder` answers or drops.
     pub(crate) fn peer_gone(&self) -> io::Result<Abort> {
         let abort = Abort::new();
+        if self.done.load(Ordering::Acquire) {
+            return Ok(abort);
+        }
+        let wake = {
+            let mut slot = self.wake.lock().unwrap();
+            match slot.as_ref() {
+                Some(existing) => existing.clone(),
+                None => {
+                    let created = Arc::new(WakeFd::new()?);
+                    *slot = Some(created.clone());
+                    created
+                }
+            }
+        };
+        if self.done.load(Ordering::Acquire) {
+            wake.wake();
+            return Ok(abort);
+        }
         let signal = abort.clone();
         let stream = self.stream.try_clone()?;
         let done = self.done.clone();
         std::thread::Builder::new().spawn(move || {
-            let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+            let mut pfds = [
+                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+                libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
             while !done.load(Ordering::Acquire) {
-                pfd.revents = 0;
-                // SAFETY: `pfd.fd` is owned by `stream` for the duration of this loop.
-                let ready = unsafe { libc::poll(&raw mut pfd, 1, 100) };
+                pfds[0].revents = 0;
+                pfds[1].revents = 0;
+                // SAFETY: both descriptors are owned by `stream` and `wake` for the duration of this loop.
+                let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
                 if ready < 0 {
                     if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                         continue;
@@ -441,14 +626,14 @@ impl Responder {
                     signal.abort();
                     break;
                 }
-                if ready == 0 {
-                    continue;
+                if pfds[1].revents != 0 || done.load(Ordering::Acquire) {
+                    break;
                 }
-                if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
                     signal.abort();
                     break;
                 }
-                if pfd.revents & libc::POLLIN != 0 {
+                if pfds[0].revents & libc::POLLIN != 0 {
                     let mut byte = [0u8; 1];
                     // SAFETY: peeking one byte without consuming or mutating socket timeouts.
                     let n = unsafe { libc::recv(stream.as_raw_fd(), byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
@@ -527,43 +712,127 @@ fn parse_query(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn accept(stream: TcpStream, peer: SocketAddr) -> io::Result<(Request, Responder)> {
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    stream.set_nodelay(true)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(Connection::Plain(stream));
+/// Wait for the next request on an idle keep-alive socket, waking immediately on server shutdown or peer EOF.
+fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped: &Abort, idle_timeout: Duration) -> bool {
+    if !reader.buffer().is_empty() {
+        return !stopped.is_aborted();
+    }
+    let fd = reader.get_ref().socket().as_raw_fd();
+    let deadline = Instant::now() + idle_timeout;
+    let mut pfds = [
+        libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+        libc::pollfd { fd: stop_wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        if stopped.is_aborted() {
+            return false;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return false;
+        };
+        let timeout_ms = libc::c_int::try_from(remaining.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        pfds[0].revents = 0;
+        pfds[1].revents = 0;
+        // SAFETY: both descriptors are live for the duration of this call.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if ready == 0 || pfds[1].revents != 0 || stopped.is_aborted() {
+            return false;
+        }
+        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return false;
+        }
+        if pfds[0].revents & (libc::POLLIN | libc::POLLRDHUP) != 0 {
+            let mut byte = [0u8; 1];
+            // SAFETY: peeking one byte without consuming it to distinguish a new request from clean EOF.
+            let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+            if n > 0 {
+                return true;
+            }
+            if n == 0 {
+                return false;
+            }
+            let err = io::Error::last_os_error().kind();
+            if err != io::ErrorKind::WouldBlock && err != io::ErrorKind::Interrupted {
+                return false;
+            }
+        }
+    }
+}
+
+fn accept_next(
+    mut reader: BufReader<Connection>,
+    peer: SocketAddr,
+    server_allows_keep_alive: bool,
+) -> io::Result<(Request, Responder, Arc<ConnSlot>)> {
+    reader.get_ref().set_read_timeout(Some(IO_TIMEOUT))?;
+    let mut writer = reader.get_ref().socket().try_clone()?;
     let head = read_head(&mut reader)?;
     let mut slots = [httparse::EMPTY_HEADER; 96];
     let mut parsed = httparse::Request::new(&mut slots);
     if !parsed.parse(&head).map_err(|_| bad("malformed request"))?.is_complete() {
         return Err(bad("incomplete request"));
     }
+    let version = parsed.version.unwrap_or(1);
     let method = parsed.method.unwrap_or("GET").to_string();
     let target = parsed.path.unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let headers = lowercase_headers(parsed.headers);
+    let client_keep_alive = if version == 0 { connection_header_has(&headers, "keep-alive") } else { !connection_header_has(&headers, "close") };
+    let allow_keep_alive = server_allows_keep_alive && client_keep_alive;
     let framing = framing(&headers, Framing::Length(0))?;
     if headers.iter().any(|(key, value)| key == "expect" && value.eq_ignore_ascii_case("100-continue")) {
         writer.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
-    let request = Request { method, path: path.to_string(), query: parse_query(query), headers, peer, body: Some(Body { reader, framing }) };
-    Ok((request, Responder { stream: writer, headers: Vec::new(), done: Arc::new(AtomicBool::new(false)) }))
+    let (body, conn) = if matches!(framing, Framing::Length(0)) {
+        (
+            None,
+            Arc::new(ConnSlot {
+                allow_keep_alive,
+                body_done: AtomicBool::new(true),
+                keep_alive_sent: AtomicBool::new(false),
+                reader: Mutex::new(Some(reader)),
+            }),
+        )
+    } else {
+        (
+            Some(Body { reader, framing }),
+            Arc::new(ConnSlot {
+                allow_keep_alive,
+                body_done: AtomicBool::new(false),
+                keep_alive_sent: AtomicBool::new(false),
+                reader: Mutex::new(None),
+            }),
+        )
+    };
+    let request = Request { method, path: path.to_string(), query: parse_query(query), headers, peer, body, conn: conn.clone() };
+    let responder =
+        Responder { stream: writer, headers: Vec::new(), done: Arc::new(AtomicBool::new(false)), wake: Mutex::new(None), conn: conn.clone() };
+    Ok((request, responder, conn))
 }
 
 /// A listening server; dropping the handle does not stop it, `close` does.
 pub struct Server {
     pub(crate) address: SocketAddr,
     stop: Abort,
+    stop_wake: Arc<WakeFd>,
 }
 
 impl Server {
-    /// Bind and serve: every request runs `handle` on its own thread, bounded at `MAX_SERVER_CONNECTIONS`.
+    /// Bind and serve: each connection runs on its own thread (bounded at `MAX_SERVER_CONNECTIONS`)
+    /// and reuses persistent HTTP/1.1 keep-alive connections up to `KEEP_ALIVE_IDLE_TIMEOUT`.
     pub fn start(address: SocketAddr, handle: impl Fn(Request, Responder) + Send + Sync + 'static) -> io::Result<Server> {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         let stop = Abort::new();
         let stopped = stop.clone();
+        let stop_wake = Arc::new(WakeFd::new()?);
+        let stop_wake_srv = stop_wake.clone();
         let handle = Arc::new(handle);
         let active = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
@@ -585,23 +854,48 @@ impl Server {
                     continue;
                 }
                 let handle = handle.clone();
+                let active_count = active.clone();
                 let active_guard = ActiveGuard(active.clone());
+                let stopped = stopped.clone();
+                let stop_wake = stop_wake_srv.clone();
                 let _ = std::thread::Builder::new().spawn(move || {
                     let _guard = active_guard;
-                    // A malformed request is answered with silence: nothing a
-                    // request carries may take the daemon down.
-                    if let Ok((request, responder)) = accept(stream, peer) {
+                    if stream.set_nodelay(true).is_err() || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+                        return;
+                    }
+                    let mut reader = BufReader::new(Connection::Plain(stream));
+                    for served in 0..MAX_KEEP_ALIVE_REQUESTS {
+                        if served > 0 && !wait_next_request(&reader, &stop_wake, &stopped, KEEP_ALIVE_IDLE_TIMEOUT) {
+                            break;
+                        }
+                        if stopped.is_aborted() {
+                            break;
+                        }
+                        let allow_ka = served + 1 < MAX_KEEP_ALIVE_REQUESTS && active_count.load(Ordering::Relaxed) < KEEP_ALIVE_BUSY_THRESHOLD;
+                        // A malformed request is answered with silence: nothing a
+                        // request carries may take the daemon down.
+                        let Ok((request, responder, slot)) = accept_next(reader, peer, allow_ka) else {
+                            break;
+                        };
                         handle(request, responder);
+                        if !slot.keep_alive_sent.load(Ordering::Acquire) || stopped.is_aborted() {
+                            break;
+                        }
+                        let Some(next_reader) = slot.reader.lock().unwrap().take() else {
+                            break;
+                        };
+                        reader = next_reader;
                     }
                 });
             }
         });
-        Ok(Server { address, stop })
+        Ok(Server { address, stop, stop_wake })
     }
 
-    /// Stop accepting. Requests already running finish on their own.
+    /// Stop accepting and wake all idle keep-alive connections. Requests already running finish on their own.
     pub(crate) fn close(&self) {
         self.stop.abort();
+        self.stop_wake.wake();
         // Wake the accept loop so it sees the flag.
         let _ = TcpStream::connect_timeout(&self.address, Duration::from_secs(1));
     }
@@ -761,6 +1055,45 @@ fn send_over(request: ClientRequest<'_>, authority: Option<&Path>) -> io::Result
     })
 }
 
+/// Check whether an idle pooled connection is still open before writing onto it.
+fn pooled_conn_alive(reader: &BufReader<Connection>) -> bool {
+    if !reader.buffer().is_empty() {
+        return false;
+    }
+    let fd = reader.get_ref().socket().as_raw_fd();
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+    // SAFETY: `fd` is owned by `reader` for the duration of this non-blocking check.
+    let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if ready == 0 {
+        return true;
+    }
+    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+        return false;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut byte = [0u8; 1];
+        // SAFETY: non-blocking peek of one byte.
+        let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        if n == 0 {
+            return false;
+        }
+        if n > 0 {
+            return matches!(reader.get_ref(), Connection::Tls(_));
+        }
+        return io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
+    }
+    true
+}
+
+fn is_stale_reuse_error(err: &io::Error) -> bool {
+    matches!(err.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted)
+}
+
+/// Lowercased HTTP header name/value pairs.
+pub(crate) type Headers = Vec<(String, String)>;
+/// Completed HTTP status, headers, and UTF-8 body text.
+pub(crate) type TextResponse = (u16, Headers, String);
+
 /// A reusable HTTP/1.1 keep-alive connection to one `(host, port, tls)` peer.
 /// Reuses the underlying TCP/TLS socket across sequential requests (eliminating
 /// per-item TLS handshakes in decision batches) and reconnects once if a pooled
@@ -785,12 +1118,20 @@ impl KeepAlive {
         self.conn.is_some()
     }
 
+    fn is_alive(&self) -> bool {
+        self.conn.as_ref().is_some_and(pooled_conn_alive)
+    }
+
     fn open(&self, timeout: Option<Duration>, abort: Option<&Abort>) -> io::Result<BufReader<Connection>> {
         let stream = if self.tls {
             Connection::Tls(crate::curl::connect(&self.host, self.port, timeout, abort, None)?)
         } else {
-            let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
-            let socket = connect(&addresses, timeout)?;
+            let socket = if let Ok(ip) = self.host.parse::<IpAddr>() {
+                connect(&[SocketAddr::new(ip, self.port)], timeout)?
+            } else {
+                let addresses: Vec<SocketAddr> = (self.host.as_str(), self.port).to_socket_addrs()?.collect();
+                connect(&addresses, timeout)?
+            };
             socket.set_nodelay(true)?;
             socket.set_read_timeout(timeout)?;
             socket.set_write_timeout(timeout)?;
@@ -800,7 +1141,7 @@ impl KeepAlive {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_text(
+    pub(crate) fn send_text_with_headers(
         &mut self,
         method: &str,
         target: &str,
@@ -809,7 +1150,7 @@ impl KeepAlive {
         timeout: Option<Duration>,
         abort: Option<&Abort>,
         max_bytes: u64,
-    ) -> io::Result<(u16, String)> {
+    ) -> io::Result<TextResponse> {
         validate_outgoing(method, target, &self.host_header, headers)?;
         let mut head = format!("{method} {target} HTTP/1.1\r\nhost: {}\r\nconnection: keep-alive\r\n", self.host_header);
         for (name, value) in headers {
@@ -822,8 +1163,12 @@ impl KeepAlive {
 
         let mut attempt = 0;
         loop {
-            let reused = self.conn.is_some();
             let mut reader = match self.conn.take() {
+                Some(existing) if pooled_conn_alive(&existing) => Some(existing),
+                _ => None,
+            };
+            let reused = reader.is_some();
+            let mut reader = match reader.take() {
                 Some(existing) => existing,
                 None => self.open(timeout, abort)?,
             };
@@ -854,12 +1199,7 @@ impl KeepAlive {
             };
             let head_bytes = match write_res.and_then(|()| read_head(&mut reader)) {
                 Ok(bytes) => bytes,
-                Err(err)
-                    if reused
-                        && attempt == 0
-                        && !abort.is_some_and(Abort::is_aborted)
-                        && !matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) =>
-                {
+                Err(err) if reused && attempt == 0 && !abort.is_some_and(Abort::is_aborted) && is_stale_reuse_error(&err) => {
                     drop(guard);
                     attempt += 1;
                     continue;
@@ -874,7 +1214,7 @@ impl KeepAlive {
             let status = parsed.code.unwrap_or(0);
             let resp_headers = lowercase_headers(parsed.headers);
             let framing = framing(&resp_headers, Framing::UntilClose)?;
-            let peer_closes = resp_headers.iter().any(|(k, v)| k == "connection" && v.to_ascii_lowercase().contains("close"));
+            let peer_closes = connection_header_has(&resp_headers, "close");
             let reusable_framing = !matches!(framing, Framing::UntilClose);
             let mut body_reader = Body { reader, framing };
             let mut bytes = Vec::new();
@@ -884,9 +1224,96 @@ impl KeepAlive {
             if reusable_framing && !peer_closes && complete && !abort.is_some_and(Abort::is_aborted) {
                 self.conn = Some(body_reader.reader);
             }
-            return Ok((status, String::from_utf8_lossy(&bytes).into_owned()));
+            return Ok((status, resp_headers, String::from_utf8_lossy(&bytes).into_owned()));
         }
     }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_text(
+        &mut self,
+        method: &str,
+        target: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout: Option<Duration>,
+        abort: Option<&Abort>,
+        max_bytes: u64,
+    ) -> io::Result<(u16, String)> {
+        let (status, _, text) = self.send_text_with_headers(method, target, headers, body, timeout, abort, max_bytes)?;
+        Ok((status, text))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PoolKey {
+    host: String,
+    port: u16,
+    tls: bool,
+}
+
+/// Bounded thread-safe pool of reusable HTTP/1.1 `KeepAlive` connections keyed by `(host, port, tls)`.
+pub(crate) struct KeepAlivePool {
+    idle: Mutex<Vec<(PoolKey, Instant, KeepAlive)>>,
+    max_idle: usize,
+}
+
+impl KeepAlivePool {
+    pub(crate) fn new(max_idle: usize) -> Self {
+        Self { idle: Mutex::new(Vec::new()), max_idle }
+    }
+
+    pub(crate) fn take(&self, host: &str, port: u16, tls: bool) -> KeepAlive {
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|(_, at, conn)| at.elapsed() < POOL_IDLE_TTL && conn.is_alive());
+        if let Some(pos) = idle.iter().rposition(|(k, _, _)| k.port == port && k.tls == tls && k.host == host) {
+            return idle.remove(pos).2;
+        }
+        KeepAlive::new(host, port, tls)
+    }
+
+    pub(crate) fn put(&self, conn: KeepAlive) {
+        if !conn.is_open() || !conn.is_alive() {
+            return;
+        }
+        let key = PoolKey { host: conn.host.clone(), port: conn.port, tls: conn.tls };
+        let mut idle = self.idle.lock().unwrap();
+        idle.retain(|(_, at, c)| at.elapsed() < POOL_IDLE_TTL && c.is_alive());
+        if idle.len() >= self.max_idle {
+            idle.remove(0);
+        }
+        idle.push((key, Instant::now(), conn));
+    }
+}
+
+/// Process-wide HTTP/1.1 keep-alive connection pool for loopback and remote HTTP clients.
+pub(crate) fn shared_pool() -> &'static KeepAlivePool {
+    static POOL: OnceLock<KeepAlivePool> = OnceLock::new();
+    POOL.get_or_init(|| KeepAlivePool::new(POOL_MAX_IDLE))
+}
+
+/// Send one request/response exchange through the shared `KeepAlivePool`, reusing persistent TCP/TLS sockets.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn send_pooled_text(
+    address: Address<'_>,
+    method: &str,
+    target: &str,
+    headers: &[(&str, &str)],
+    body: Option<&[u8]>,
+    timeout: Option<Duration>,
+    abort: Option<&Abort>,
+    max_bytes: u64,
+) -> io::Result<TextResponse> {
+    let pool = shared_pool();
+    let mut conn = match address {
+        Address::Socket(addr) => pool.take(&addr.ip().to_string(), addr.port(), false),
+        Address::Named { host, port, tls } => pool.take(host, port, tls),
+    };
+    let result = conn.send_text_with_headers(method, target, headers, body, timeout, abort, max_bytes);
+    if result.is_ok() && !abort.is_some_and(Abort::is_aborted) {
+        pool.put(conn);
+    }
+    result
 }
 
 /// Server-sent events off a body: each frame's joined `data:` lines.
@@ -1026,7 +1453,9 @@ mod tests {
         })
         .unwrap();
         let mut stream = TcpStream::connect(server.address).unwrap();
-        stream.write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX\n\r\n").unwrap();
+        stream
+            .write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\nX\n\r\n")
+            .unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         assert!(reply.ends_with("\r\n\r\nhello world"), "{reply}");
@@ -1415,5 +1844,57 @@ mod tests {
         assert_eq!(client.send_text("GET", "/3", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap(), (200, "third".to_string()));
         assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 2, "third request reconnects after peer close");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn server_reuses_keep_alive_connection_across_get_and_post_and_closes_cleanly_on_shutdown() {
+        let peers = Arc::new(Mutex::new(Vec::<SocketAddr>::new()));
+        let peers_srv = peers.clone();
+        let server = Server::start(local(), move |mut request, responder| {
+            peers_srv.lock().unwrap().push(request.peer);
+            if request.method == "POST" {
+                let body = request.read_body(1024).unwrap();
+                responder.bytes(200, &[], &body);
+            } else {
+                responder.json(200, &json!({ "path": request.path }));
+            }
+        })
+        .unwrap();
+
+        let mut client = KeepAlive::new("127.0.0.1", server.address.port(), false);
+        let (st1, hdr1, b1) = client.send_text_with_headers("GET", "/one", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap();
+        assert_eq!(st1, 200);
+        assert!(connection_header_has(&hdr1, "keep-alive"), "{hdr1:?}");
+        assert_eq!(b1, "{\"path\":\"/one\"}");
+
+        let (st2, hdr2, b2) = client.send_text_with_headers("POST", "/two", &[], Some(b"ping"), Some(Duration::from_secs(5)), None, 4096).unwrap();
+        assert_eq!((st2, b2.as_str()), (200, "ping"));
+        assert!(connection_header_has(&hdr2, "keep-alive"), "{hdr2:?}");
+
+        let (st3, _, b3) = client.send_text_with_headers("GET", "/three", &[], None, Some(Duration::from_secs(5)), None, 4096).unwrap();
+        assert_eq!((st3, b3.as_str()), (200, "{\"path\":\"/three\"}"));
+
+        let seen = peers.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0], seen[1], "GET then POST must reuse the same TCP peer port");
+        assert_eq!(seen[1], seen[2], "POST then GET must reuse the same TCP peer port");
+        server.close();
+    }
+
+    #[test]
+    fn parse_retry_after_handles_seconds_and_http_dates_and_retry_delay_jitters() {
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "7".into())]), Some(Duration::from_secs(7)));
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "9999".into())]), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "0".into())]), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "Wed, 21 Oct 2015 07:28:00 GMT".into())]), Some(Duration::ZERO));
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "Thu, 01 Jan 2099 00:00:00 GMT".into())]), Some(MAX_RETRY_AFTER));
+        assert_eq!(parse_retry_after(&[("retry-after".into(), "not-a-date".into())]), None);
+
+        let cap = Duration::from_secs(10);
+        assert_eq!(retry_delay(Duration::from_secs(1), Some(Duration::ZERO), cap), Duration::ZERO);
+        let d = retry_delay(Duration::from_secs(1), Some(Duration::from_secs(3)), cap);
+        assert!(d >= Duration::from_secs(3) && d <= Duration::from_millis(3250), "{d:?}");
+        let j = retry_delay(Duration::from_secs(2), None, cap);
+        assert!(j >= Duration::from_secs(1) && j <= Duration::from_secs(2), "{j:?}");
     }
 }

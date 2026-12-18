@@ -711,6 +711,7 @@ struct State {
     auto_review_seen: HashMap<String, String>,
     snapshot: Snapshot,
     dirty_disk: bool,
+    save_gen: u64,
 }
 
 /// Rollback token returned by [`ForYou::claim_auto_review`] when a host cannot launch the turn.
@@ -746,7 +747,9 @@ pub struct ForYou {
     state: Mutex<State>,
     doc_cache: Mutex<LocalDocCache>,
     action_lock: Mutex<()>,
-    save_lock: Mutex<()>,
+    /// Tracks the highest `State::save_gen` already persisted to disk so out-of-order
+    /// writers after `state` unlock can never overwrite a newer snapshot with stale data.
+    save_lock: Mutex<u64>,
 }
 
 /// Stable 64-bit FNV-1a hex digest for content fingerprinting.
@@ -2368,7 +2371,7 @@ impl ForYou {
             state: Mutex::new(state),
             doc_cache: Mutex::new(LocalDocCache::default()),
             action_lock: Mutex::new(()),
-            save_lock: Mutex::new(()),
+            save_lock: Mutex::new(0),
         }
     }
 
@@ -2413,15 +2416,29 @@ impl ForYou {
         })
     }
 
-    fn save_and_unlock(&self, state: std::sync::MutexGuard<'_, State>) {
+    fn save_and_unlock(&self, mut state: std::sync::MutexGuard<'_, State>) {
+        state.save_gen += 1;
+        let generation = state.save_gen;
         let body = Self::snapshot_json(&state);
         drop(state);
-        let _io = self.save_lock.lock().unwrap();
-        if let Err(error) = crate::private_file::write_json_compact_atomic(&self.path, &body) {
-            if let Some(log) = &self.logger {
-                log.error("failed to persist for-you state", json!({ "path": self.path.display().to_string(), "error": error.to_string() }));
-            } else {
-                eprintln!("foryoud: failed to persist {}: {error}", self.path.display());
+        self.persist_generation(generation, &body);
+    }
+
+    fn persist_generation(&self, generation: u64, body: &Value) {
+        let mut last_saved = self.save_lock.lock().unwrap();
+        if generation <= *last_saved {
+            return;
+        }
+        match crate::private_file::write_json_compact_atomic(&self.path, body) {
+            Ok(()) => {
+                *last_saved = generation;
+            }
+            Err(error) => {
+                if let Some(log) = &self.logger {
+                    log.error("failed to persist for-you state", json!({ "path": self.path.display().to_string(), "error": error.to_string() }));
+                } else {
+                    eprintln!("foryoud: failed to persist {}: {error}", self.path.display());
+                }
             }
         }
     }
@@ -6189,5 +6206,52 @@ mod tests {
         assert_eq!(checked_titles.lock().unwrap().len(), 12, "all 12 reminders must be checked by OCR fallback");
         assert!(!snap.items.iter().any(|i| i.title.contains("#11")), "12th reminder should be auto-completed");
         assert!(std::fs::read_to_string(&bills).unwrap().contains("- [x] Unrelated bill #11"));
+    }
+
+    #[test]
+    fn out_of_order_saves_never_overwrite_newer_generation_on_disk() {
+        let scratch = Scratch::new();
+        let path = scratch.0.join("for-you.json");
+        let store = ForYou::open(path.clone());
+
+        // Capture generation 1 snapshot before mutating to generation 2.
+        let (gen1, body1) = {
+            let mut st = store.state.lock().unwrap();
+            st.posted.push(PostedItem {
+                id: "worker:one".into(),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: "First".into(),
+                from: String::new(),
+                snippet: String::new(),
+                at: 100,
+                url: None,
+            });
+            st.save_gen += 1;
+            (st.save_gen, ForYou::snapshot_json(&st))
+        };
+        let (gen2, body2) = {
+            let mut st = store.state.lock().unwrap();
+            st.posted.push(PostedItem {
+                id: "worker:two".into(),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: "Second".into(),
+                from: String::new(),
+                snippet: String::new(),
+                at: 200,
+                url: None,
+            });
+            st.save_gen += 1;
+            (st.save_gen, ForYou::snapshot_json(&st))
+        };
+
+        // Generation 2 wins save_lock first; stale generation 1 arrives after and must be skipped.
+        store.persist_generation(gen2, &body2);
+        store.persist_generation(gen1, &body1);
+
+        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let ids: Vec<&str> = on_disk["posted"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+        assert_eq!(ids, vec!["worker:one", "worker:two"]);
     }
 }

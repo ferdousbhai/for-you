@@ -2,7 +2,7 @@
 use crate::abort::Abort;
 use crate::config::{Overrides, load_config};
 use crate::env::Env;
-use crate::http::{Address, ClientRequest, ClientResponse, send};
+use crate::http::{Address, send_pooled_text};
 use crate::token::{api_token_path, read_api_token};
 use serde_json::Value;
 use std::fmt;
@@ -79,8 +79,7 @@ impl Client {
         ClientError::Unreachable(why)
     }
 
-    fn body_of(&self, response: &mut ClientResponse) -> Result<Value, ClientError> {
-        let text = response.text(MAX_RESPONSE_BYTES + 1).map_err(|error| self.unreachable(&error))?;
+    fn parse_body(text: String) -> Result<Value, ClientError> {
         if text.len() as u64 > MAX_RESPONSE_BYTES {
             return Err(ClientError::Protocol("daemon response exceeded maximum size".to_string()));
         }
@@ -103,29 +102,32 @@ impl Client {
             if raw_body.is_some() {
                 headers.push(("content-type", "application/json"));
             }
-            let req = ClientRequest {
-                address: Address::Socket(self.address),
+            let result = send_pooled_text(
+                Address::Socket(self.address),
                 method,
-                target: path,
-                headers: &headers,
-                body: raw_body.as_deref(),
-                timeout: Some(timeout),
-                abort: Some(&abort),
-            };
-            let mut resp = match send(req) {
-                Ok(r) => r,
-                Err(err) if attempt == 0 => {
-                    if let Ok(fresh) = Self::discover(&self.env, &self.home) {
+                path,
+                &headers,
+                raw_body.as_deref(),
+                Some(timeout),
+                Some(&abort),
+                MAX_RESPONSE_BYTES + 1,
+            );
+            // A request that timed out may have already been executed; only retry when the daemon refused
+            // the connection (and moved ports) or returned 401 (and rotated its bearer token).
+            let (status, _, text) = match result {
+                Ok(ok) => ok,
+                Err(err) if attempt == 0 && err.kind() == io::ErrorKind::ConnectionRefused => {
+                    if let Ok(fresh) = Self::discover(&self.env, &self.home)
+                        && fresh.address != self.address
+                    {
                         *self = fresh;
-                    }
-                    if attempt == 0 {
                         continue;
                     }
                     return Err(self.unreachable(&err));
                 }
                 Err(err) => return Err(self.unreachable(&err)),
             };
-            if resp.status == 401 {
+            if status == 401 {
                 if attempt == 0
                     && let Ok(fresh) = Self::discover(&self.env, &self.home)
                     && fresh.token != self.token
@@ -135,14 +137,76 @@ impl Client {
                 }
                 return Err(ClientError::Unauthorized { token_path: self.token_path.clone() });
             }
-            let value = self.body_of(&mut resp)?;
-            if (200..300).contains(&resp.status) {
+            let value = Self::parse_body(text)?;
+            if (200..300).contains(&status) {
                 return Ok(value);
             }
             let code = value["error"]["code"].as_str().map(str::to_string);
-            let message = value["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("foryoud returned HTTP {}", resp.status));
-            return Err(ClientError::Status { status: resp.status, code, message });
+            let message = value["error"]["message"].as_str().map(str::to_string).unwrap_or_else(|| format!("foryoud returned HTTP {status}"));
+            return Err(ClientError::Status { status, code, message });
         }
         Err(ClientError::Unreachable("request failed".to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Server;
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn post_timeout_is_never_retried_while_401_token_rotation_retries_once() {
+        let dir = std::env::temp_dir().join(format!("foryou-client-retry-{}", crate::random::uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("config.json");
+        let tok_path = dir.join("api-token");
+        let tok_a = "a".repeat(64);
+        let tok_b = "b".repeat(64);
+        std::fs::write(&tok_path, format!("{tok_a}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let post_hits = Arc::new(AtomicUsize::new(0));
+        let post_hits_srv = post_hits.clone();
+        let expected_b = format!("Bearer {tok_b}");
+        let release = Abort::new();
+        let release_srv = release.clone();
+        let server = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            let _ = req.read_optional_body(64 * 1024);
+            if req.path == "/api/slow-post" {
+                post_hits_srv.fetch_add(1, Ordering::SeqCst);
+                release_srv.wait(Duration::from_secs(5));
+                return res.json(200, &json!({ "ok": true }));
+            }
+            if req.header("authorization") == Some(expected_b.as_str()) {
+                res.json(200, &json!({ "ok": true }));
+            } else {
+                res.json(401, &json!({ "error": { "code": "unauthorized", "message": "Unauthorized" } }));
+            }
+        })
+        .unwrap();
+
+        std::fs::write(&cfg, json!({ "port": server.address.port() }).to_string()).unwrap();
+        let env =
+            Env::from([("FORYOUD_CONFIG".into(), cfg.display().to_string()), ("FORYOUD_API_TOKEN_FILE".into(), tok_path.display().to_string())]);
+        let mut client = Client::discover(&env, &dir).unwrap();
+
+        // A timed-out POST must fail without retrying so non-idempotent actions cannot duplicate.
+        let err = client.request("POST", "/api/slow-post", Some(&json!({ "x": 1 })), Some(Duration::from_millis(120))).unwrap_err();
+        assert!(matches!(err, ClientError::Unreachable(_)), "{err:?}");
+        release.abort();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(post_hits.load(Ordering::SeqCst), 1, "timed-out POST must be sent exactly once");
+
+        // Rotating token on disk triggers a single 401 refresh retry.
+        std::fs::write(&tok_path, format!("{tok_b}\n")).unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(client.request("GET", "/api/status", None, Some(Duration::from_secs(5))), Ok(json!({ "ok": true })));
+
+        server.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

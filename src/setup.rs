@@ -12,7 +12,9 @@ use crate::process::{ProcessOptions, run_process};
 use crate::xdg::{Base, base_dir};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -867,9 +869,20 @@ pub fn download_verified(url: &str, dest: &Path, expected_sha256: Option<&str>, 
     let part_path = PathBuf::from(part);
 
     for attempt in 0..2 {
+        let resuming = part_path.is_file();
         let mut cmd = Command::new(&curl);
-        cmd.arg("-fL").arg("--retry").arg("3").arg("--retry-delay").arg("2");
-        if attempt == 0 && part_path.is_file() {
+        cmd.arg("-fL")
+            .arg("--connect-timeout")
+            .arg("15")
+            .arg("--speed-time")
+            .arg("30")
+            .arg("--speed-limit")
+            .arg("10240")
+            .arg("--retry")
+            .arg("3")
+            .arg("--retry-delay")
+            .arg("2");
+        if resuming {
             cmd.arg("-C").arg("-");
         }
         if show_progress {
@@ -885,13 +898,17 @@ pub fn download_verified(url: &str, dest: &Path, expected_sha256: Option<&str>, 
         }
         let status = cmd.output().map_err(|e| format!("Failed to run curl: {e}"))?;
         if !status.status.success() {
+            let code = status.status.code().unwrap_or(1);
             let detail = String::from_utf8_lossy(&status.stderr).trim().to_string();
-            if attempt == 0 && part_path.is_file() {
+            // Preserve `.part` across transient errors so the next run resumes via `-C -`.
+            // Discard `.part` only on range errors (curl exit 33 / HTTP 416) when resuming.
+            let range_error = resuming && (code == 33 || detail.contains("416"));
+            if attempt == 0 && range_error {
                 let _ = std::fs::remove_file(&part_path);
                 continue;
             }
             return Err(if detail.is_empty() {
-                format!("Download failed for {url} (exit {}).", status.status.code().unwrap_or(1))
+                format!("Download failed for {url} (exit {code}).")
             } else {
                 format!("Download failed for {url}: {detail}")
             });
@@ -1142,11 +1159,27 @@ pub fn parse_sha256sums_for(text: &str, filename: &str) -> Option<String> {
 /// Check Hugging Face `SHA256SUMS` and update the installed GGUF if a newer digest is published,
 /// keeping `.prev` backup and auto-rolling back if the restarted server fails `/health`.
 pub fn update_decision_model(env: &Env, home: &Path, show_progress: bool, restart_service: bool) -> Result<(bool, String), String> {
+    let dir = decision_dir(env, home);
+    private_file::ensure_private_dir(&dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+    // Serialize updates so two concurrent invocations cannot race on the deterministic `.update.part` file.
+    let lock_file =
+        OpenOptions::new().create(true).append(true).open(dir.join(".update.lock")).map_err(|e| format!("Cannot open decision update lock: {e}"))?;
+    // SAFETY: `lock_file` is an open file descriptor owned for the duration of this update.
+    if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("Another decision model update is already in progress.".to_string());
+    }
+
     let sums_url = var(env, "FORYOU_DECISION_SUMS_URL").unwrap_or(DECISION_MODEL_SUMS_URL);
-    let tmp_sums = decision_dir(env, home).join(format!("SHA256SUMS.tmp.{}", std::process::id()));
-    let _ = download_verified(sums_url, &tmp_sums, None, false, env)?;
-    let sums_text = std::fs::read_to_string(&tmp_sums).map_err(|e| format!("Cannot read SHA256SUMS: {e}"))?;
+    let tmp_sums = dir.join(format!("SHA256SUMS.tmp.{}", std::process::id()));
+    let tmp_sums_part = dir.join(format!("SHA256SUMS.tmp.{}.part", std::process::id()));
+    let sums_res = download_verified(sums_url, &tmp_sums, None, false, env);
+    let sums_text = match sums_res {
+        Ok(_) => std::fs::read_to_string(&tmp_sums).map_err(|e| format!("Cannot read SHA256SUMS: {e}")),
+        Err(err) => Err(err),
+    };
     let _ = std::fs::remove_file(&tmp_sums);
+    let _ = std::fs::remove_file(&tmp_sums_part);
+    let sums_text = sums_text?;
     let expected = parse_sha256sums_for(&sums_text, DECISION_MODEL_FILE)
         .ok_or_else(|| format!("Remote SHA256SUMS at {sums_url} did not list {DECISION_MODEL_FILE}."))?;
     let dest = model_path(env, home);
@@ -1154,10 +1187,12 @@ pub fn update_decision_model(env: &Env, home: &Path, show_progress: bool, restar
         return Ok((false, expected));
     }
     let (url, _) = model_download_spec(env);
-    let staged = decision_dir(env, home).join(format!("{DECISION_MODEL_FILE}.update.tmp.{}", std::process::id()));
+    // Deterministic staging path so interrupted multi-hundred-MiB updates resume via `.update.part`.
+    let staged = dir.join(format!("{DECISION_MODEL_FILE}.update"));
     download_verified(&url, &staged, Some(&expected), show_progress, env)?;
     let res = install_local_model_file(env, home, &staged, restart_service);
     let _ = std::fs::remove_file(&staged);
+    drop(lock_file);
     res.map(|(_, sha, _)| (true, sha))
 }
 
@@ -1411,6 +1446,107 @@ mod tests {
         assert!(!update_decision_model(&env, &dir, false, false).unwrap().0);
         let restored = rollback_decision_model(&env, &dir, false).unwrap();
         assert_eq!(sha256_file(&restored, &env).unwrap(), sha1);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn download_verified_passes_stall_timeouts_preserves_part_on_transient_error_and_resets_only_on_416() {
+        let dir = std::env::temp_dir().join(format!("foryou-setup-curl-{}", crate::random::uuid()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let args_log = dir.join("curl-args.log");
+        let fake_curl = bin.join("curl");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{}"
+out=""
+resuming=0
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  if [ "$a" = "-C" ]; then resuming=1; fi
+  prev="$a"
+done
+case "${{FAKE_CURL_MODE:-ok}}" in
+  transient)
+    printf 'partial-bytes' > "$out"
+    echo "transient network reset" >&2
+    exit 18
+    ;;
+  range416)
+    if [ "$resuming" = "1" ]; then
+      echo "curl: (33) HTTP server doesn't seem to support byte ranges" >&2
+      exit 33
+    fi
+    printf 'fresh-full-payload' > "$out"
+    exit 0
+    ;;
+  *)
+    printf 'fresh-full-payload' > "$out"
+    exit 0
+    ;;
+esac
+"#,
+            args_log.display()
+        );
+        std::fs::write(&fake_curl, script).unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin.display()));
+
+        // 1. Transient error (exit 18) preserves `.part` for later resume and passes stall timeouts.
+        env.insert("FAKE_CURL_MODE".into(), "transient".into());
+        let dest = dir.join("model.gguf");
+        let part = dir.join("model.gguf.part");
+        let err = download_verified("https://example.invalid/m.gguf", &dest, None, false, &env).unwrap_err();
+        assert!(err.contains("transient network reset"), "{err}");
+        assert!(part.is_file(), ".part must be preserved on transient curl error");
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "partial-bytes");
+        let logged = std::fs::read_to_string(&args_log).unwrap();
+        assert!(logged.contains("--connect-timeout 15"), "{logged}");
+        assert!(logged.contains("--speed-time 30"), "{logged}");
+        assert!(logged.contains("--speed-limit 10240"), "{logged}");
+
+        // 2. Exit 33 (HTTP 416 range error) while resuming deletes `.part` and retries cleanly from scratch.
+        env.insert("FAKE_CURL_MODE".into(), "range416".into());
+        assert!(download_verified("https://example.invalid/m.gguf", &dest, None, false, &env).unwrap());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "fresh-full-payload");
+        assert!(!part.exists());
+
+        // 3. `update_decision_model` uses a deterministic `.update.part` path (no PID suffix) across retries.
+        let sums = dir.join("SHA256SUMS");
+        std::fs::write(&sums, format!("{}  {DECISION_MODEL_FILE}\n", "a".repeat(64))).unwrap();
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("FORYOU_DECISION_SUMS_URL".into(), format!("file://{}", sums.display()));
+        env.insert("FORYOU_DECISION_MODEL_URL".into(), "https://example.invalid/new.gguf".into());
+        let script2 = r#"#!/bin/sh
+out=""
+url=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$a"; fi
+  prev="$a"
+  url="$a"
+done
+case "$url" in
+  file://*)
+    cp "${url#file://}" "$out"
+    exit 0
+    ;;
+  *)
+    printf 'partial-update' > "$out"
+    echo "network drop" >&2
+    exit 18
+    ;;
+esac
+"#;
+        std::fs::write(&fake_curl, script2).unwrap();
+        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(update_decision_model(&env, &dir, false, false).is_err());
+        let expected_part = decision_dir(&env, &dir).join(format!("{DECISION_MODEL_FILE}.update.part"));
+        assert!(expected_part.is_file(), "update must use deterministic .update.part path");
 
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -360,10 +360,11 @@ impl ForYouHost {
             Err(crate::for_you::ActError::NotFound(msg)) => return Err(GhostError::new("not_found", msg, 404)),
             Err(crate::for_you::ActError::Unconfigured(msg)) => return Err(GhostError::new("action_unconfigured", msg, 409)),
         };
+        self.publish_state();
         if let Some(control) = self.poll_control() {
-            control.refresh_source(&entry.source, abort, Duration::from_secs(30));
+            control.trigger(&entry.source);
         }
-        let _ = self.refresh_cached(abort);
+        self.schedule_refresh();
         Ok(entry)
     }
 
@@ -377,10 +378,11 @@ impl ForYouHost {
                     crate::for_you::ActError::Failed(msg) => GhostError::new("action_failed", msg, 502),
                 }
             })?;
+        self.publish_state();
         if let Some(control) = self.poll_control() {
-            control.refresh_source(&entry.source, abort, Duration::from_secs(30));
+            control.trigger(&entry.source);
         }
-        let _ = self.refresh_cached(abort);
+        self.schedule_refresh();
         Ok(entry)
     }
 
@@ -460,5 +462,104 @@ impl ForYouHost {
             let _file = self.inner.state_file.lock().unwrap();
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::for_you::Candidate;
+    use crate::log::Level;
+    use crate::sources_poll::{Pollers, watch};
+    use std::time::Instant;
+
+    #[test]
+    fn act_and_undo_return_immediately_without_blocking_on_slow_poller() {
+        let dir = std::env::temp_dir().join(format!("foryou-host-act-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/foryou")).unwrap();
+        std::fs::create_dir_all(dir.join("data/foryou")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+
+        let cfg_path = dir.join("config/foryou/config.json");
+        let cfg = json!({
+            "sources": {
+                "mail": {
+                    "command": ["/bin/sh", "-c", "sleep 10"],
+                    "every": "1h",
+                    "dryRun": false,
+                    "actions": {
+                        "archive": ["/bin/true"],
+                        "undo_archive": ["/bin/true"]
+                    }
+                }
+            }
+        });
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/foryou"),
+            config_path: cfg_path.clone(),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+        let watching = Abort::new();
+        let polled_host = host.clone();
+        let control = watch(
+            Pollers {
+                for_you: host.for_you_store(),
+                inbox: None,
+                env: env.clone(),
+                home: dir.clone(),
+                changed: Arc::new(move || polled_host.notify_sources_changed()),
+                logger: Logger::stderr(Level::Error, false),
+            },
+            cfg_path,
+            watching.clone(),
+        );
+        host.attach_poll_control(control);
+
+        host.for_you_store().replace_source(
+            "mail",
+            vec![Candidate {
+                id: "source:mail:m1".into(),
+                raw_id: Some("m1".into()),
+                kind: "source".into(),
+                source: "mail".into(),
+                title: "Invoice due".into(),
+                from: "Alice".into(),
+                from_address: Some("alice@example.com".into()),
+                snippet: "Please review".into(),
+                due: None,
+                at: clock::now_ms(),
+                fingerprint: "fp-m1".into(),
+                open: None,
+            }],
+        );
+        let _ = host.for_you(false, &Abort::new());
+        assert!(host.for_you_store().snapshot().items.iter().any(|i| i.id == "source:mail:m1"));
+
+        let t0 = Instant::now();
+        let entry = host.act_for_you("source:mail:m1", "archive", &Abort::new()).unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(2), "act_for_you blocked for {:?}", t0.elapsed());
+        assert!(!host.for_you_store().snapshot().items.iter().any(|i| i.id == "source:mail:m1"));
+
+        let t1 = Instant::now();
+        let undone = host.undo_for_you(&entry.id, &Abort::new()).unwrap();
+        assert!(t1.elapsed() < Duration::from_secs(2), "undo_for_you blocked for {:?}", t1.elapsed());
+        assert!(undone.undone);
+
+        watching.abort();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

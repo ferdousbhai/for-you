@@ -8,7 +8,7 @@
 use crate::abort::Abort;
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse, NO_DECISION_MODEL};
 use crate::env::{Env, var};
-use crate::http::{Address, ClientRequest, KeepAlive, send};
+use crate::http::{Address, KeepAlive, TextResponse, parse_retry_after, retry_delay, send_pooled_text, shared_pool};
 use crate::turn::{Answering, Usage};
 use crate::xdg::{Base, base_dir};
 use serde_json::{Map, Value, json};
@@ -183,10 +183,10 @@ fn post_json_keep_alive(
     body: &Value,
     timeout: Duration,
     abort: &Abort,
-) -> Result<(u16, String), String> {
+) -> Result<TextResponse, String> {
     let encoded = serde_json::to_vec(body).map_err(|e| format!("Failed to encode JSON request: {e}"))?;
     let target = parsed.target(suffix);
-    conn.send_text("POST", &target, headers, Some(&encoded), Some(timeout), Some(abort), MAX_RESPONSE_BYTES).map_err(|e| e.to_string())
+    conn.send_text_with_headers("POST", &target, headers, Some(&encoded), Some(timeout), Some(abort), MAX_RESPONSE_BYTES).map_err(|e| e.to_string())
 }
 
 fn http_json(
@@ -203,18 +203,18 @@ fn http_json(
         None => None,
     };
     let target = parsed.target(suffix);
-    let mut response = send(ClientRequest {
-        address: Address::Named { host: &parsed.host, port: parsed.port, tls: parsed.tls },
+    let (status, _, text) = send_pooled_text(
+        Address::Named { host: &parsed.host, port: parsed.port, tls: parsed.tls },
         method,
-        target: &target,
+        &target,
         headers,
-        body: encoded.as_deref(),
+        encoded.as_deref(),
         timeout,
         abort,
-    })
+        MAX_RESPONSE_BYTES,
+    )
     .map_err(|e| e.to_string())?;
-    let text = response.text(MAX_RESPONSE_BYTES).map_err(|e| e.to_string())?;
-    Ok((response.status, text))
+    Ok((status, text))
 }
 
 fn extract_error_detail(body: &str) -> String {
@@ -511,8 +511,9 @@ fn classify_google_item(
         if abort.is_aborted() {
             return (json!({ "ok": false, "error": "Aborted." }), Usage::default());
         }
+        let mut retry_after = None;
         match post_json_keep_alive(conn, parsed_url, "/decisions", &headers, &payload, CLOUD_TIMEOUT, abort) {
-            Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
+            Ok((status, _, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
                 Ok(body) => {
                     let usage = parse_google_usage(body.get("usage"));
                     match parse_noul_answers("Google Decisions API", &body["answers"], questions) {
@@ -522,7 +523,7 @@ fn classify_google_item(
                 }
                 Err(err) => return (json!({ "ok": false, "error": format!("Google Decisions API returned invalid JSON: {err}") }), Usage::default()),
             },
-            Ok((status, text)) => {
+            Ok((status, resp_headers, text)) => {
                 let detail = extract_error_detail(&text);
                 last_err = if detail.is_empty() {
                     format!("Google Decisions API returned {status}.")
@@ -532,6 +533,7 @@ fn classify_google_item(
                 if !is_retryable_status(status) || attempt == CLOUD_MAX_RETRIES {
                     break;
                 }
+                retry_after = parse_retry_after(&resp_headers);
             }
             Err(err) => {
                 last_err = if abort.is_aborted() { "Aborted.".to_string() } else { err };
@@ -540,7 +542,7 @@ fn classify_google_item(
                 }
             }
         }
-        abort.wait(Duration::from_secs(1 << attempt));
+        abort.wait(retry_delay(Duration::from_secs(1 << attempt), retry_after, CLOUD_TIMEOUT));
     }
     (json!({ "ok": false, "error": last_err }), Usage::default())
 }
@@ -602,7 +604,7 @@ fn classify_system_one_item(
         headers.push(("authorization", auth));
     }
     match post_json_keep_alive(conn, parsed_url, "/v1/systemone", &headers, &payload, LOCAL_DECISION_TIMEOUT, abort) {
-        Ok((status, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
+        Ok((status, _, text)) if (200..300).contains(&status) => match serde_json::from_str::<Value>(&text) {
             Ok(body) => {
                 let usage = parse_google_usage(body.get("usage"));
                 let usage = Usage { cost: 0.0, ..usage };
@@ -613,7 +615,7 @@ fn classify_system_one_item(
             }
             Err(err) => (json!({ "ok": false, "error": format!("System One API returned invalid JSON: {err}") }), Usage::default()),
         },
-        Ok((status, text)) => {
+        Ok((status, _, text)) => {
             let detail = extract_error_detail(&text);
             let msg =
                 if detail.is_empty() { format!("System One API returned {status}.") } else { format!("System One API returned {status}: {detail}") };
@@ -745,8 +747,11 @@ impl DecisionClient {
                 "Unsupported decision model \"{spec}\". Use `google/{GOOGLE_MODEL_ID}`, `llama.cpp/<model>`, or `local`. {DECISION_WAY_OUT}"
             ));
         }
-        let cached = self.probe_llama_cached();
-        let picked = match cached.into_iter().next() {
+        let cached_hit = {
+            let cache = self.local_probe.lock().unwrap();
+            cache.as_ref().filter(|(at, _)| at.elapsed() < LOCAL_PROBE_TTL).and_then(|(_, models)| models.first().cloned())
+        };
+        let picked = match cached_hit {
             Some(hit) => hit,
             None => {
                 let native = discover_llama_decision_models(&self.env);
@@ -823,7 +828,8 @@ impl DecisionClient {
     fn run_llama(&self, model: &LlamaModel, request: &DecisionRequest, abort: &Abort) -> Result<DecisionResponse, String> {
         let parsed = ParsedUrl::parse(&model.root)?;
         let wire_questions = system_one_wire_questions(&request.questions);
-        let mut conn = KeepAlive::new(&parsed.host, parsed.port, parsed.tls);
+        let pool = shared_pool();
+        let mut conn = pool.take(&parsed.host, parsed.port, parsed.tls);
         let mut results = Vec::with_capacity(request.items.len());
         let mut total = Usage::default();
         for item in &request.items {
@@ -835,6 +841,9 @@ impl DecisionClient {
             total.cache_read += u.cache_read;
             total.output += u.output;
             results.push(val);
+        }
+        if !abort.is_aborted() {
+            pool.put(conn);
         }
         if !results.is_empty() && results.iter().all(|r| r["ok"] != Value::Bool(true)) {
             *self.local_probe.lock().unwrap() = None;
@@ -1172,5 +1181,72 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn decide_probes_cold_local_endpoint_only_once_when_no_decision_model_exists() {
+        let scratch = Scratch::new();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let probes_srv = probes.clone();
+        let srv = Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), move |req, resp| {
+            if req.path == "/v1/models" {
+                probes_srv.fetch_add(1, Ordering::SeqCst);
+            }
+            resp.json(200, &json!({ "data": [] }));
+        })
+        .unwrap();
+        let env = Env::from([("LLAMA_DECISION_BASE_URL".into(), format!("http://{}", srv.address))]);
+        let client = DecisionClient::new(env, scratch.0.clone(), None);
+        let req = DecisionRequest {
+            items: vec![DecisionItem { state: json!({ "subject": "Hi" }), images: Vec::new() }],
+            questions: sample_questions(),
+            batch: false,
+        };
+        assert_eq!(client.decide(&req, &Abort::new()).unwrap_err(), NO_DECISION_MODEL);
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "decide() must not re-probe back-to-back on cold miss");
+        srv.close();
+    }
+
+    #[test]
+    fn google_decisions_honors_retry_after_zero_on_429() {
+        let scratch = Scratch::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), move |mut req, mut resp| {
+            let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = req.read_optional_body(1 << 20);
+            if n == 0 {
+                resp.set_header("retry-after", "0");
+                return resp.json(429, &json!({ "error": { "message": "rate limited" } }));
+            }
+            resp.json(
+                200,
+                &json!({
+                    "answers": {
+                        "keep": { "type": "noul", "noul": 0.9 },
+                        "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.9, "archive": 0.1 }, "confidence": 0.9 },
+                        "priority": { "type": "score", "score": 0.8, "confidence": 0.9 }
+                    },
+                    "usage": { "total_input_tokens": 10, "total_cached_tokens": 0, "total_output_tokens": 0 }
+                }),
+            );
+        })
+        .unwrap();
+        let env = Env::from([
+            ("GEMINI_API_KEY".into(), "test-key".into()),
+            ("GOOGLE_DECISIONS_BASE_URL".into(), format!("http://{}/v1beta", server.address)),
+        ]);
+        let client = DecisionClient::new(env, scratch.0.clone(), Some("google/gemini-decision-2".into()));
+        let req = DecisionRequest {
+            items: vec![DecisionItem { state: json!({ "subject": "Rate limit test" }), images: Vec::new() }],
+            questions: sample_questions(),
+            batch: false,
+        };
+        let started = Instant::now();
+        let res = client.decide(&req, &Abort::new()).unwrap();
+        assert_eq!(res.results[0]["ok"], true);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_millis(500), "Retry-After: 0 should retry immediately");
+        server.close();
     }
 }

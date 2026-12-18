@@ -6,7 +6,7 @@ use crate::env::Env;
 use crate::error::{GhostError, Result};
 use crate::for_you::{DoneOutcome, MAX_FROM, MAX_KIND, MAX_SNIPPET, MAX_SOURCE, MAX_TITLE, PostedItem, clean_line, valid_https_url, valid_id};
 use crate::host::ForYouHost;
-use crate::http::{Request, Server};
+use crate::http::{Request, Responder, Server};
 use crate::log::Logger;
 use crate::token::{api_token_path, ensure_api_token, token_matches};
 use serde_json::{Map, Value, json};
@@ -78,8 +78,7 @@ pub fn start_server(options: ServerOptions) -> std::result::Result<Listening, St
             res.error(&GhostError::new("unauthorized", "A valid bearer token is required.", 401));
             return;
         }
-        let abort = res.peer_gone().unwrap_or_default();
-        let reply = dispatch(&host, &env, &home, &mut req, &abort);
+        let reply = dispatch(&host, &env, &home, &mut req, &res);
         match reply {
             Ok((status, body)) => res.json(status, &body),
             Err(err) => {
@@ -95,7 +94,8 @@ pub fn start_server(options: ServerOptions) -> std::result::Result<Listening, St
     Ok(Listening { port, token, server })
 }
 
-fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Request, abort: &Abort) -> Result<(u16, Value)> {
+fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Request, res: &Responder) -> Result<(u16, Value)> {
+    let caller_gone = || res.peer_gone().unwrap_or_default();
     let segs = req.segments();
     match (req.method.as_str(), segs.as_slice()) {
         ("GET", ["api", "status"]) => Ok((
@@ -136,7 +136,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
         }
         ("GET", ["api", "for-you"]) => {
             let force = req.query("refresh").is_some_and(|v| v == "1" || v == "true");
-            Ok((200, host.for_you(force, abort).to_json()))
+            let abort = if force { caller_gone() } else { Abort::new() };
+            Ok((200, host.for_you(force, &abort).to_json()))
         }
         ("POST", ["api", "for-you"]) => {
             let body = read_json_object(req, MAX_JSON_BODY)?;
@@ -173,7 +174,10 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
             let saved = host.post_for_you(PostedItem { id, kind, source, title, from, snippet, at: clock::now_ms(), url });
             Ok((201, json!({ "item": saved.to_json() })))
         }
-        ("POST", ["api", "for-you", "refresh"]) => Ok((200, host.refresh_for_you(abort).to_json())),
+        ("POST", ["api", "for-you", "refresh"]) => {
+            let abort = caller_gone();
+            Ok((200, host.refresh_for_you(&abort).to_json()))
+        }
         ("POST", ["api", "for-you", "done"]) => {
             let body = read_json_object(req, MAX_JSON_BODY)?;
             let id = body
@@ -199,7 +203,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 .and_then(Value::as_str)
                 .filter(|a| config::SOURCE_ACTIONS.contains(a))
                 .ok_or_else(|| GhostError::invalid("\"action\" must be archive, spam, trash, or block."))?;
-            let entry = host.act_for_you(id, action, abort)?;
+            let abort = caller_gone();
+            let entry = host.act_for_you(id, action, &abort)?;
             Ok((200, json!({ "ok": true, "entry": entry.to_json() })))
         }
         ("POST", ["api", "for-you", "undo"]) => {
@@ -209,7 +214,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 .and_then(Value::as_str)
                 .filter(|s| valid_id(s))
                 .ok_or_else(|| GhostError::invalid("\"id\" must be a valid action id."))?;
-            let entry = host.undo_for_you(id, abort)?;
+            let abort = caller_gone();
+            let entry = host.undo_for_you(id, &abort)?;
             Ok((200, json!({ "ok": true, "entry": entry.to_json() })))
         }
         ("GET", ["api", "for-you", "actions"]) => {
@@ -249,7 +255,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
             let body = read_json_object(req, MAX_JSON_BODY)?;
             let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
             let mark_reviewed = body.get("markReviewed").and_then(Value::as_bool).unwrap_or(false);
-            Ok((200, host.turn_context(prompt, mark_reviewed, abort)))
+            let abort = caller_gone();
+            Ok((200, host.turn_context(prompt, mark_reviewed, &abort)))
         }
         ("POST", ["api", "wake"]) => {
             let body = read_json_object(req, MAX_JSON_BODY)?;
@@ -262,7 +269,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
         ("POST", ["api", "decide"]) => {
             let body = read_json_object(req, MAX_DECIDE_BODY)?;
             let parsed = crate::decision::parse_request(&body).map_err(GhostError::invalid)?;
-            let resp = host.decide(&parsed, abort)?;
+            let abort = caller_gone();
+            let resp = host.decide(&parsed, &abort)?;
             let json = resp.to_http_json(parsed.batch).map_err(|msg| GhostError::new("decision_failed", msg, 502))?;
             Ok((200, json))
         }

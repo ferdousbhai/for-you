@@ -361,8 +361,48 @@ fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
             }
             crate::private_file::write_text_atomic(&dest, EMBEDDED_SKILL)
                 .map_err(|e| CliError::failure(format!("Cannot write {}: {e}", dest.display())))?;
-            let body = json!({ "ok": true, "path": dest.display().to_string() });
-            ctx.emit(&body, || Rendered::Secondary(format!("Installed for-you skill to {}.\n", dest.display())));
+
+            // Link into any installed harness skill directories (Claude Code, Codex) so all
+            // harnesses discover the canonical ~/.agents/skills/for-you skill automatically.
+            let mut linked = Vec::new();
+            #[cfg(unix)]
+            for harness_dir in [".claude", ".codex"] {
+                let root = ctx.runtime.home.join(harness_dir);
+                if !root.is_dir() {
+                    continue;
+                }
+                let skills_dir = root.join("skills");
+                if std::fs::create_dir_all(&skills_dir).is_err() {
+                    continue;
+                }
+                let link_path = skills_dir.join("for-you");
+                let target = std::path::Path::new("../../.agents/skills/for-you");
+                match std::fs::symlink_metadata(&link_path) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        if std::fs::read_link(&link_path).ok().as_deref() != Some(target) {
+                            let _ = std::fs::remove_file(&link_path);
+                            if std::os::unix::fs::symlink(target, &link_path).is_ok() {
+                                linked.push(link_path.display().to_string());
+                            }
+                        } else {
+                            linked.push(link_path.display().to_string());
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && std::os::unix::fs::symlink(target, &link_path).is_ok() => {
+                        linked.push(link_path.display().to_string());
+                    }
+                    _ => {}
+                }
+            }
+
+            let body = json!({ "ok": true, "path": dest.display().to_string(), "linked": linked });
+            ctx.emit(&body, || {
+                if linked.is_empty() {
+                    Rendered::Secondary(format!("Installed for-you skill to {}.\n", dest.display()))
+                } else {
+                    Rendered::Secondary(format!("Installed for-you skill to {} (linked: {}).\n", dest.display(), linked.join(", ")))
+                }
+            });
             Ok(EXIT_SUCCESS)
         }
         Some(other) => Err(CliError::usage(format!("for-you skill does not know \"{other}\"; use `for-you skill install`."))),
@@ -478,7 +518,8 @@ mod tests {
     #[test]
     fn skill_install_writes_skill_markdown_into_owner_home() {
         let dir = std::env::temp_dir().join(format!("for-you-skill-{}", crate::random::uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(".claude")).unwrap();
+        std::fs::create_dir_all(dir.join(".codex")).unwrap();
         let env = Env::new();
         let mut stdin = std::io::empty();
         let mut stdout = Vec::new();
@@ -500,6 +541,8 @@ mod tests {
         assert!(body.contains("name: for-you"));
         assert!(body.contains("google/gemini-decision-2"));
         assert!(body.contains("for-you decide"));
+        assert!(dir.join(".claude/skills/for-you/SKILL.md").is_file(), "Claude Code symlink should resolve SKILL.md");
+        assert!(dir.join(".codex/skills/for-you/SKILL.md").is_file(), "Codex symlink should resolve SKILL.md");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -745,7 +745,7 @@ fn classify_system_one_item(
     }
 }
 
-/// Stateful decision-model resolver and executor shared by `ghostd`.
+/// Stateful decision-model resolver and executor for `for-youd`.
 pub struct DecisionClient {
     env: Env,
     home: PathBuf,

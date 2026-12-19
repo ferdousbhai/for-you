@@ -515,12 +515,31 @@ BarWidget {
       if (root.popupOpen && !root.feedLive) loadingForYou.running = true
     }
   }
+  function formatAgentCommand(template, prompt) {
+    var replaced = false
+    var out = []
+    for (var i = 0; i < template.length; i++) {
+      var part = String(template[i])
+      if (part.indexOf("{prompt}") !== -1) {
+        out.push(part.replace("{prompt}", prompt))
+        replaced = true
+      } else {
+        out.push(part)
+      }
+    }
+    if (!replaced) out.push(prompt)
+    return out
+  }
+
   function handleAllForYou() {
     if (!fresh || forYouCount <= 0 || handleAllCommand.length === 0 || handlingForYou.running) return
     forYouError = ""
     handlingForYou.lastErr = ""
     close()
-    handlingForYou.command = handleAllCommand.concat(["Handle all For you items: run `for-you --json` and walk through them one by one."])
+    handlingForYou.command = formatAgentCommand(
+      handleAllCommand,
+      "Handle all For you items: run `for-you --refresh --json` and walk through them one by one (follow the `for-you` skill)."
+    )
     handlingForYou.running = true
   }
 
@@ -530,7 +549,7 @@ BarWidget {
     if (cleanId === "" || agentCommand.length === 0) return
     close()
     launchingAgent.running = false
-    launchingAgent.command = agentCommand.concat(["Regarding For you item " + cleanId + ": "])
+    launchingAgent.command = formatAgentCommand(agentCommand, "Regarding For you item " + cleanId + ": ")
     launchingAgent.running = true
   }
 

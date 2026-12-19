@@ -57,7 +57,7 @@ fn latest_versions(models: &[(String, String)]) -> Vec<(String, String)> {
     kept.into_iter().map(|at| models[at].clone()).collect()
 }
 
-/// Default cloud teacher model used by `ghost decide audit --teacher`.
+/// Default cloud teacher model used by `for-you decide audit --teacher`.
 const DEFAULT_TEACHER_MODEL: &str = "google/gemini-decision-2";
 /// Default stratified sample size for `--teacher`.
 const DEFAULT_AUDIT_SAMPLE: usize = 40;

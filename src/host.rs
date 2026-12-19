@@ -337,6 +337,7 @@ impl ForYouHost {
             "forYou": {
                 "autoReviewAt": cfg.for_you.auto_review_at,
                 "autoReviewCooldownHours": cfg.for_you.auto_review_cooldown.as_secs() / 3600,
+                "autoReviewCommand": cfg.for_you.auto_review_command,
                 "reminders": cfg.for_you.reminders,
             }
         })
@@ -424,14 +425,35 @@ impl ForYouHost {
         snapshot
     }
 
-    fn resolve_handle_all_command(&self, cfg: &crate::config::ConfigFile) -> Option<Vec<String>> {
+    /// Resolve the interactive agent command exposed to the minimalist bar UI (`agentCommand`).
+    /// Honors explicit `agentCommand` first; otherwise auto-detects installed agent harnesses
+    /// (`agy`, `claude`, `codex` in the user's terminal via `xdg-terminal-exec`, or `ghost-bar`).
+    fn resolve_interactive_agent_command(&self, cfg: &crate::config::ConfigFile) -> Option<Vec<String>> {
         if let Some(cmd) = cfg.agent_command.as_ref().filter(|cmd| !cmd.is_empty()) {
             return Some(cmd.clone());
         }
-        self.inner
-            .which_cache
-            .resolve("ghost", &self.inner.env)
-            .map(|_| vec!["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string()])
+        if self.inner.which_cache.resolve("xdg-terminal-exec", &self.inner.env).is_some() {
+            if self.inner.which_cache.resolve("agy", &self.inner.env).is_some() {
+                return Some(vec!["xdg-terminal-exec".into(), "agy".into(), "-i".into(), "{prompt}".into()]);
+            }
+            if self.inner.which_cache.resolve("claude", &self.inner.env).is_some() {
+                return Some(vec!["xdg-terminal-exec".into(), "claude".into(), "{prompt}".into()]);
+            }
+            if self.inner.which_cache.resolve("codex", &self.inner.env).is_some() {
+                return Some(vec!["xdg-terminal-exec".into(), "codex".into(), "{prompt}".into()]);
+            }
+        }
+        self.inner.which_cache.resolve("ghost-bar", &self.inner.env).map(|_| vec!["ghost-bar".into(), "--prefill".into(), "{prompt}".into()])
+    }
+
+    /// Resolve the unattended background command for `forYou.autoReviewAt`.
+    /// Harness-agnostic: requires explicit `forYou.autoReviewCommand` (or `agentCommand`) and
+    /// never silently assumes a specific agent binary.
+    fn resolve_auto_review_command(&self, cfg: &crate::config::ConfigFile) -> Option<Vec<String>> {
+        if let Some(cmd) = cfg.for_you.auto_review_command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            return Some(cmd.clone());
+        }
+        cfg.agent_command.as_ref().filter(|cmd| !cmd.is_empty()).cloned()
     }
 
     fn auto_review_timeout(&self) -> Duration {
@@ -442,16 +464,16 @@ impl ForYouHost {
         AUTO_REVIEW_TIMEOUT
     }
 
-    /// Launch `handle_all_command` on a background thread when `forYou.autoReviewAt` is configured
-    /// and at least that many decision-filtered items wait with at least one unreviewed/changed item.
-    /// Rolls back the claim via `unclaim_auto_review` only on launch/execution failure (never on
-    /// wait timeout, where an interactive turn like `ghost say --aside` may still be running or
-    /// awaiting owner approval in the background daemon).
+    /// Launch `forYou.autoReviewCommand` (or `agentCommand`) on a background thread when
+    /// `forYou.autoReviewAt` is configured and at least that many decision-filtered items wait with
+    /// at least one unreviewed/changed item. Rolls back the claim via `unclaim_auto_review` only on
+    /// launch/execution failure (never on wait timeout, where an interactive agent may still be
+    /// running or awaiting owner approval).
     fn maybe_trigger_auto_review(&self, cfg: &crate::config::ConfigFile) {
         let Some(threshold) = cfg.for_you.auto_review_at else {
             return;
         };
-        let Some(template) = self.resolve_handle_all_command(cfg) else {
+        let Some(template) = self.resolve_auto_review_command(cfg) else {
             return;
         };
         {
@@ -472,11 +494,10 @@ impl ForYouHost {
             }
             state.auto_review_in_flight = true;
         }
-        let prompt = if cfg.agent_command.is_none() {
-            format!("For you has {} items waiting: follow `ghost help review`.", claim.count)
-        } else {
-            format!("For you has {} items waiting: run `for-you --json` and walk through them one by one.", claim.count)
-        };
+        let prompt = format!(
+            "For you has {} items waiting: run `for-you --refresh --json` and walk through them one by one (follow the `for-you` skill).",
+            claim.count
+        );
         let argv = build_auto_review_argv(&template, &prompt);
         self.inner.logger.info(
             "auto-review triggered for waiting For you items",
@@ -825,10 +846,8 @@ impl ForYouHost {
             return;
         }
         let cfg = self.inner.config.current();
-        let configured_agent = cfg.agent_command.clone();
-        let has_ghost_bar = self.inner.which_cache.resolve("ghost-bar", &self.inner.env).is_some();
-        let agent_command = configured_agent.or_else(|| has_ghost_bar.then(|| vec!["ghost-bar".to_string(), "--prefill".to_string()]));
-        let handle_all_command = self.resolve_handle_all_command(&cfg);
+        let agent_command = self.resolve_interactive_agent_command(&cfg);
+        let handle_all_command = cfg.for_you.auto_review_command.clone().or_else(|| agent_command.clone());
         let snapshot = include_feed.then(|| self.inner.for_you.snapshot());
         let for_you_count = snapshot.as_ref().map_or_else(|| self.inner.for_you.count(), |s| s.items.len());
         let feed_body = snapshot.as_ref().map(render_feed_json);
@@ -1507,26 +1526,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         assert!(!ran_marker.exists(), "must not trigger when autoReviewAt is None");
 
-        // Case B: autoReviewAt is set, but agentCommand is absent and `ghost` is not on PATH -> handle_all_command is None.
+        // Case B: autoReviewAt is set without autoReviewCommand/agentCommand, even if `ghost` is on PATH ->
+        // harness-agnostic for-you must NOT silently invoke `ghost` or consume the claim!
+        let fake_ghost = dir.join("empty-bin/ghost");
+        std::fs::write(&fake_ghost, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", ghost_marker.display())).unwrap();
+        std::fs::set_permissions(&fake_ghost, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false, "autoReviewAt": 1 } }).to_string()).unwrap();
         host.config_store().reload_now();
         let _ = host.refresh_for_you(&Abort::new());
         std::thread::sleep(Duration::from_millis(80));
         assert!(!host.inner.state.lock().unwrap().auto_review_in_flight);
+        assert!(!ghost_marker.exists(), "for-you must not silently assume ghost when no command is configured");
 
-        // Case C: once `ghost` appears on PATH and cache invalidates (via config reload), default ghost command runs
-        // (proving Case B did NOT consume the auto-review claim!).
-        let fake_ghost = dir.join("empty-bin/ghost");
-        std::fs::write(&fake_ghost, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", ghost_marker.display())).unwrap();
-        std::fs::set_permissions(&fake_ghost, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false, "autoReviewAt": 2 } }).to_string()).unwrap();
+        // Case C: explicit `forYou.autoReviewCommand` runs with a harness-agnostic prompt
+        // (proving Case B did NOT consume the auto-review claim and `autoReviewCommand` works with any CLI!).
+        let fake_agent = dir.join("empty-bin/my-agent");
+        std::fs::write(&fake_agent, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", ghost_marker.display())).unwrap();
+        std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": {
+                    "reminders": false,
+                    "autoReviewAt": 2,
+                    "autoReviewCommand": [fake_agent.to_string_lossy(), "-p", "{prompt}"]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
         host.config_store().reload_now();
         let _ = host.refresh_for_you(&Abort::new());
-        wait_until("default ghost auto-review invoked", || ghost_marker.exists());
-        wait_until("default ghost worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+        wait_until("explicit autoReviewCommand invoked", || ghost_marker.exists());
+        wait_until("autoReviewCommand worker finishes", || !host.inner.state.lock().unwrap().auto_review_in_flight);
         let args = std::fs::read_to_string(&ghost_marker).unwrap();
-        assert!(args.contains("say --aside -q --"), "unexpected default ghost args: {args}");
-        assert!(args.contains("ghost help review"), "expected ghost help review prompt: {args}");
+        assert!(args.contains("for-you --refresh --json"), "expected harness-agnostic prompt: {args}");
+        assert!(!args.contains("ghost help review"), "prompt must never hardcode ghost: {args}");
+
+        // Case D: interactive bar UI auto-detects `agy`/`claude`/`codex` via `xdg-terminal-exec` when unconfigured.
+        for bin in ["xdg-terminal-exec", "agy"] {
+            let p = dir.join("empty-bin").join(bin);
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+        host.config_store().reload_now();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
 
         host.shutdown();
         mock.close();

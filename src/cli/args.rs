@@ -1,4 +1,4 @@
-//! The `ghost` command line's argument parser: strict, with bare words
+//! The `for-you` command line's argument parser: strict, with bare words
 //! allowed anywhere. `--name`, `--name=value` or `--name value`, the short
 //! `-h`, `-q` and `-v`, and `--` before words that start with a dash.
 use super::CliError;

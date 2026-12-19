@@ -51,13 +51,20 @@ pub struct SourceConfig {
 pub struct ForYouConfig {
     pub auto_review_at: Option<usize>,
     pub auto_review_cooldown: Duration,
+    /// Optional argv template invoked when `forYou.autoReviewAt` triggers in the background (`{prompt}` placeholder).
+    pub auto_review_command: Option<Vec<String>>,
     /// Whether to watch and surface due local Markdown reminders in `~/Documents/Reminders/*.md`.
     pub reminders: bool,
 }
 
 impl Default for ForYouConfig {
     fn default() -> Self {
-        Self { auto_review_at: None, auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS), reminders: true }
+        Self {
+            auto_review_at: None,
+            auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS),
+            auto_review_command: None,
+            reminders: true,
+        }
     }
 }
 
@@ -613,7 +620,7 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String> {
     let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
-    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours", "reminders"], "forYou.", path)?;
+    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours", "autoReviewCommand", "reminders"], "forYou.", path)?;
     let mut cfg = ForYouConfig::default();
     if let Some(at) = obj.get("autoReviewAt") {
         let count = at.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (MIN_AUTO_REVIEW_AT..=MAX_AUTO_REVIEW_AT).contains(n));
@@ -631,18 +638,21 @@ fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String>
         })?;
         cfg.auto_review_cooldown = Duration::from_secs(valid * 3600);
     }
+    if let Some(cmd) = obj.get("autoReviewCommand") {
+        cfg.auto_review_command = Some(parse_command_argv(cmd, "forYou.autoReviewCommand", path)?);
+    }
     if let Some(rem) = obj.get("reminders") {
         cfg.reminders = rem.as_bool().ok_or_else(|| format!("{path}: \"forYou.reminders\" must be a boolean."))?;
     }
     Ok(cfg)
 }
 
-fn parse_agent_command(raw: &Value, path: &str) -> Result<Vec<String>, String> {
+fn parse_command_argv(raw: &Value, field: &str, path: &str) -> Result<Vec<String>, String> {
     let words: Option<Vec<String>> =
         raw.as_array().and_then(|list| list.iter().map(|w| w.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect());
     words
         .filter(|w| !w.is_empty() && !w[0].starts_with('-'))
-        .ok_or_else(|| format!("{path}: \"agentCommand\" must be a non-empty argv array like [\"ghost-bar\", \"--prefill\", \"{{prompt}}\"]."))
+        .ok_or_else(|| format!("{path}: \"{field}\" must be a non-empty argv array like [\"agy\", \"-i\", \"{{prompt}}\"]."))
 }
 
 /// The owner's decision model choice: `local` (`Some(None)`), or `<provider>/<model>` (`Some(Some(named))`).
@@ -689,7 +699,7 @@ fn validate_config(parsed: &Value, shown: &str) -> Result<ConfigFile, String> {
         config.for_you = parse_for_you_config(for_you, shown)?;
     }
     if let Some(agent) = file.get("agentCommand") {
-        config.agent_command = Some(parse_agent_command(agent, shown)?);
+        config.agent_command = Some(parse_command_argv(agent, "agentCommand", shown)?);
     }
     Ok(config)
 }
@@ -914,7 +924,17 @@ pub fn import_from_ghost_config(env: &Env, home: &Path) -> Result<Vec<String>, S
             if let Some(val) = obj.get(key)
                 && !keys.contains_key(key)
             {
-                keys.insert(key.to_string(), val.clone());
+                let mut migrated = val.clone();
+                // Explicit Ghost migration: preserve Ghost as the background auto-review handler
+                // only when importing `forYou.autoReviewAt` from Ghost's own config.
+                if key == "forYou"
+                    && let Some(fy) = migrated.as_object_mut()
+                    && fy.contains_key("autoReviewAt")
+                    && !fy.contains_key("autoReviewCommand")
+                {
+                    fy.insert("autoReviewCommand".to_string(), serde_json::json!(["ghost", "say", "--aside", "-q", "--", "{prompt}"]));
+                }
+                keys.insert(key.to_string(), migrated);
                 imported.push(key.to_string());
                 changed = true;
             }
@@ -998,12 +1018,24 @@ mod tests {
         assert_eq!(loaded.decision_model.as_deref(), Some("google/gemini-decision-2"));
         assert_eq!(read_events(&loaded.config_path).unwrap().len(), 1);
         assert_eq!(read_sources(&loaded.config_path).unwrap().len(), 1);
-        assert!(read_for_you_config(&loaded.config_path).unwrap().reminders);
+        let fy = read_for_you_config(&loaded.config_path).unwrap();
+        assert!(fy.reminders);
+        assert_eq!(fy.auto_review_at, Some(10));
+        assert_eq!(
+            fy.auto_review_command.as_deref(),
+            Some(&["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string(), "{prompt}".to_string()][..])
+        );
 
         save_reminders_enabled(&env, &dir, false).unwrap();
         assert!(!read_for_you_config(&loaded.config_path).unwrap().reminders);
         save_reminders_enabled(&env, &dir, true).unwrap();
-        assert!(read_for_you_config(&loaded.config_path).unwrap().reminders);
+        let fy = read_for_you_config(&loaded.config_path).unwrap();
+        assert!(fy.reminders);
+        assert_eq!(fy.auto_review_at, Some(10));
+        assert_eq!(
+            fy.auto_review_command.as_deref(),
+            Some(&["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string(), "{prompt}".to_string()][..])
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1056,11 +1088,22 @@ mod tests {
         let waiter_store = store.clone();
         let waiter_stop = stop.clone();
         let waiter = std::thread::spawn(move || waiter_store.wait_update(seen3, &waiter_stop));
-        crate::private_file::write_json_atomic(&cfg_path, &json!({ "agentCommand": ["ghost-bar", "--prefill"] })).unwrap();
+        crate::private_file::write_json_atomic(
+            &cfg_path,
+            &json!({
+                "agentCommand": ["agy", "-i", "{prompt}"],
+                "forYou": { "autoReviewAt": 5, "autoReviewCommand": ["claude", "-p", "{prompt}"] }
+            }),
+        )
+        .unwrap();
         let recovered = waiter.join().unwrap().expect("expected recovery update");
         assert!(recovered.error.is_none());
         assert!(recovered.config.sources.is_empty());
-        assert_eq!(recovered.config.agent_command.as_deref(), Some(&["ghost-bar".to_string(), "--prefill".to_string()][..]));
+        assert_eq!(recovered.config.agent_command.as_deref(), Some(&["agy".to_string(), "-i".to_string(), "{prompt}".to_string()][..]));
+        assert_eq!(
+            recovered.config.for_you.auto_review_command.as_deref(),
+            Some(&["claude".to_string(), "-p".to_string(), "{prompt}".to_string()][..])
+        );
 
         // Aborting wakes a blocked wait_update promptly and returns None.
         let seen4 = recovered.generation;

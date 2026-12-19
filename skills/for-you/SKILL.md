@@ -5,7 +5,7 @@ description: Set up and triage cross-app attention items (Gmail/Calendar, iCloud
 
 # For you (`for-you`)
 
-Cross-app attention and decision hub (`for-youd` daemon on `127.0.0.1:7719` + `for-you` CLI + Omarchy bar widget). Works standalone or with any agent.
+Cross-app attention and decision hub (`for-youd` daemon on `127.0.0.1:7719` + `for-you` CLI + minimalist Omarchy bar widget + agent skill). Harness-agnostic by design: works standalone or directly with `agy`, Claude Code, Codex, Ghost, or any custom script.
 
 ## First-time setup & connecting optional apps
 
@@ -43,13 +43,15 @@ Every app integration is optional — never install tools the user does not use.
 - `for-you wake [--source <name>] [--app <app>] [--subcommand <sub>]` — wake matching pollers immediately after you mutate mail/chats/issues.
 - `for-you context "<prompt>"` — return the bounded `<for-you>` (or `<inbox>`) context block for the current turn.
 
-## Review workflow
+## Review workflow & harness handoff
 
 When asked to review or handle For you items:
 1. Run `for-you --refresh --json`.
 2. Read the underlying source items (read-only) before proposing actions.
 3. Ask the owner to approve actions one decision at a time, showing exact recipient and draft/action before sending, deleting, or archiving.
 4. Execute only approved actions, mark handled items `for-you done <id>`, and call `for-you wake --app <cli>` if you mutated a source app.
+
+Install this skill across all detected harnesses (`~/.agents/skills/for-you/SKILL.md` plus symlinks for `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present) with `for-you skill install`. To connect the bar widget or unattended `forYou.autoReviewAt` to any harness, configure `agentCommand` and/or `forYou.autoReviewCommand` with `{prompt}` in `~/.config/for-you/config.json` (e.g., `["agy", "-p", "{prompt}"]`, `["claude", "-p", "{prompt}"]`, `["codex", "exec", "{prompt}"]`, or `["ghost", "say", "--aside", "-q", "--", "{prompt}"]`).
 
 ## Decision model (`for-you decide`)
 

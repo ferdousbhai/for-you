@@ -1,12 +1,10 @@
-//! TLS to a ghost on another machine, by the system's libcurl: it connects,
+//! HTTPS transport backed by the system's libcurl: it connects,
 //! verifies the certificate against the system's trust store and the name
 //! asked for, and from then on carries bytes; the HTTP over them is `http`'s.
 //!
-//! libcurl and not a TLS library of Ghost's own, because every machine with
-//! Ghost has it (the package depends on `curl`), and not the system's OpenSSL
-//! directly, because Omarchy builds a package once and installs it where
-//! OpenSSL is another major version: `libcurl.so.4` and its symbols are the
-//! same on both, whichever OpenSSL it was built with.
+//! Uses `libcurl` rather than linking OpenSSL directly so binaries stay
+//! portable across OpenSSL minor/major upgrades (`libcurl.so.4` keeps a
+//! stable ABI).
 use crate::abort::Abort;
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::io::{self, Read, Write};

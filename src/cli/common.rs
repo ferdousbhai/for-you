@@ -26,7 +26,7 @@ pub(crate) fn typed_line(reader: &mut dyn Read) -> String {
 /// Maximum bytes read from a single CLI argument file (16 MiB).
 const MAX_ARG_FILE_BYTES: u64 = 16 * 1_048_576;
 
-/// A file named on the command line, read before ghostd is asked: one that
+/// A file named on the command line, read before `for-youd` is asked: one that
 /// cannot be read or exceeds the size cap is a usage error.
 pub(crate) fn read_argument_file(path: &str) -> Result<String, CliError> {
     let file = std::fs::File::open(path).map_err(|error| CliError::usage(format!("Cannot read {path}: {error}")))?;

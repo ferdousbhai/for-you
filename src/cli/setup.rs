@@ -67,7 +67,7 @@ fn try_daemon_put(ctx: &mut Context, path: &str, body: &Value) -> Result<Value, 
     client.request("PUT", path, Some(body), Some(Duration::from_secs(10))).map_err(|e| e.to_string())
 }
 
-/// Run a tiny 1-item classification through `ghostd` to prove the active decision model works end-to-end.
+/// Run a tiny 1-item classification through `for-youd` to prove the active decision model works end-to-end.
 fn verify_decision_smoke(ctx: &mut Context) -> Result<(String, String), String> {
     let payload = json!({
         "state": {
@@ -233,10 +233,21 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
         }
     ]);
 
+    let detected_agents: Vec<&str> =
+        ["agy", "claude", "codex", "ghost"].into_iter().filter(|bin| crate::env::which(bin, ctx.runtime.env).is_some()).collect();
+    let cfg_path = config::config_path(ctx.runtime.env, ctx.runtime.home);
+    let loaded_agent = config::load_config(&config::Overrides::default(), ctx.runtime.env, ctx.runtime.home).ok().and_then(|c| c.agent_command);
+    let loaded_auto_review = config::read_for_you_config(&cfg_path).ok().and_then(|fy| fy.auto_review_command);
+
     json!({
         "daemon": {
             "reachable": daemon_reachable,
             "serviceActive": setup::systemd_unit_active("for-youd.service", ctx.runtime.env),
+        },
+        "agents": {
+            "detected": detected_agents,
+            "agentCommand": loaded_agent,
+            "autoReviewCommand": loaded_auto_review,
         },
         "ghostImportAvailable": {
             "available": !ghost_import_keys.is_empty(),

@@ -41,4 +41,6 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     let widget_qml = std::fs::read_to_string(dir.join("Widget.qml")).unwrap();
     assert!(widget_qml.contains("/feed.json"), "Widget.qml must watch runtime feed.json for instant open");
     assert!(widget_qml.contains("feedLive"), "Widget.qml must guard CLI fallback on feedLive");
+    assert!(widget_qml.contains("formatAgentCommand"), "Widget.qml must substitute {{prompt}} in harness-agnostic agentCommand");
+    assert!(!widget_qml.to_ascii_lowercase().contains("ghost"), "Widget.qml must stay harness-agnostic");
 }

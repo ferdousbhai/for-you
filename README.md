@@ -1,6 +1,6 @@
 # for-you
 
-Cross-app attention and decision hub for Linux/Omarchy — usable standalone, from the Omarchy bar (`ferdousbhai.for-you`), or by any coding agent (`ghost`, `agy`, Claude Code, Codex) via CLI or skill.
+Cross-app attention and decision hub for Linux/Omarchy — harness-agnostic by design: ships with its own CLI (`for-you`), minimalist bar UI (`ferdousbhai.for-you`), and agent skill (`skills/for-you/SKILL.md`), usable standalone or directly with `agy`, Claude Code, Codex, Ghost, or any custom script.
 
 ## What it does
 
@@ -26,7 +26,7 @@ Or from a local clone:
 bash install.sh
 ```
 
-`install.sh` builds and installs `for-you` & `for-youd`, enables `for-youd.service`, installs the Omarchy bar plugin (`ferdousbhai.for-you`) and agent skill (`~/.agents/skills/for-you/SKILL.md`), and launches the guided `for-you setup` wizard right away:
+`install.sh` builds and installs `for-you` & `for-youd`, enables `for-youd.service`, installs the Omarchy bar plugin (`ferdousbhai.for-you`) and agent skill (`~/.agents/skills/for-you/SKILL.md`, automatically linked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches the guided `for-you setup` wizard right away:
 1. Choose **Local `ghost-decision-0.8b`** or **Cloud Gemini Decision 2 (`google/gemini-decision-2`)** (or skip).
 2. Pick **only the optional apps you use** (already signed-in apps connect in one Enter; missing selected apps install in one batched command).
 3. Sign in only to the apps you picked (including auto-detecting `~/Downloads/client_secret*.json` for Google) and verify For you live.
@@ -48,6 +48,26 @@ for-you setup --decision local --apps ready --yes --json
 
 `for-you setup --status --json` is self-describing (`decision.options`, per-app `installCommand` / `terminalInstallCommand` / `authCommand` / `terminalAuthCommand`, `localFiles`, `agentGuide`, and `recommendedNextSteps`) and never blocks on stdin in non-interactive mode.
 
+## Harness-agnostic agent handoff (optional)
+
+`for-you` never assumes a specific agent harness. By default, clicking an item's agent button or **Handle all** in the bar widget launches whichever interactive harness is installed (`agy`, `claude`, or `codex` in your terminal via `xdg-terminal-exec`, or `ghost-bar`), or you can set `agentCommand` and `forYou.autoReviewCommand` explicitly in `~/.config/for-you/config.json` (with `{prompt}` substitution):
+
+```json
+{
+  "agentCommand": ["xdg-terminal-exec", "agy", "-i", "{prompt}"],
+  "forYou": {
+    "autoReviewAt": 6,
+    "autoReviewCommand": ["claude", "-p", "{prompt}"]
+  }
+}
+```
+
+Examples for any harness:
+- **agy**: `["xdg-terminal-exec", "agy", "-i", "{prompt}"]` (interactive) / `["agy", "-p", "{prompt}"]` (background)
+- **Claude Code**: `["xdg-terminal-exec", "claude", "{prompt}"]` (interactive) / `["claude", "-p", "{prompt}"]` (background)
+- **Codex**: `["xdg-terminal-exec", "codex", "{prompt}"]` (interactive) / `["codex", "exec", "{prompt}"]` (background)
+- **Ghost**: `["ghost-bar", "--prefill", "{prompt}"]` (interactive) / `["ghost", "say", "--aside", "-q", "--", "{prompt}"]` (background)
+
 ## Managing the local decision model
 
 - **Install, update, or remove via `omarchy-local-ai`** (delegated automatically by `for-you setup`):
@@ -57,7 +77,7 @@ for-you setup --decision local --apps ready --yes --json
   for-you setup --remove-decision        # runs `omarchy-local-ai remove ghost-decision-0.8b` (also cleans up any legacy unit)
   ```
 - **No `omarchy-local-ai` on your machine?** Use cloud Gemini Decision 2 (`for-you setup --decision google --yes`) or run any `llama-server` with a native decision GGUF and point `LLAMA_DECISION_BASE_URL` at it (e.g. `http://127.0.0.1:9932`).
-- **Retrain on your overrides and/or Neon/Gemini Decision 2 labels** (via [ghost-decision](https://github.com/ferdousbhai/ghost-decision)):
+- **Retrain on your overrides and/or Gemini Decision 2 labels** (via [ghost-decision](https://github.com/ferdousbhai/ghost-decision)):
   ```sh
   for-you decide audit --teacher --export ~/.local/state/for-you/feedback.jsonl
   # Follow https://github.com/ferdousbhai/ghost-decision to distill, fine-tune, and publish

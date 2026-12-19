@@ -906,6 +906,7 @@ struct State {
     dup_pairs: HashMap<String, bool>,
     auto_review_last_at: i64,
     auto_review_seen: HashMap<String, String>,
+    auto_review_gen: u64,
     snapshot: Snapshot,
     dirty: DirtyState,
     save_gen: u64,
@@ -916,6 +917,7 @@ struct State {
 pub struct AutoReviewClaim {
     pub count: usize,
     pub new_count: usize,
+    generation: u64,
     prev_last_at: i64,
     prev_seen: HashMap<String, String>,
 }
@@ -3172,8 +3174,14 @@ impl ForYou {
         if new_count == 0 {
             return None;
         }
-        let claim =
-            AutoReviewClaim { count: tokens.len(), new_count, prev_last_at: state.auto_review_last_at, prev_seen: state.auto_review_seen.clone() };
+        state.auto_review_gen = state.auto_review_gen.wrapping_add(1);
+        let claim = AutoReviewClaim {
+            count: tokens.len(),
+            new_count,
+            generation: state.auto_review_gen,
+            prev_last_at: state.auto_review_last_at,
+            prev_seen: state.auto_review_seen.clone(),
+        };
         state.auto_review_last_at = now;
         for (id, tok) in tokens {
             state.auto_review_seen.insert(id, tok);
@@ -3185,12 +3193,19 @@ impl ForYou {
     }
 
     /// Roll back an auto-review claim when no lane was available to run it.
-    pub fn unclaim_auto_review(&self, claim: AutoReviewClaim) {
+    /// Returns `false` without mutating state if a newer claim or `mark_auto_reviewed()`
+    /// already superseded this claim.
+    pub fn unclaim_auto_review(&self, claim: AutoReviewClaim) -> bool {
         let mut state = self.state.lock().unwrap();
+        if state.auto_review_gen != claim.generation {
+            return false;
+        }
+        state.auto_review_gen = state.auto_review_gen.wrapping_add(1);
         state.auto_review_last_at = claim.prev_last_at;
         state.auto_review_seen = claim.prev_seen;
         state.dirty.core = true;
         self.save_and_unlock(state);
+        true
     }
 
     /// Record that a review (`ghost help review`) just ran over the current filtered items so
@@ -3201,6 +3216,7 @@ impl ForYou {
             return;
         }
         let tokens: Vec<(String, String)> = state.snapshot.items.iter().map(|item| (item.id.clone(), item_review_token(&state, item))).collect();
+        state.auto_review_gen = state.auto_review_gen.wrapping_add(1);
         state.auto_review_last_at = clock::now_ms();
         for (id, tok) in tokens {
             state.auto_review_seen.insert(id, tok);
@@ -6003,9 +6019,13 @@ mod tests {
         }
         let claim = store.claim_auto_review(6, Duration::from_secs(3600)).expect("claim at 6");
         assert_eq!((claim.count, claim.new_count), (6, 6));
-        store.unclaim_auto_review(claim);
+        assert!(store.unclaim_auto_review(claim));
         let claim2 = store.claim_auto_review(6, Duration::from_secs(3600)).expect("re-claim after rollback");
         assert_eq!((claim2.count, claim2.new_count), (6, 6));
+
+        // Once mark_auto_reviewed() advances state, rolling back the older claim is a no-op.
+        store.mark_auto_reviewed();
+        assert!(!store.unclaim_auto_review(claim2));
 
         // Cooldown blocks immediate re-trigger even with a new item.
         {

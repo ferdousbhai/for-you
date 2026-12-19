@@ -28,6 +28,8 @@ struct State {
     shutting_down: bool,
     debouncer_active: bool,
     auto_review_in_flight: bool,
+    #[cfg(test)]
+    auto_review_timeout: Option<Duration>,
     inbox: Option<Arc<Inbox>>,
     poll_control: Option<PollControl>,
     decision_model: Option<String>,
@@ -432,9 +434,19 @@ impl ForYouHost {
             .map(|_| vec!["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string()])
     }
 
+    fn auto_review_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = self.inner.state.lock().unwrap().auto_review_timeout {
+            return timeout;
+        }
+        AUTO_REVIEW_TIMEOUT
+    }
+
     /// Launch `handle_all_command` on a background thread when `forYou.autoReviewAt` is configured
     /// and at least that many decision-filtered items wait with at least one unreviewed/changed item.
-    /// Rolls back the claim via `unclaim_auto_review` if spawning or execution fails.
+    /// Rolls back the claim via `unclaim_auto_review` only on launch/execution failure (never on
+    /// wait timeout, where an interactive turn like `ghost say --aside` may still be running or
+    /// awaiting owner approval in the background daemon).
     fn maybe_trigger_auto_review(&self, cfg: &crate::config::ConfigFile) {
         let Some(threshold) = cfg.for_you.auto_review_at else {
             return;
@@ -482,13 +494,14 @@ impl ForYouHost {
             }
             let _guard = InFlightGuard(host.clone());
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let timeout = host.auto_review_timeout();
             let exit = crate::process::run_process(
                 crate::process::ProcessOptions {
                     argv: &argv_refs,
                     cwd: &host.inner.owner_home,
                     env: &host.inner.env,
                     abort: &host.inner.shutdown_abort,
-                    timeout: Some(AUTO_REVIEW_TIMEOUT),
+                    timeout: Some(timeout),
                     stdin: None,
                     merge_stderr: false,
                     tick: false,
@@ -498,13 +511,23 @@ impl ForYouHost {
             if host.inner.shutdown_abort.is_aborted() {
                 return;
             }
-            let succeeded = exit.spawn_error.is_none() && !exit.timed_out && exit.signal.is_none() && exit.code == Some(0);
+            if exit.timed_out {
+                host.inner.logger.info(
+                    "auto-review command still running at wait timeout; keeping claim",
+                    json!({ "command": argv.first(), "timeoutSecs": timeout.as_secs() }),
+                );
+                return;
+            }
+            let succeeded = exit.spawn_error.is_none() && exit.signal.is_none() && exit.code == Some(0);
             if !succeeded {
-                if let Some(claim) = worker_claim.lock().unwrap().take() {
-                    host.inner.for_you.unclaim_auto_review(claim);
-                }
+                let rolled_back = worker_claim.lock().unwrap().take().is_some_and(|claim| host.inner.for_you.unclaim_auto_review(claim));
+                let message = if rolled_back {
+                    "auto-review command failed; claim rolled back"
+                } else {
+                    "auto-review command failed after review started; keeping claim"
+                };
                 host.inner.logger.warn(
-                    "auto-review command failed; claim rolled back",
+                    message,
                     json!({
                         "command": argv.first(),
                         "code": exit.code,
@@ -1508,5 +1531,117 @@ mod tests {
         host.shutdown();
         mock.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_review_keeps_claim_on_timeout_and_after_mark_auto_reviewed() {
+        let dir = std::env::temp_dir().join(format!("for-you-host-autoreview-keep-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        let runs_log = dir.join("runs.log");
+
+        // 1. Long-running / waiting-on-approval command times out -> claim MUST be kept (no duplicate launch).
+        let slow_script = format!("printf 'slow\\n' >> '{}'; sleep 5", runs_log.display());
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 4 },
+                "agentCommand": ["/bin/sh", "-c", slow_script, "sh"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock = mock_keep_decision_server();
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path.clone(),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+        host.inner.state.lock().unwrap().auto_review_timeout = Some(Duration::from_millis(150));
+
+        let now = clock::now_ms();
+        post_worker_item(&host, "worker:t1", "Slow 1", now);
+        post_worker_item(&host, "worker:t2", "Slow 2", now + 1);
+        let _ = host.refresh_for_you(&Abort::new());
+        wait_until("slow auto-review started", || runs_log.exists());
+        wait_until("slow auto-review timed out", || !host.inner.state.lock().unwrap().auto_review_in_flight);
+
+        // Subsequent refreshes (even with a 3rd new item) must NOT re-trigger within the cooldown.
+        post_worker_item(&host, "worker:t3", "Slow 3", now + 2);
+        let _ = host.refresh_for_you(&Abort::new());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&runs_log).unwrap().lines().count(), 1, "timeout must keep claim instead of spawning duplicates");
+        host.shutdown();
+
+        // 2. Non-zero exit AFTER `mark_auto_reviewed()` (e.g. daemon accepted turn & fetched context,
+        // then CLI runtime failed later) must NOT roll back the review state.
+        let dir2 = std::env::temp_dir().join(format!("for-you-host-autoreview-marked-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir2.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir2.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir2.join("runtime")).unwrap();
+        let cfg_path2 = dir2.join("config/for-you/config.json");
+        let started_marker = dir2.join("started");
+        let proceed_marker = dir2.join("proceed");
+        let runs_log2 = dir2.join("runs.log");
+        let race_script = format!(
+            "printf 'run\\n' >> '{}'; : > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; exit 1",
+            runs_log2.display(),
+            started_marker.display(),
+            proceed_marker.display()
+        );
+        std::fs::write(
+            &cfg_path2,
+            json!({
+                "forYou": { "reminders": false, "autoReviewAt": 2, "autoReviewCooldownHours": 4 },
+                "agentCommand": ["/bin/sh", "-c", race_script, "sh"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut env2 = env;
+        env2.insert("XDG_DATA_HOME".into(), dir2.join("data").to_string_lossy().into_owned());
+        env2.insert("XDG_CONFIG_HOME".into(), dir2.join("config").to_string_lossy().into_owned());
+        env2.insert("XDG_RUNTIME_DIR".into(), dir2.join("runtime").to_string_lossy().into_owned());
+
+        let host2 = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir2.join("data/for-you"),
+            config_path: cfg_path2,
+            owner_home: dir2.clone(),
+            env: env2,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+        post_worker_item(&host2, "worker:m1", "Marked 1", now);
+        post_worker_item(&host2, "worker:m2", "Marked 2", now + 1);
+        let _ = host2.refresh_for_you(&Abort::new());
+        wait_until("marked auto-review started", || started_marker.exists());
+        // Simulate `ghostd` calling POST /api/context with markReviewed=true before the turn errors out.
+        host2.for_you_store().mark_auto_reviewed();
+        std::fs::write(&proceed_marker, "go").unwrap();
+        wait_until("marked auto-review exited", || !host2.inner.state.lock().unwrap().auto_review_in_flight);
+
+        let _ = host2.refresh_for_you(&Abort::new());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(std::fs::read_to_string(&runs_log2).unwrap().lines().count(), 1, "non-zero exit after mark_auto_reviewed must not roll back");
+
+        host2.shutdown();
+        mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

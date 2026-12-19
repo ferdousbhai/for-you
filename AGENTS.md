@@ -25,10 +25,11 @@ Standalone local-first attention and decision daemon (`for-youd`), CLI (`for-you
 ## Verification
 
 ```sh
+bin/check-deps
 cargo fmt --all --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 cargo build --release --locked
-bash -n install.sh
+bash -n install.sh bin/check-deps
 omarchy plugin validate plugin
 ```

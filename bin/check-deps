@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Enforce Cargo.lock external dependency count ceiling and banned crate list.
+set -euo pipefail
+
+cd -- "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+
+lockfile="${1:-Cargo.lock}"
+max_ext=17
+banned=(
+  tokio
+  reqwest
+  ureq
+  zbus
+  clap
+  dirs
+  chrono
+  tempfile
+  anyhow
+  thiserror
+  opendal
+)
+
+if [[ ! -f "$lockfile" ]]; then
+  printf 'deps budget FAILED: lockfile not found: %s\n' "$lockfile" >&2
+  exit 1
+fi
+
+awk -v max_ext="$max_ext" -v banned_list="${banned[*]}" -v lockfile="$lockfile" '
+  BEGIN {
+    n = split(banned_list, arr, " ")
+    for (i = 1; i <= n; i++) {
+      if (arr[i] != "") banned[arr[i]] = 1
+    }
+  }
+  function finish_pkg() {
+    if (in_pkg && is_ext) {
+      ext++
+      if (name in banned && !(name in seen_banned)) {
+        seen_banned[name] = 1
+        found_banned[++found_count] = name
+      }
+    }
+  }
+  /^\[\[package\]\]$/ {
+    finish_pkg()
+    in_pkg = 1
+    name = ""
+    is_ext = 0
+    next
+  }
+  in_pkg && /^name = "/ {
+    name = $0
+    sub(/^name = "/, "", name)
+    sub(/"$/, "", name)
+  }
+  in_pkg && /^source = "/ {
+    is_ext = 1
+  }
+  END {
+    finish_pkg()
+    if (ext == 0) {
+      printf "deps budget FAILED: no external packages parsed from %s\n", lockfile > "/dev/stderr"
+      exit 1
+    }
+    fail = 0
+    if (found_count > 0) {
+      printf "deps budget FAILED: banned crate(s) in %s:", lockfile > "/dev/stderr"
+      for (i = 1; i <= found_count; i++) printf " %s", found_banned[i] > "/dev/stderr"
+      printf "\n" > "/dev/stderr"
+      fail = 1
+    }
+    if (ext > max_ext) {
+      printf "deps budget FAILED: %d external crates in %s exceeds ceiling %d\n", ext, lockfile, max_ext > "/dev/stderr"
+      fail = 1
+    }
+    if (fail) exit 1
+    printf "deps budget ok: %d/%d external crates in %s (0 banned)\n", ext, max_ext, lockfile
+  }
+' "$lockfile"

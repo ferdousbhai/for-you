@@ -16,6 +16,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install libcurl dev
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+      - name: Dependency budget
+        run: |
+          bash -n bin/check-deps
+          bin/check-deps
       - name: Format check
         run: cargo fmt --all --check
       - name: Clippy

@@ -148,6 +148,12 @@ if (( ! SKIP_PLUGIN )) && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/om
   install -Dm644 "$BUILD_DIR/plugin/Widget.qml" "$PLUGIN_DST/Widget.qml"
   install -Dm644 "$BUILD_DIR/plugin/Card.qml" "$PLUGIN_DST/Card.qml"
   install -Dm644 "$BUILD_DIR/plugin/i18n/en.json" "$PLUGIN_DST/i18n/en.json"
+  if command -v omarchy >/dev/null 2>&1; then
+    SHELL_CFG="$CONFIG_HOME/omarchy/shell.json"
+    if [[ ! -f "$SHELL_CFG" ]] || ! grep -q '"ferdousbhai\.for-you"' "$SHELL_CFG" 2>/dev/null; then
+      omarchy bar put ferdousbhai.for-you >&2 || true
+    fi
+  fi
   log "Installed Omarchy bar plugin to $PLUGIN_DST."
 fi
 

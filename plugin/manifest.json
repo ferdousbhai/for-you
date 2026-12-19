@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ferdousbhai.for-you",
   "name": "For you",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "Ferdous Bhai",
   "license": "Apache-2.0",
   "description": "Local-first attention hub in the bar: neutral inbox glyph with a corner urgent dot when curated items wait. Hover previews items; left click pins the card with Open, Ask, Snooze 24h, Archive, Done, Refresh, and Undo; right click opens settings and the decision model switcher. Needs the for-you package.",

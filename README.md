@@ -56,11 +56,15 @@ for-you setup --decision local --apps ready --yes --json
 {
   "agentCommand": ["xdg-terminal-exec", "agy", "-i", "{prompt}"],
   "forYou": {
+    "batchSettleSeconds": 20,
+    "batchMaxWaitSeconds": 600,
     "autoReviewAt": 6,
     "autoReviewCommand": ["claude", "-p", "{prompt}"]
   }
 }
 ```
+
+Background firehose arrivals batch in a sliding quiet settle window (`forYou.batchSettleSeconds`, default `20 s`) capped at `forYou.batchMaxWaitSeconds` (default `600 s` / 10 min) before waking the decision model, while explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
 
 Examples for any harness:
 - **agy**: `["xdg-terminal-exec", "agy", "-i", "{prompt}"]` (interactive) / `["agy", "-p", "{prompt}"]` (background)

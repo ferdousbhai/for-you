@@ -51,7 +51,7 @@ When asked to review or handle For you items:
 3. Ask the owner to approve actions one decision at a time, showing exact recipient and draft/action before sending, deleting, or archiving.
 4. Execute only approved actions, mark handled items `for-you done <id>`, and call `for-you wake --app <cli>` if you mutated a source app.
 
-Install this skill across all detected harnesses (`~/.agents/skills/for-you/SKILL.md` plus symlinks for `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present) with `for-you skill install`. To connect the bar widget or unattended `forYou.autoReviewAt` to any harness, configure `agentCommand` and/or `forYou.autoReviewCommand` with `{prompt}` in `~/.config/for-you/config.json` (e.g., `["agy", "-p", "{prompt}"]`, `["claude", "-p", "{prompt}"]`, `["codex", "exec", "{prompt}"]`, or `["ghost", "say", "--aside", "-q", "--", "{prompt}"]`).
+Install this skill across all detected harnesses (`~/.agents/skills/for-you/SKILL.md` plus symlinks for `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present) with `for-you skill install`. To tune background firehose batching or connect the bar widget / unattended `forYou.autoReviewAt` to any harness, configure `forYou.batchSettleSeconds` (default `20`), `forYou.batchMaxWaitSeconds` (default `600`), `agentCommand`, and/or `forYou.autoReviewCommand` with `{prompt}` in `~/.config/for-you/config.json` (e.g., `["agy", "-p", "{prompt}"]`, `["claude", "-p", "{prompt}"]`, `["codex", "exec", "{prompt}"]`, or `["ghost", "say", "--aside", "-q", "--", "{prompt}"]`).
 
 ## Decision model (`for-you decide`)
 

@@ -21,10 +21,14 @@ const DEFAULT_SOURCE_EVERY: Duration = Duration::from_secs(5 * 60);
 const MIN_SOURCE_EVERY_SECS: u64 = 30;
 const MAX_SOURCE_EVERY_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_AUTO_REVIEW_COOLDOWN_SECS: u64 = 4 * 60 * 60;
+pub const DEFAULT_BATCH_SETTLE_SECS: u64 = 20;
+pub const DEFAULT_BATCH_MAX_WAIT_SECS: u64 = 10 * 60;
 const MIN_AUTO_REVIEW_AT: usize = 1;
 const MAX_AUTO_REVIEW_AT: usize = 100;
 const MIN_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 1;
 const MAX_AUTO_REVIEW_COOLDOWN_HOURS: u64 = 168;
+const MAX_BATCH_SETTLE_SECS: u64 = 600;
+const MAX_BATCH_MAX_WAIT_SECS: u64 = 3600;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
@@ -53,6 +57,10 @@ pub struct ForYouConfig {
     pub auto_review_cooldown: Duration,
     /// Optional argv template invoked when `forYou.autoReviewAt` triggers in the background (`{prompt}` placeholder).
     pub auto_review_command: Option<Vec<String>>,
+    /// Sliding quiet settle window before background firehose arrivals wake the decision model (`0` = fast debounce).
+    pub batch_settle: Duration,
+    /// Hard upper bound on how long background firehose arrivals wait before flushing even under continuous traffic.
+    pub batch_max_wait: Duration,
     /// Whether to watch and surface due local Markdown reminders in `~/Documents/Reminders/*.md`.
     pub reminders: bool,
 }
@@ -63,6 +71,8 @@ impl Default for ForYouConfig {
             auto_review_at: None,
             auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS),
             auto_review_command: None,
+            batch_settle: Duration::from_secs(DEFAULT_BATCH_SETTLE_SECS),
+            batch_max_wait: Duration::from_secs(DEFAULT_BATCH_MAX_WAIT_SECS),
             reminders: true,
         }
     }
@@ -620,7 +630,12 @@ fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>
 
 fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String> {
     let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
-    only_keys(obj, &["autoReviewAt", "autoReviewCooldownHours", "autoReviewCommand", "reminders"], "forYou.", path)?;
+    only_keys(
+        obj,
+        &["autoReviewAt", "autoReviewCooldownHours", "autoReviewCommand", "batchSettleSeconds", "batchMaxWaitSeconds", "reminders"],
+        "forYou.",
+        path,
+    )?;
     let mut cfg = ForYouConfig::default();
     if let Some(at) = obj.get("autoReviewAt") {
         let count = at.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (MIN_AUTO_REVIEW_AT..=MAX_AUTO_REVIEW_AT).contains(n));
@@ -640,6 +655,20 @@ fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String>
     }
     if let Some(cmd) = obj.get("autoReviewCommand") {
         cfg.auto_review_command = Some(parse_command_argv(cmd, "forYou.autoReviewCommand", path)?);
+    }
+    if let Some(secs) = obj.get("batchSettleSeconds") {
+        let valid = secs
+            .as_u64()
+            .filter(|n| *n <= MAX_BATCH_SETTLE_SECS)
+            .ok_or_else(|| format!("{path}: \"forYou.batchSettleSeconds\" must be a whole number from 0 to {MAX_BATCH_SETTLE_SECS}."))?;
+        cfg.batch_settle = Duration::from_secs(valid);
+    }
+    if let Some(secs) = obj.get("batchMaxWaitSeconds") {
+        let valid = secs
+            .as_u64()
+            .filter(|n| *n <= MAX_BATCH_MAX_WAIT_SECS)
+            .ok_or_else(|| format!("{path}: \"forYou.batchMaxWaitSeconds\" must be a whole number from 0 to {MAX_BATCH_MAX_WAIT_SECS}."))?;
+        cfg.batch_max_wait = Duration::from_secs(valid);
     }
     if let Some(rem) = obj.get("reminders") {
         cfg.reminders = rem.as_bool().ok_or_else(|| format!("{path}: \"forYou.reminders\" must be a boolean."))?;
@@ -1021,10 +1050,18 @@ mod tests {
         let fy = read_for_you_config(&loaded.config_path).unwrap();
         assert!(fy.reminders);
         assert_eq!(fy.auto_review_at, Some(10));
+        assert_eq!(fy.batch_settle, Duration::from_secs(DEFAULT_BATCH_SETTLE_SECS));
+        assert_eq!(fy.batch_max_wait, Duration::from_secs(DEFAULT_BATCH_MAX_WAIT_SECS));
         assert_eq!(
             fy.auto_review_command.as_deref(),
             Some(&["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string(), "{prompt}".to_string()][..])
         );
+
+        let custom = validate_config(&json!({ "forYou": { "batchSettleSeconds": 45, "batchMaxWaitSeconds": 900 } }), "config.json").unwrap();
+        assert_eq!(custom.for_you.batch_settle, Duration::from_secs(45));
+        assert_eq!(custom.for_you.batch_max_wait, Duration::from_secs(900));
+        assert!(validate_config(&json!({ "forYou": { "batchSettleSeconds": 601 } }), "config.json").is_err());
+        assert!(validate_config(&json!({ "forYou": { "batchMaxWaitSeconds": 3601 } }), "config.json").is_err());
 
         save_reminders_enabled(&env, &dir, false).unwrap();
         assert!(!read_for_you_config(&loaded.config_path).unwrap().reminders);
@@ -1032,10 +1069,18 @@ mod tests {
         let fy = read_for_you_config(&loaded.config_path).unwrap();
         assert!(fy.reminders);
         assert_eq!(fy.auto_review_at, Some(10));
+        assert_eq!(fy.batch_settle, Duration::from_secs(DEFAULT_BATCH_SETTLE_SECS));
+        assert_eq!(fy.batch_max_wait, Duration::from_secs(DEFAULT_BATCH_MAX_WAIT_SECS));
         assert_eq!(
             fy.auto_review_command.as_deref(),
             Some(&["ghost".to_string(), "say".to_string(), "--aside".to_string(), "-q".to_string(), "--".to_string(), "{prompt}".to_string()][..])
         );
+
+        let custom = validate_config(&json!({ "forYou": { "batchSettleSeconds": 45, "batchMaxWaitSeconds": 900 } }), "config.json").unwrap();
+        assert_eq!(custom.for_you.batch_settle, Duration::from_secs(45));
+        assert_eq!(custom.for_you.batch_max_wait, Duration::from_secs(900));
+        assert!(validate_config(&json!({ "forYou": { "batchSettleSeconds": 601 } }), "config.json").is_err());
+        assert!(validate_config(&json!({ "forYou": { "batchMaxWaitSeconds": 3601 } }), "config.json").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -210,7 +210,7 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     let reminders_host = host.clone();
     crate::sources_poll::watch_reminders_dir(
         crate::xdg::documents_dir(&env, home),
-        Arc::new(move || reminders_host.notify_sources_changed()),
+        Arc::new(move || reminders_host.notify_reminders_changed()),
         watching.clone(),
     );
 

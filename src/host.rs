@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
@@ -26,13 +26,30 @@ const MAX_FEED_ITEMS: usize = 12;
 #[derive(Default)]
 struct State {
     shutting_down: bool,
-    debouncer_active: bool,
     auto_review_in_flight: bool,
     #[cfg(test)]
     auto_review_timeout: Option<Duration>,
+    #[cfg(test)]
+    batch_override: Option<(Duration, Duration)>,
+    #[cfg(test)]
+    quick_debounce_override: Option<Duration>,
     inbox: Option<Arc<Inbox>>,
     poll_control: Option<PollControl>,
     decision_model: Option<String>,
+}
+
+#[derive(Default)]
+struct RefreshBatchState {
+    first_event_at: Option<Instant>,
+    deadline: Option<Instant>,
+    immediate: bool,
+    worker_active: bool,
+}
+
+#[derive(Default)]
+struct RefreshBatcher {
+    state: Mutex<RefreshBatchState>,
+    wake: Condvar,
 }
 
 #[derive(Default)]
@@ -175,6 +192,7 @@ struct Inner {
     decision: Mutex<Arc<DecisionClient>>,
     state: Mutex<State>,
     refresh: RefreshCoalescer,
+    batcher: RefreshBatcher,
     state_file: Mutex<RuntimeFiles>,
     shutdown_abort: Abort,
 }
@@ -182,6 +200,7 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         self.shutdown_abort.abort();
+        self.batcher.wake.notify_all();
     }
 }
 
@@ -218,6 +237,7 @@ impl ForYouHost {
                 decision: Mutex::new(Arc::new(decision)),
                 state: Mutex::new(State { decision_model: options.decision_model, ..Default::default() }),
                 refresh: RefreshCoalescer::default(),
+                batcher: RefreshBatcher::default(),
                 state_file: Mutex::new(RuntimeFiles::default()),
                 shutdown_abort,
             }),
@@ -237,7 +257,7 @@ impl ForYouHost {
         let ocr_weak = Arc::downgrade(&host.inner);
         host.inner.for_you.set_ocr_complete_callback(Arc::new(move || {
             if let Some(inner) = ocr_weak.upgrade() {
-                ForYouHost { inner }.schedule_refresh();
+                ForYouHost { inner }.schedule_batched_refresh();
             }
         }));
         host.publish_state();
@@ -280,17 +300,21 @@ impl ForYouHost {
 
     pub fn notify_inbox_changed(&self) {
         self.publish_state();
-        self.schedule_refresh();
+        self.schedule_batched_refresh();
     }
 
     pub fn notify_sources_changed(&self) {
+        self.schedule_batched_refresh();
+    }
+
+    pub fn notify_reminders_changed(&self) {
         self.schedule_refresh();
     }
 
     pub fn notify_outbound_activity(&self, activity: crate::inbox::OutboundActivity) {
         if self.inner.for_you.record_outbound(activity) {
             self.inner.for_you.enqueue_pending_ocr(&self.inner.env, &self.inner.owner_home);
-            self.schedule_refresh();
+            self.schedule_batched_refresh();
         }
     }
 
@@ -338,6 +362,8 @@ impl ForYouHost {
                 "autoReviewAt": cfg.for_you.auto_review_at,
                 "autoReviewCooldownHours": cfg.for_you.auto_review_cooldown.as_secs() / 3600,
                 "autoReviewCommand": cfg.for_you.auto_review_command,
+                "batchSettleSeconds": cfg.for_you.batch_settle.as_secs(),
+                "batchMaxWaitSeconds": cfg.for_you.batch_max_wait.as_secs(),
                 "reminders": cfg.for_you.reminders,
             }
         })
@@ -367,35 +393,126 @@ impl ForYouHost {
         f.dirty_gen
     }
 
-    pub fn schedule_refresh(&self) {
-        self.mark_refresh_dirty();
-        {
-            let mut state = self.inner.state.lock().unwrap();
-            if state.shutting_down || state.debouncer_active {
-                return;
-            }
-            state.debouncer_active = true;
+    fn quick_debounce(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.inner.state.lock().unwrap().quick_debounce_override {
+            return d;
         }
+        REFRESH_DEBOUNCE
+    }
+
+    fn batch_windows(&self) -> (Duration, Duration) {
+        #[cfg(test)]
+        if let Some(pair) = self.inner.state.lock().unwrap().batch_override {
+            return pair;
+        }
+        let cfg = self.inner.config.current();
+        (cfg.for_you.batch_settle, cfg.for_you.batch_max_wait)
+    }
+
+    fn clear_pending_batch_if_caught_up(&self) {
+        let caught_up = {
+            let f = self.inner.refresh.flight.lock().unwrap();
+            f.dirty_gen <= f.completed_dirty_gen
+        };
+        if caught_up {
+            let mut b = self.inner.batcher.state.lock().unwrap();
+            b.first_event_at = None;
+            b.deadline = None;
+            b.immediate = false;
+            self.inner.batcher.wake.notify_all();
+        }
+    }
+
+    /// Schedule a fast user-initiated refresh (600 ms coalesce) — never waits for the firehose batch window.
+    pub fn schedule_refresh(&self) {
+        self.enqueue_refresh(true);
+    }
+
+    /// Schedule a batched background firehose refresh: waits for a sliding quiet settle window
+    /// (`forYou.batchSettleSeconds`, default 20 s) capped at `forYou.batchMaxWaitSeconds` (default 10 min)
+    /// so bursts score in one decision-model batch instead of waking per message.
+    pub fn schedule_batched_refresh(&self) {
+        self.enqueue_refresh(false);
+    }
+
+    fn enqueue_refresh(&self, immediate: bool) {
+        self.mark_refresh_dirty();
+        if self.inner.state.lock().unwrap().shutting_down || self.inner.shutdown_abort.is_aborted() {
+            return;
+        }
+        let now = Instant::now();
+        let quick = self.quick_debounce();
+        let (settle, max_wait) = self.batch_windows();
+        let use_batch = !immediate && !settle.is_zero() && !max_wait.is_zero();
+
+        let spawn_worker = {
+            let mut b = self.inner.batcher.state.lock().unwrap();
+            if use_batch {
+                // If an immediate user-initiated refresh is already pending, keep its earlier deadline.
+                if !b.immediate {
+                    let first = *b.first_event_at.get_or_insert(now);
+                    let cap = first + max_wait;
+                    let candidate = (now + settle.min(max_wait)).min(cap);
+                    b.deadline = Some(candidate);
+                }
+            } else {
+                let target = now + quick;
+                b.immediate = true;
+                b.deadline = Some(b.deadline.map_or(target, |existing| existing.min(target)));
+            }
+            self.inner.batcher.wake.notify_all();
+            if b.worker_active {
+                false
+            } else {
+                b.worker_active = true;
+                true
+            }
+        };
+        if !spawn_worker {
+            return;
+        }
+
         let host = self.clone();
         std::thread::spawn(move || {
             loop {
-                if host.inner.shutdown_abort.wait(REFRESH_DEBOUNCE) {
-                    host.inner.state.lock().unwrap().debouncer_active = false;
-                    return;
+                {
+                    let mut b = host.inner.batcher.state.lock().unwrap();
+                    loop {
+                        if host.inner.state.lock().unwrap().shutting_down || host.inner.shutdown_abort.is_aborted() {
+                            b.first_event_at = None;
+                            b.deadline = None;
+                            b.immediate = false;
+                            b.worker_active = false;
+                            return;
+                        }
+                        let Some(deadline) = b.deadline else {
+                            b.first_event_at = None;
+                            b.immediate = false;
+                            b.worker_active = false;
+                            return;
+                        };
+                        let now = Instant::now();
+                        if now >= deadline {
+                            b.first_event_at = None;
+                            b.deadline = None;
+                            b.immediate = false;
+                            break;
+                        }
+                        let (guard, _) = host.inner.batcher.wake.wait_timeout(b, deadline.saturating_duration_since(now)).unwrap();
+                        b = guard;
+                    }
                 }
-                if host.inner.state.lock().unwrap().shutting_down {
-                    host.inner.state.lock().unwrap().debouncer_active = false;
-                    return;
-                }
-                let want_dirty = host.inner.refresh.flight.lock().unwrap().dirty_gen;
-                let _ = host.refresh_coalesced(&host.inner.shutdown_abort, Some(want_dirty), false);
-                let more_dirty = {
+                let want_dirty = {
                     let f = host.inner.refresh.flight.lock().unwrap();
-                    f.dirty_gen > f.completed_dirty_gen
+                    (f.dirty_gen > f.completed_dirty_gen).then_some(f.dirty_gen)
                 };
-                let mut state = host.inner.state.lock().unwrap();
-                if !more_dirty || state.shutting_down {
-                    state.debouncer_active = false;
+                if let Some(dirty) = want_dirty {
+                    let _ = host.refresh_coalesced(&host.inner.shutdown_abort, Some(dirty), false);
+                }
+                let mut b = host.inner.batcher.state.lock().unwrap();
+                if b.deadline.is_none() {
+                    b.worker_active = false;
                     return;
                 }
             }
@@ -644,6 +761,9 @@ impl ForYouHost {
             let need_trailing = !abort.is_aborted() && min_dirty.is_some_and(|req| f.completed_dirty_gen < req);
             self.inner.refresh.done.notify_all();
             drop(f);
+            if !abort.is_aborted() {
+                self.clear_pending_batch_if_caught_up();
+            }
             if !need_trailing {
                 return snapshot;
             }
@@ -887,6 +1007,7 @@ impl ForYouHost {
     pub fn shutdown(&self) {
         self.inner.state.lock().unwrap().shutting_down = true;
         self.inner.shutdown_abort.abort();
+        self.inner.batcher.wake.notify_all();
         self.inner.for_you.shutdown();
         let mut files = self.inner.state_file.lock().unwrap();
         files.last_feed_json = None;
@@ -1691,5 +1812,86 @@ mod tests {
         mock.close();
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn firehose_batching_slides_settle_caps_at_max_wait_and_allows_immediate_bypass() {
+        let dir = std::env::temp_dir().join(format!("for-you-host-batch-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+        {
+            let mut st = host.inner.state.lock().unwrap();
+            st.batch_override = Some((Duration::from_millis(80), Duration::from_millis(190)));
+            st.quick_debounce_override = Some(Duration::from_millis(20));
+        }
+
+        // 1. Sliding settle: 3 firehose arrivals spaced 40 ms apart coalesce into 1 single refresh pass.
+        for _ in 0..3 {
+            host.notify_sources_changed();
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, 0, "must wait for quiet settle");
+        wait_until("quiet settle flushed burst once", || host.inner.refresh.flight.lock().unwrap().completed_passes == 1);
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, 1, "burst must score in one single pass");
+
+        // 2. Max-wait ceiling: nonstop arrivals every 40 ms must still flush once max_wait (190 ms) elapses.
+        let before_storm = host.inner.refresh.flight.lock().unwrap().completed_passes;
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_millis(230) {
+            host.notify_sources_changed();
+            std::thread::sleep(Duration::from_millis(35));
+            if host.inner.refresh.flight.lock().unwrap().completed_passes > before_storm {
+                break;
+            }
+        }
+        wait_until("max_wait flushed continuous storm", || host.inner.refresh.flight.lock().unwrap().completed_passes > before_storm);
+        // Drain any trailing event from the loop.
+        wait_until("batch worker settled", || !host.inner.batcher.state.lock().unwrap().worker_active);
+
+        // 3. Long batch window: explicit refresh flushes immediately and clears pending delayed work;
+        // reminders edits stay fast (quick_debounce) without waiting 10 min; shutdown exits promptly.
+        host.inner.state.lock().unwrap().batch_override = Some((Duration::from_secs(30), Duration::from_secs(600)));
+        let base_passes = host.inner.refresh.flight.lock().unwrap().completed_passes;
+        host.notify_inbox_changed();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, base_passes);
+        let _ = host.refresh_for_you(&Abort::new());
+        assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, base_passes + 1);
+        wait_until("explicit refresh cancelled pending batch worker", || !host.inner.batcher.state.lock().unwrap().worker_active);
+
+        // User-edited Reminders triggers fast quick_debounce even while a 30s/600s batch is queued.
+        host.notify_inbox_changed();
+        host.notify_reminders_changed();
+        wait_until("reminders edit bypassed 30s batch window", || host.inner.refresh.flight.lock().unwrap().completed_passes == base_passes + 2);
+
+        // Shutdown wakes a 30s/600s waiting batch worker immediately.
+        host.notify_inbox_changed();
+        let stop_t0 = Instant::now();
+        host.shutdown();
+        wait_until("shutdown exited batch worker promptly", || !host.inner.batcher.state.lock().unwrap().worker_active);
+        assert!(stop_t0.elapsed() < Duration::from_millis(250));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

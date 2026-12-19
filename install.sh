@@ -151,6 +151,7 @@ if (( ! SKIP_PLUGIN )) && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/om
   if command -v omarchy >/dev/null 2>&1; then
     SHELL_CFG="$CONFIG_HOME/omarchy/shell.json"
     if [[ ! -f "$SHELL_CFG" ]] || ! grep -q '"ferdousbhai\.for-you"' "$SHELL_CFG" 2>/dev/null; then
+      omarchy-shell -q shell rescanPlugins >&2 || true
       omarchy bar put ferdousbhai.for-you >&2 || true
     fi
   fi

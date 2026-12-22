@@ -12,7 +12,7 @@ Cross-app attention and decision hub for Linux and Omarchy. Ships with its own C
   - None (unfiltered feed).
 - Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
 - Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
-- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google decision-model teacher labels (`for-you decide audit --teacher --export`) for retraining via [ghost-decision](https://github.com/ferdousbhai/ghost-decision).
+- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google decision-model teacher labels (`for-you decide audit --teacher --export`) for retraining via [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`).
 
 ## Install and setup
 
@@ -77,7 +77,7 @@ for-you decide model google/gemini-decision-2   # use Google's decision model (s
 ```
 
 - Local model lifecycle via `omarchy-local-ai`: `for-you setup --decision local --yes` (installs `ghost-decision-0.8b`), `--update-decision`, `--remove-decision`. Without `omarchy-local-ai`, point `LLAMA_DECISION_BASE_URL` at any `llama-server` running a native decision GGUF, or use Google (`for-you setup --decision google --yes`).
-- Retrain custom local weights from your overrides and/or Google teacher labels via [ghost-decision](https://github.com/ferdousbhai/ghost-decision):
+- Retrain custom local weights from your overrides and/or Google teacher labels via [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`):
   ```sh
   for-you decide audit --teacher --export ~/.local/state/for-you/feedback.jsonl
   ```

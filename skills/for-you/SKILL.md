@@ -68,4 +68,4 @@ Zero-prose calibrated classifier running local `ghost-decision-0.8b` (auto-disco
   - `for-you setup --decision local --yes` (delegates to `omarchy models use ghost-decision-0.8b`)
   - `for-you setup --update-decision` (delegates to `omarchy-local-ai update ghost-decision-0.8b`)
   - `for-you setup --remove-decision` (delegates to `omarchy-local-ai remove ghost-decision-0.8b` and cleans up legacy standalone files)
-- Retrain/distill custom weights with [ghost-decision](https://github.com/ferdousbhai/ghost-decision) (`flywheel/mine_and_anonymize.py` -> `build_dataset.py` -> `train.py` -> `flywheel/promote.py`).
+- Retrain/distill custom weights with [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/flywheel/mine_and_anonymize.py` -> `build_dataset.py` -> `train.py` -> `decision/flywheel/promote.py`).

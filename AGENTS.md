@@ -1,6 +1,6 @@
 # for-you
 
-Standalone local-first attention and decision daemon (`for-youd`), CLI (`for-you`), Omarchy bar plugin (`plugin/`), and agent skill (`skills/for-you/SKILL.md`). The local decision-model training pipeline and recursive flywheel live in [ferdousbhai/ghost-decision](https://github.com/ferdousbhai/ghost-decision).
+Standalone local-first attention and decision daemon (`for-youd`), CLI (`for-you`), Omarchy bar plugin (`plugin/`), and agent skill (`skills/for-you/SKILL.md`). The local decision-model training pipeline and recursive flywheel live in [ferdousbhai/ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`).
 
 ## Layout
 

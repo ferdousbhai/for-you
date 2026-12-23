@@ -125,6 +125,66 @@ struct ExtractCtx<'a> {
     app: Option<&'a str>,
     subcommand: Option<&'a str>,
     open_url: Option<&'a str>,
+    capture_gh_meta: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GhNotifMeta {
+    unread: bool,
+    subject_type: Option<String>,
+    subject_api_path: Option<String>,
+    latest_comment_api_path: Option<String>,
+    repo_fork: bool,
+}
+
+impl Default for GhNotifMeta {
+    fn default() -> Self {
+        Self { unread: true, subject_type: None, subject_api_path: None, latest_comment_api_path: None, repo_fork: false }
+    }
+}
+
+fn gh_api_rel_path(raw: &str) -> Option<String> {
+    let rest = raw.trim().strip_prefix("https://api.github.com/")?;
+    if rest.is_empty()
+        || rest.len() > 300
+        || rest.starts_with('/')
+        || rest.starts_with('-')
+        || rest.contains("..")
+        || rest.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '&' | '\\'))
+    {
+        return None;
+    }
+    let mut parts = rest.split('/');
+    let prefix = parts.next()?;
+    let owner = parts.next()?;
+    let repo = parts.next()?;
+    if prefix != "repos" || !valid_gh_segment(owner, 100) || !valid_gh_segment(repo, 100) {
+        return None;
+    }
+    let mut extra = 0usize;
+    for seg in parts {
+        if !valid_gh_segment(seg, 120) {
+            return None;
+        }
+        extra += 1;
+    }
+    (extra >= 1).then(|| rest.to_string())
+}
+
+fn extract_gh_notif_meta(object: &Value) -> GhNotifMeta {
+    let unread = object.get("unread").and_then(Value::as_bool).unwrap_or(true);
+    let subject = object.get("subject");
+    let subject_type = subject.and_then(|s| s.get("type")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let subject_api_path = subject.and_then(|s| s.get("url")).and_then(Value::as_str).and_then(gh_api_rel_path);
+    let latest_comment_api_path = subject.and_then(|s| s.get("latest_comment_url")).and_then(Value::as_str).and_then(gh_api_rel_path);
+    let repo_fork = object.get("repository").and_then(|r| r.get("fork")).and_then(Value::as_bool).unwrap_or(false);
+    GhNotifMeta { unread, subject_type, subject_api_path, latest_comment_api_path, repo_fork }
+}
+
+fn recompute_source_fingerprint(cand: &mut Candidate) {
+    let due_str = cand.due.as_deref().unwrap_or("");
+    let clean_key = cand.id.strip_prefix(&format!("source:{}:", cand.source)).unwrap_or(&cand.id);
+    cand.fingerprint = fnv1a_hex(&["source", &cand.source, clean_key, &cand.title, &cand.from, &cand.snippet, due_str]);
 }
 
 fn expand_open_url(template: &str, raw_id: Option<&str>) -> Option<String> {
@@ -298,30 +358,48 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
     ObjectMatch::Candidate(Box::new(cand), has_detail)
 }
 
-fn record_candidate(cand: Candidate, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
+fn record_candidate(
+    cand: Candidate,
+    meta: Option<GhNotifMeta>,
+    seen: &mut HashMap<String, (usize, usize)>,
+    out: &mut Vec<Candidate>,
+    gh_meta: &mut HashMap<String, GhNotifMeta>,
+) {
     if let Some((slot, merged)) = seen.get_mut(&cand.id) {
         *merged += 1;
         // Keep the newest message when a polled source returns multiple flat messages sharing one thread id.
         if cand.at > out[*slot].at {
+            if let Some(m) = meta {
+                gh_meta.insert(cand.id.clone(), m);
+            }
             out[*slot] = cand;
         }
     } else {
+        if let Some(m) = meta {
+            gh_meta.insert(cand.id.clone(), m);
+        }
         seen.insert(cand.id.clone(), (out.len(), 1));
         out.push(cand);
     }
 }
 
-fn collect_value(root: &Value, ctx: &ExtractCtx<'_>, seen: &mut HashMap<String, (usize, usize)>, out: &mut Vec<Candidate>) {
+fn collect_value(
+    root: &Value,
+    ctx: &ExtractCtx<'_>,
+    seen: &mut HashMap<String, (usize, usize)>,
+    out: &mut Vec<Candidate>,
+    gh_meta: &mut HashMap<String, GhNotifMeta>,
+) {
     enum Frame<'a> {
         Visit(&'a Value),
-        Fallback { before: usize, cand: Box<Candidate> },
+        Fallback { before: usize, cand: Box<Candidate>, meta: Option<GhNotifMeta> },
     }
     let mut stack = vec![Frame::Visit(root)];
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::Fallback { before, cand } => {
+            Frame::Fallback { before, cand, meta } => {
                 if out.len() == before {
-                    record_candidate(*cand, seen, out);
+                    record_candidate(*cand, meta, seen, out, gh_meta);
                 }
             }
             Frame::Visit(value) => match value {
@@ -353,16 +431,17 @@ fn collect_value(root: &Value, ctx: &ExtractCtx<'_>, seen: &mut HashMap<String, 
                     let parsed = match candidate_from_object(value, ctx) {
                         ObjectMatch::Skipped => continue,
                         ObjectMatch::Candidate(cand, true) => {
-                            record_candidate(*cand, seen, out);
+                            let meta = ctx.capture_gh_meta.then(|| extract_gh_notif_meta(value));
+                            record_candidate(*cand, meta, seen, out, gh_meta);
                             continue;
                         }
-                        ObjectMatch::Candidate(cand, false) => Some(cand),
+                        ObjectMatch::Candidate(cand, false) => Some((cand, ctx.capture_gh_meta.then(|| extract_gh_notif_meta(value)))),
                         ObjectMatch::None => None,
                     };
                     let before = out.len();
                     let has_parsed = parsed.is_some();
-                    if let Some(cand) = parsed {
-                        stack.push(Frame::Fallback { before, cand });
+                    if let Some((cand, meta)) = parsed {
+                        stack.push(Frame::Fallback { before, cand, meta });
                     }
                     let children: Vec<&Value> = fields.values().filter(|v| !has_parsed || v.is_array()).collect();
                     for child in children.into_iter().rev() {
@@ -381,13 +460,14 @@ struct PollStreamParser<'a> {
     ctx: ExtractCtx<'a>,
     out: Vec<Candidate>,
     seen: HashMap<String, (usize, usize)>,
+    gh_meta: HashMap<String, GhNotifMeta>,
     line_buf: String,
     pending_json: String,
 }
 
 impl<'a> PollStreamParser<'a> {
     fn new(ctx: ExtractCtx<'a>) -> Self {
-        Self { ctx, out: Vec::new(), seen: HashMap::new(), line_buf: String::new(), pending_json: String::new() }
+        Self { ctx, out: Vec::new(), seen: HashMap::new(), gh_meta: HashMap::new(), line_buf: String::new(), pending_json: String::new() }
     }
 
     fn process_line(&mut self, line: &str) {
@@ -399,7 +479,7 @@ impl<'a> PollStreamParser<'a> {
             if trimmed.ends_with(['}', ']'])
                 && let Ok(value) = serde_json::from_str::<Value>(trimmed)
             {
-                collect_value(&value, &self.ctx, &mut self.seen, &mut self.out);
+                collect_value(&value, &self.ctx, &mut self.seen, &mut self.out, &mut self.gh_meta);
                 return;
             }
             self.pending_json.push_str(line);
@@ -427,7 +507,7 @@ impl<'a> PollStreamParser<'a> {
         self.line_buf = buf;
     }
 
-    fn finish(mut self) -> Result<Vec<Candidate>, String> {
+    fn finish_with_meta(mut self) -> Result<(Vec<Candidate>, HashMap<String, GhNotifMeta>), String> {
         if !self.line_buf.is_empty() {
             let tail = std::mem::take(&mut self.line_buf);
             self.process_line(&tail);
@@ -435,7 +515,7 @@ impl<'a> PollStreamParser<'a> {
         if !self.pending_json.trim().is_empty() {
             for res in serde_json::Deserializer::from_str(&self.pending_json).into_iter::<Value>() {
                 match res {
-                    Ok(value) => collect_value(&value, &self.ctx, &mut self.seen, &mut self.out),
+                    Ok(value) => collect_value(&value, &self.ctx, &mut self.seen, &mut self.out, &mut self.gh_meta),
                     Err(err) => return Err(format!("invalid JSON output: {err}")),
                 }
             }
@@ -445,13 +525,16 @@ impl<'a> PollStreamParser<'a> {
                 let cand = &mut self.out[slot];
                 if !cand.from.contains(" msgs") {
                     cand.from = append_count_tag(&cand.from, &format!(" · {merged} msgs"));
-                    let due_str = cand.due.as_deref().unwrap_or("");
-                    let clean_key = cand.id.strip_prefix(&format!("source:{}:", self.ctx.source)).unwrap_or(&cand.id);
-                    cand.fingerprint = fnv1a_hex(&["source", self.ctx.source, clean_key, &cand.title, &cand.from, &cand.snippet, due_str]);
+                    recompute_source_fingerprint(cand);
                 }
             }
         }
-        Ok(self.out)
+        Ok((self.out, self.gh_meta))
+    }
+
+    #[cfg(test)]
+    fn finish(self) -> Result<Vec<Candidate>, String> {
+        self.finish_with_meta().map(|(items, _)| items)
     }
 }
 
@@ -466,10 +549,23 @@ pub fn extract_polled_items_checked(
     stdout: &str,
 ) -> Result<Vec<Candidate>, String> {
     let (app, subcommand) = command_app_parts(command, app_override);
-    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url };
+    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url, capture_gh_meta: false };
     let mut parser = PollStreamParser::new(ctx);
     parser.push_chunk(stdout);
     parser.finish()
+}
+
+#[cfg(test)]
+fn extract_polled_items_with_gh_meta(
+    source: &str,
+    command: &[String],
+    stdout: &str,
+) -> Result<(Vec<Candidate>, HashMap<String, GhNotifMeta>), String> {
+    let (app, subcommand) = command_app_parts(command, None);
+    let ctx = ExtractCtx { source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url: None, capture_gh_meta: true };
+    let mut parser = PollStreamParser::new(ctx);
+    parser.push_chunk(stdout);
+    parser.finish_with_meta()
 }
 
 /// Parse stdout of a polled source command into generic `Candidate`s.
@@ -740,12 +836,13 @@ pub fn watch_with_store(pollers: Pollers, config: ConfigStore, stop: Abort) -> P
 
 const GH_CI_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_GH_CI_CHECKS_PER_POLL: usize = 10;
+const MAX_GH_THREAD_CHECKS_PER_POLL: usize = 10;
 const MAX_GH_RESOLVED_CACHE: usize = 500;
 
 fn is_gh_notifications_command(command: &[String]) -> bool {
     command.first().and_then(|c| c.rsplit('/').next()) == Some("gh")
         && command.get(1).map(String::as_str) == Some("api")
-        && command.get(2).is_some_and(|arg| arg == "notifications" || arg.starts_with("notifications?"))
+        && command.iter().skip(2).any(|arg| arg == "notifications" || arg.starts_with("notifications?"))
 }
 
 fn valid_gh_segment(s: &str, max_len: usize) -> bool {
@@ -766,7 +863,8 @@ fn parse_gh_ci_failure(cand: &Candidate) -> Option<(&str, &str, &str)> {
     if name.contains('/') || !valid_gh_segment(owner, 100) || !valid_gh_segment(name, 100) {
         return None;
     }
-    let (workflow, rest) = cand.title.split_once(" workflow run failed for ")?;
+    let (workflow, rest) =
+        cand.title.split_once(" workflow run failed at startup for ").or_else(|| cand.title.split_once(" workflow run failed for "))?;
     let workflow = workflow.trim();
     let branch = rest.strip_suffix(" branch")?.trim();
     if workflow.is_empty()
@@ -800,125 +898,353 @@ fn valid_gh_thread_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Filter out GitHub `ci_activity` `"workflow run failed for <branch> branch"` notifications that are
-/// provably already resolved: (1) a newer run of the same workflow on that branch succeeded,
-/// (2) every matching PR for that fork/branch is closed/merged, or (3) a non-PR branch was deleted (404).
-/// Also marks resolved threads read via `PATCH notifications/threads/{id}` (best-effort) so GitHub's own
-/// bell clears cleanly. Fails open on any API/parse error so genuinely failing open branches or PRs are never hidden.
-fn filter_resolved_gh_ci_failures_with(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GhEnrichment {
+    from: String,
+    snippet: Option<String>,
+}
+
+#[derive(Default)]
+struct GhReconcileCache {
+    resolved: HashSet<(String, i64)>,
+    owner_login: Option<String>,
+    checked_threads: HashMap<(String, i64), Option<GhEnrichment>>,
+}
+
+impl GhReconcileCache {
+    fn insert_resolved(&mut self, key: (String, i64)) {
+        if self.resolved.len() >= MAX_GH_RESOLVED_CACHE {
+            self.resolved.clear();
+        }
+        self.resolved.insert(key);
+    }
+
+    fn insert_checked_thread(&mut self, key: (String, i64), enrichment: Option<GhEnrichment>) {
+        if self.checked_threads.len() >= MAX_GH_RESOLVED_CACHE {
+            self.checked_threads.clear();
+        }
+        self.checked_threads.insert(key, enrichment);
+    }
+}
+
+fn apply_gh_enrichment(cand: &mut Candidate, enrichment: &GhEnrichment) {
+    cand.from = enrichment.from.clone();
+    if let Some(snippet) = &enrichment.snippet {
+        cand.snippet = snippet.clone();
+    }
+    recompute_source_fingerprint(cand);
+}
+
+fn gh_run_at(run: &Value) -> i64 {
+    ["updated_at", "created_at"].iter().find_map(|k| run.get(*k).and_then(when_ms)).unwrap_or(0)
+}
+
+fn gh_run_is_completed(run: &Value) -> bool {
+    run.get("status").and_then(Value::as_str) == Some("completed")
+}
+
+fn gh_run_conclusion(run: &Value) -> Option<&str> {
+    run.get("conclusion").and_then(Value::as_str)
+}
+
+fn gh_run_is_pr(run: &Value) -> bool {
+    matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))
+}
+
+fn gh_run_same_wf(run: &Value, workflow: &str) -> bool {
+    run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow))
+}
+
+fn gh_run_head_owner(run: &Value) -> Option<&str> {
+    run.get("head_repository")
+        .and_then(|hr| hr.get("owner"))
+        .and_then(|o| o.get("login"))
+        .and_then(Value::as_str)
+        .filter(|owner| valid_gh_segment(owner, 100))
+}
+
+fn gh_get_json(run_gh_api: &mut impl FnMut(Option<&str>, &str) -> Option<(Option<i32>, String)>, endpoint: &str) -> Option<Value> {
+    run_gh_api(None, endpoint).and_then(|(code, out)| (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()).flatten())
+}
+
+fn gh_get_workflow_runs(run_gh_api: &mut impl FnMut(Option<&str>, &str) -> Option<(Option<i32>, String)>, endpoint: &str) -> Option<Vec<Value>> {
+    gh_get_json(run_gh_api, endpoint)?.get("workflow_runs")?.as_array().cloned()
+}
+
+fn gh_mark_done(
+    cand: &Candidate,
+    cache_key: Option<(String, i64)>,
+    cache: &mut GhReconcileCache,
+    run_gh_api: &mut impl FnMut(Option<&str>, &str) -> Option<(Option<i32>, String)>,
+) {
+    let delete_ok = if let Some(thread_id) = cand.raw_id.as_deref().filter(|id| valid_gh_thread_id(id)) {
+        let endpoint = format!("notifications/threads/{thread_id}");
+        run_gh_api(Some("DELETE"), &endpoint).is_some_and(|(code, _)| code == Some(0))
+    } else {
+        true
+    };
+    if delete_ok && let Some(key) = cache_key {
+        cache.insert_resolved(key);
+    }
+}
+
+/// Reconcile GitHub notifications across all not-Done threads (`notifications?all=true&is_done=false`
+/// or `notifications`):
+/// 1. `ci_activity` failures that are provably resolved or non-actionable (newer green run, all PRs
+///    closed/merged, PR `startup_failure` with another green PR workflow, open PR whose workflow's
+///    latest `event=schedule` baseline run on the base repo also failed, deleted or renamed non-PR
+///    branch, or fork-only push failure that never succeeded while another branch workflow passed).
+/// 2. `Issue` / `PullRequest` notifications that are closed (`state == "closed"`), or whose latest
+///    comment (for `comment`/`mention`/`author`, never `review_requested`/`assign`) is by a `Bot`
+///    or by the authenticated owner (`gh api user`).
+/// 3. Enriches unread human `Issue` / `PullRequest` comments with `<login> (<repo>)` and a clean
+///    preview of `comment.body` so the decision classifier sees real reviewer context.
+///
+/// Marks resolved threads **Done** via `DELETE notifications/threads/{id}` (best-effort) so GitHub's
+/// Inbox clears cleanly, and suppresses remaining already-read (`unread == false`) threads so they
+/// never flood the For you feed. Fails open on any API/parse error.
+fn reconcile_gh_notifications_with(
     items: Vec<Candidate>,
-    resolved_cache: &mut HashSet<(String, i64)>,
+    gh_meta: &HashMap<String, GhNotifMeta>,
+    cache: &mut GhReconcileCache,
     mut run_gh_api: impl FnMut(Option<&str>, &str) -> Option<(Option<i32>, String)>,
 ) -> Vec<Candidate> {
-    if !items.iter().any(|c| parse_gh_ci_failure(c).is_some()) {
+    if items.is_empty() {
         return items;
     }
+    let default_meta = GhNotifMeta::default();
     let mut runs_cache: HashMap<(String, String), Option<Vec<Value>>> = HashMap::new();
+    let mut schedule_runs_cache: HashMap<String, Option<Vec<Value>>> = HashMap::new();
     let mut prs_cache: HashMap<(String, String, String), Option<Vec<Value>>> = HashMap::new();
-    let mut branch_deleted_cache: HashMap<(String, String), bool> = HashMap::new();
-    let mut unique_checks = 0usize;
+    let mut branch_gone_cache: HashMap<(String, String), bool> = HashMap::new();
+    let mut unique_ci_checks = 0usize;
+    let mut thread_checks = 0usize;
 
     let mut kept = Vec::with_capacity(items.len());
-    for cand in items {
-        let Some((repo, workflow, branch)) = parse_gh_ci_failure(&cand) else {
-            kept.push(cand);
-            continue;
-        };
+    for mut cand in items {
+        let meta = gh_meta.get(&cand.id).unwrap_or(&default_meta);
         let cache_key = cand.raw_id.as_ref().map(|id| (id.clone(), cand.at));
         if let Some(key) = &cache_key
-            && resolved_cache.contains(key)
+            && cache.resolved.contains(key)
         {
             continue;
         }
-        let rb_key = (repo.to_string(), branch.to_string());
-        if !runs_cache.contains_key(&rb_key) {
-            if unique_checks >= MAX_GH_CI_CHECKS_PER_POLL {
-                kept.push(cand);
+
+        if let Some((repo, workflow, branch)) = parse_gh_ci_failure(&cand) {
+            let rb_key = (repo.to_string(), branch.to_string());
+            if !runs_cache.contains_key(&rb_key) {
+                if unique_ci_checks >= MAX_GH_CI_CHECKS_PER_POLL {
+                    if meta.unread {
+                        kept.push(cand);
+                    }
+                    continue;
+                }
+                unique_ci_checks += 1;
+                let endpoint = format!("repos/{repo}/actions/runs?branch={}&per_page=10", percent_encode(branch));
+                let parsed = gh_get_workflow_runs(&mut run_gh_api, &endpoint);
+                runs_cache.insert(rb_key.clone(), parsed);
+            }
+            let Some(Some(runs)) = runs_cache.get(&rb_key) else {
+                if meta.unread {
+                    kept.push(cand);
+                }
+                continue;
+            };
+
+            // 1. A newer completed successful run of the same workflow on this branch supersedes the failure.
+            let mut resolved = runs
+                .iter()
+                .any(|r| gh_run_same_wf(r, workflow) && gh_run_is_completed(r) && gh_run_conclusion(r) == Some("success") && gh_run_at(r) > cand.at);
+
+            if !resolved {
+                // 2. Pull-request workflow failure checks (closed/merged PR, startup_failure flake, or upstream-broken schedule baseline).
+                let pr_run = runs
+                    .iter()
+                    .filter(|r| gh_run_same_wf(r, workflow) && gh_run_is_pr(r))
+                    .max_by_key(|r| gh_run_at(r))
+                    .or_else(|| runs.iter().filter(|r| gh_run_is_pr(r)).max_by_key(|r| gh_run_at(r)));
+                if let Some(run) = pr_run {
+                    let head_owner = gh_run_head_owner(run);
+                    if let Some(owner) = head_owner {
+                        let pr_key = (repo.to_string(), owner.to_string(), branch.to_string());
+                        if !prs_cache.contains_key(&pr_key) {
+                            let endpoint = format!("repos/{repo}/pulls?state=all&head={owner}:{}&per_page=5", percent_encode(branch));
+                            let prs = gh_get_json(&mut run_gh_api, &endpoint).and_then(|v| v.as_array().cloned());
+                            prs_cache.insert(pr_key.clone(), prs);
+                        }
+                        if let Some(Some(prs)) = prs_cache.get(&pr_key)
+                            && !prs.is_empty()
+                            && prs.iter().all(|pr| pr.get("state").and_then(Value::as_str) == Some("closed"))
+                        {
+                            resolved = true;
+                        }
+                    }
+
+                    // 2b. `startup_failure` on a PR workflow where another workflow on that PR succeeded.
+                    if !resolved {
+                        let same_owner = |r: &Value| head_owner.is_none() || gh_run_head_owner(r) == head_owner;
+                        let latest_wf_pr = runs
+                            .iter()
+                            .filter(|r| gh_run_same_wf(r, workflow) && gh_run_is_completed(r) && gh_run_is_pr(r) && same_owner(r))
+                            .max_by_key(|r| gh_run_at(r));
+                        if latest_wf_pr.is_some_and(|r| gh_run_conclusion(r) == Some("startup_failure")) {
+                            resolved = runs.iter().any(|r| {
+                                !gh_run_same_wf(r, workflow)
+                                    && gh_run_is_completed(r)
+                                    && gh_run_conclusion(r) == Some("success")
+                                    && gh_run_is_pr(r)
+                                    && same_owner(r)
+                            });
+                        }
+                    }
+
+                    // 2c. Open PR failing a workflow whose latest scheduled run on the base repo also failed (upstream drift).
+                    if !resolved {
+                        let sched_runs = schedule_runs_cache.entry(repo.to_string()).or_insert_with(|| {
+                            let endpoint = format!("repos/{repo}/actions/runs?event=schedule&per_page=20");
+                            gh_get_workflow_runs(&mut run_gh_api, &endpoint)
+                        });
+                        if let Some(sched) = sched_runs {
+                            let latest_sched =
+                                sched.iter().filter(|r| gh_run_same_wf(r, workflow) && gh_run_is_completed(r)).max_by_key(|r| gh_run_at(r));
+                            if latest_sched.is_some_and(|r| gh_run_conclusion(r) == Some("failure")) {
+                                resolved = true;
+                            }
+                        }
+                    }
+                    // Never fall through to Check 3 for pull_request runs: fork branches don't live on the base repo.
+                } else {
+                    // 3a. Non-PR branch failure: deleted (HTTP 404) or renamed (HTTP 200 with a different `name`, e.g. `master` -> `main`).
+                    resolved = *branch_gone_cache.entry(rb_key).or_insert_with(|| {
+                        let endpoint = format!("repos/{repo}/branches/{}", percent_encode(branch));
+                        run_gh_api(None, &endpoint).is_some_and(|(code, out)| {
+                            if code != Some(0) {
+                                out.contains("404") && (out.contains("Not Found") || out.contains("Branch not found"))
+                            } else {
+                                serde_json::from_str::<Value>(&out)
+                                    .ok()
+                                    .and_then(|v| v.get("name").and_then(Value::as_str).map(|name| name != branch))
+                                    .unwrap_or(false)
+                            }
+                        })
+                    });
+
+                    // 3b. Fork upstream-only workflow: fails on fork pushes and never succeeded on this branch while another workflow passed.
+                    if !resolved && meta.repo_fork {
+                        let wf_push_failed = runs.iter().any(|r| {
+                            gh_run_same_wf(r, workflow) && gh_run_is_completed(r) && gh_run_conclusion(r) == Some("failure") && !gh_run_is_pr(r)
+                        });
+                        let wf_ever_succeeded =
+                            runs.iter().any(|r| gh_run_same_wf(r, workflow) && gh_run_is_completed(r) && gh_run_conclusion(r) == Some("success"));
+                        let other_wf_succeeded =
+                            runs.iter().any(|r| !gh_run_same_wf(r, workflow) && gh_run_is_completed(r) && gh_run_conclusion(r) == Some("success"));
+                        if wf_push_failed && !wf_ever_succeeded && other_wf_succeeded {
+                            resolved = true;
+                        }
+                    }
+                }
+            }
+
+            if resolved {
+                gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
                 continue;
             }
-            unique_checks += 1;
-            let enc_branch = percent_encode(branch);
-            let endpoint = format!("repos/{repo}/actions/runs?branch={enc_branch}&per_page=10");
-            let parsed = run_gh_api(None, &endpoint).and_then(|(code, out)| {
-                (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.get("workflow_runs")?.as_array().cloned()).flatten()
-            });
-            runs_cache.insert(rb_key.clone(), parsed);
+            if meta.unread {
+                kept.push(cand);
+            }
+            continue;
         }
-        let Some(Some(runs)) = runs_cache.get(&rb_key) else {
+
+        // Issue / PullRequest reconciliation and human-comment enrichment.
+        if matches!(meta.subject_type.as_deref(), Some("Issue" | "PullRequest"))
+            && let Some(subject_ep) = meta.subject_api_path.as_deref()
+        {
+            if let Some(key) = &cache_key
+                && let Some(cached_enrichment) = cache.checked_threads.get(key)
+            {
+                if meta.unread {
+                    if let Some(enrichment) = cached_enrichment {
+                        apply_gh_enrichment(&mut cand, enrichment);
+                    }
+                    kept.push(cand);
+                }
+                continue;
+            }
+            if thread_checks >= MAX_GH_THREAD_CHECKS_PER_POLL {
+                if meta.unread {
+                    kept.push(cand);
+                }
+                continue;
+            }
+            thread_checks += 1;
+
+            let Some(subject_json) = gh_get_json(&mut run_gh_api, subject_ep) else {
+                if meta.unread {
+                    kept.push(cand);
+                }
+                continue;
+            };
+            if subject_json.get("state").and_then(Value::as_str) == Some("closed") {
+                gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
+                continue;
+            }
+
+            let mut enrichment: Option<GhEnrichment> = None;
+            let mut can_cache = true;
+            if matches!(cand.snippet.as_str(), "comment" | "mention" | "author")
+                && let Some(comment_ep) = meta.latest_comment_api_path.as_deref()
+            {
+                let comment_json = if comment_ep == subject_ep { Some(subject_json) } else { gh_get_json(&mut run_gh_api, comment_ep) };
+                if let Some(comment) = comment_json {
+                    let user = comment.get("user");
+                    let user_type = user.and_then(|u| u.get("type")).and_then(Value::as_str);
+                    let user_login = user.and_then(|u| u.get("login")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    if user_type.is_some_and(|t| t.eq_ignore_ascii_case("Bot")) {
+                        gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
+                        continue;
+                    }
+                    if let Some(login) = user_login {
+                        if cache.owner_login.is_none() {
+                            cache.owner_login = gh_get_json(&mut run_gh_api, "user")
+                                .and_then(|v| v.get("login").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string));
+                        }
+                        if let Some(owner) = cache.owner_login.as_deref() {
+                            if login.eq_ignore_ascii_case(owner) {
+                                gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
+                                continue;
+                            }
+                        } else {
+                            can_cache = false;
+                        }
+                        let enriched_from = if cand.from.is_empty() {
+                            clean_line(login, MAX_FROM)
+                        } else {
+                            clean_line(&format!("{login} ({})", cand.from), MAX_FROM)
+                        };
+                        let enriched_snippet =
+                            comment.get("body").and_then(Value::as_str).map(|b| clean_line(b, MAX_SNIPPET)).filter(|s| !s.is_empty());
+                        enrichment = Some(GhEnrichment { from: enriched_from, snippet: enriched_snippet });
+                    }
+                } else {
+                    can_cache = false;
+                }
+            }
+
+            if can_cache && let Some(key) = cache_key {
+                cache.insert_checked_thread(key, enrichment.clone());
+            }
+            if meta.unread {
+                if let Some(ref enr) = enrichment {
+                    apply_gh_enrichment(&mut cand, enr);
+                }
+                kept.push(cand);
+            }
+            continue;
+        }
+
+        if meta.unread {
             kept.push(cand);
-            continue;
-        };
-
-        // 1. A newer completed successful run of the same workflow on this branch supersedes the failure.
-        let mut resolved = runs.iter().any(|run| {
-            let same_wf = run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow));
-            let completed = run.get("status").and_then(Value::as_str) == Some("completed");
-            let success = run.get("conclusion").and_then(Value::as_str) == Some("success");
-            let run_at = ["updated_at", "created_at"].iter().find_map(|k| run.get(*k).and_then(when_ms)).unwrap_or(0);
-            same_wf && completed && success && run_at > cand.at
-        });
-
-        if !resolved {
-            // 2. If this failure came from a pull_request run, check whether its PR(s) are all closed/merged.
-            let pr_run = runs
-                .iter()
-                .find(|run| {
-                    run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow))
-                        && matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))
-                })
-                .or_else(|| runs.iter().find(|run| matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))));
-            if let Some(run) = pr_run {
-                let head_owner = run
-                    .get("head_repository")
-                    .and_then(|hr| hr.get("owner"))
-                    .and_then(|o| o.get("login"))
-                    .and_then(Value::as_str)
-                    .filter(|owner| valid_gh_segment(owner, 100));
-                if let Some(head_owner) = head_owner {
-                    let pr_key = (repo.to_string(), head_owner.to_string(), branch.to_string());
-                    if !prs_cache.contains_key(&pr_key) {
-                        let enc_branch = percent_encode(branch);
-                        let endpoint = format!("repos/{repo}/pulls?state=all&head={head_owner}:{enc_branch}&per_page=5");
-                        let prs = run_gh_api(None, &endpoint).and_then(|(code, out)| {
-                            (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.as_array().cloned()).flatten()
-                        });
-                        prs_cache.insert(pr_key.clone(), prs);
-                    }
-                    if let Some(Some(prs)) = prs_cache.get(&pr_key)
-                        && !prs.is_empty()
-                        && prs.iter().all(|pr| pr.get("state").and_then(Value::as_str) == Some("closed"))
-                    {
-                        resolved = true;
-                    }
-                }
-                // Never fall through to Check 3 for pull_request runs: fork branches don't live on the base repo.
-            } else {
-                // 3. Non-PR branch failure: if the branch itself was deleted on GitHub (HTTP 404), drop it.
-                resolved = *branch_deleted_cache.entry(rb_key).or_insert_with(|| {
-                    let enc_branch = percent_encode(branch);
-                    let endpoint = format!("repos/{repo}/branches/{enc_branch}");
-                    run_gh_api(None, &endpoint).is_some_and(|(code, out)| {
-                        code != Some(0) && out.contains("404") && (out.contains("Not Found") || out.contains("Branch not found"))
-                    })
-                });
-            }
         }
-
-        if resolved {
-            if let Some(thread_id) = cand.raw_id.as_deref().filter(|id| valid_gh_thread_id(id)) {
-                let endpoint = format!("notifications/threads/{thread_id}");
-                let _ = run_gh_api(Some("PATCH"), &endpoint);
-            }
-            if let Some(key) = cache_key {
-                if resolved_cache.len() >= MAX_GH_RESOLVED_CACHE {
-                    resolved_cache.clear();
-                }
-                resolved_cache.insert(key);
-            }
-            continue;
-        }
-
-        kept.push(cand);
     }
     kept
 }
@@ -950,7 +1276,7 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
     std::thread::spawn(move || {
         let on_stop = handle.clone();
         let _wake_on_abort = stop.on_abort(move || on_stop.mark_stopped());
-        let mut gh_resolved_cache: HashSet<(String, i64)> = HashSet::new();
+        let mut gh_cache = GhReconcileCache::default();
         while !stop.is_aborted() {
             let run_gen = {
                 let mut slot = handle.state.lock().unwrap();
@@ -961,7 +1287,13 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
             let poll_started_ms = crate::clock::now_ms();
             let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
             let (app, subcommand) = command_app_parts(&spec.command, spec.app.as_deref());
-            let ctx = ExtractCtx { source: &source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url: spec.open_url.as_deref() };
+            let ctx = ExtractCtx {
+                source: &source,
+                app: app.as_deref(),
+                subcommand: subcommand.as_deref(),
+                open_url: spec.open_url.as_deref(),
+                capture_gh_meta: is_gh_notifs,
+            };
             let mut parser = PollStreamParser::new(ctx);
             let outcome = run_process(
                 ProcessOptions {
@@ -978,12 +1310,12 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
             );
             if !stop.is_aborted() {
                 if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
-                    match parser.finish() {
-                        Ok(mut items) => {
+                    match parser.finish_with_meta() {
+                        Ok((mut items, gh_meta)) => {
                             let truncated = snapshot_is_truncated(&spec.command, items.len());
                             if is_gh_notifs && !stop.is_aborted() {
                                 let gh_bin = spec.command[0].as_str();
-                                items = filter_resolved_gh_ci_failures_with(items, &mut gh_resolved_cache, |method, endpoint| {
+                                items = reconcile_gh_notifications_with(items, &gh_meta, &mut gh_cache, |method, endpoint| {
                                     if stop.is_aborted() {
                                         return None;
                                     }
@@ -1690,17 +2022,17 @@ mod tests {
         };
         let notif_at = crate::clock::parse_rfc3339("2026-12-23T01:52:11Z").unwrap();
         let items = vec![
-            // 1. Subsequent green CI run on `main` -> resolved + PATCHed read!
+            // 1. Subsequent green CI run on `main` -> resolved + DELETEd!
             mk_ci("1001", "owner/app", "CI workflow run failed for main branch", notif_at),
-            // 2. Merged/closed fork PR -> resolved + PATCHed read!
+            // 2. Merged/closed fork PR -> resolved + DELETEd!
             mk_ci("1002", "owner/icloud", "Check workflow run failed for feat/cn branch", notif_at),
-            // 3. Still-open fork PR -> MUST BE KEPT (never falsely treated as deleted upstream branch or PATCHed)!
+            // 3. Still-open fork PR with healthy/empty schedule baseline -> MUST BE KEPT (never falsely dropped or DELETEd)!
             mk_ci("1003", "upstream/pkgs", "Check Shadowed Packages workflow run failed for my-pkg branch", notif_at),
-            // 4. Deleted non-PR push branch (404) -> resolved + PATCHed read!
+            // 4. Deleted non-PR push branch (404) -> resolved + DELETEd!
             mk_ci("1004", "owner/tool", "CI workflow run failed for old/topic branch", notif_at),
-            // 5. Non-numeric thread id -> resolved locally, but refuses unsafe PATCH path!
+            // 5. Non-numeric thread id -> resolved locally, but refuses unsafe DELETE path!
             mk_ci("../bad", "owner/app", "CI workflow run failed for main branch", notif_at),
-            // 6. Non-CI notification -> untouched without API calls!
+            // 6. Non-CI notification without subject metadata -> untouched without API calls!
             Candidate {
                 id: "source:github:1005".into(),
                 kind: "source".into(),
@@ -1715,15 +2047,30 @@ mod tests {
                 fingerprint: "m".into(),
                 open: None,
             },
+            // 7. Renamed non-PR branch (`master` -> `main` returns HTTP 200 with name "main") -> resolved + DELETEd!
+            mk_ci("1006", "owner/ghost", "Native packages workflow run failed for master branch", notif_at),
+            // 8. `failed at startup for` PR workflow (`startup_failure`) where another PR workflow passed -> resolved + DELETEd!
+            mk_ci("1007", "upstream/awesome", "Glep workflow run failed at startup for add-pkg branch", notif_at),
+            // 9. Open PR whose workflow also failed its latest `event=schedule` baseline run -> resolved + DELETEd!
+            mk_ci("1008", "upstream/drift", "Check Shadowed Packages workflow run failed for pkg-bump branch", notif_at),
+            // 10. Fork repo upstream-only workflow that never succeeded while another branch workflow passed -> resolved + DELETEd!
+            mk_ci("1009", "owner/local-ai-fork", "Build runtime images workflow run failed for master branch", notif_at),
+            // 11. Fork repo workflow that DID previously succeed on that branch -> MUST BE KEPT (real regression)!
+            mk_ci("1010", "owner/local-ai-fork", "Validate catalog workflow run failed for dev branch", notif_at),
         ];
 
-        let mut patched = Vec::new();
-        let mut cache = HashSet::new();
-        let filtered = filter_resolved_gh_ci_failures_with(items.clone(), &mut cache, |method, ep| {
-            if method == Some("PATCH") {
-                patched.push(ep.to_string());
+        let mut gh_meta = HashMap::new();
+        gh_meta.insert("source:github:1009".into(), GhNotifMeta { unread: true, repo_fork: true, ..Default::default() });
+        gh_meta.insert("source:github:1010".into(), GhNotifMeta { unread: true, repo_fork: true, ..Default::default() });
+
+        let mut deleted = Vec::new();
+        let mut cache = GhReconcileCache::default();
+        let filtered = reconcile_gh_notifications_with(items.clone(), &gh_meta, &mut cache, |method, ep| {
+            if method == Some("DELETE") {
+                deleted.push(ep.to_string());
                 return Some((Some(0), String::new()));
             }
+            assert!(method.is_none(), "expected only GET or DELETE, got {method:?} {ep}");
             match ep {
                 "repos/owner/app/actions/runs?branch=main&per_page=10" => Some((
                     Some(0),
@@ -1743,23 +2090,96 @@ mod tests {
                 "repos/upstream/pkgs/pulls?state=all&head=me:my-pkg&per_page=5" => {
                     Some((Some(0), json!([{ "number": 1179, "state": "open" }]).to_string()))
                 }
+                "repos/upstream/pkgs/actions/runs?event=schedule&per_page=20" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Check Shadowed Packages", "status": "completed", "conclusion": "success", "updated_at": "2026-12-23T01:00:00Z", "event": "schedule" }] }).to_string(),
+                )),
                 "repos/owner/tool/actions/runs?branch=old%2Ftopic&per_page=10" => Some((
                     Some(0),
                     json!({ "workflow_runs": [{ "name": "CI", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:51:00Z", "event": "push" }] }).to_string(),
                 )),
                 "repos/owner/tool/branches/old%2Ftopic" => Some((Some(1), "gh: Branch not found (HTTP 404)".to_string())),
+                "repos/owner/ghost/actions/runs?branch=master&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Native packages", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:50:00Z", "event": "push" }] }).to_string(),
+                )),
+                "repos/owner/ghost/branches/master" => Some((Some(0), json!({ "name": "main" }).to_string())),
+                "repos/upstream/awesome/actions/runs?branch=add-pkg&per_page=10" => Some((
+                    Some(0),
+                    json!({
+                        "workflow_runs": [
+                            { "name": "Glep", "status": "completed", "conclusion": "startup_failure", "updated_at": "2026-12-23T01:52:00Z", "event": "pull_request_target", "head_repository": { "owner": { "login": "me" } } },
+                            { "name": "Awesome List CI", "status": "completed", "conclusion": "success", "updated_at": "2026-12-23T01:52:10Z", "event": "pull_request", "head_repository": { "owner": { "login": "me" } } }
+                        ]
+                    })
+                    .to_string(),
+                )),
+                "repos/upstream/awesome/pulls?state=all&head=me:add-pkg&per_page=5" => {
+                    Some((Some(0), json!([{ "number": 107, "state": "open" }]).to_string()))
+                }
+                "repos/upstream/drift/actions/runs?branch=pkg-bump&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Check Shadowed Packages", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "pull_request", "head_repository": { "owner": { "login": "me" } } }] }).to_string(),
+                )),
+                "repos/upstream/drift/pulls?state=all&head=me:pkg-bump&per_page=5" => {
+                    Some((Some(0), json!([{ "number": 778, "state": "open" }]).to_string()))
+                }
+                "repos/upstream/drift/actions/runs?event=schedule&per_page=20" => Some((
+                    Some(0),
+                    json!({
+                        "workflow_runs": [
+                            { "name": "Check Shadowed Packages", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:40:00Z", "event": "schedule" },
+                            { "name": "Check Shadowed Packages", "status": "completed", "conclusion": "success", "updated_at": "2026-12-22T01:40:00Z", "event": "schedule" }
+                        ]
+                    })
+                    .to_string(),
+                )),
+                "repos/owner/local-ai-fork/actions/runs?branch=master&per_page=10" => Some((
+                    Some(0),
+                    json!({
+                        "workflow_runs": [
+                            { "name": "Build runtime images", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:51:00Z", "event": "push" },
+                            { "name": "Validate catalog", "status": "completed", "conclusion": "success", "updated_at": "2026-12-23T01:50:00Z", "event": "push" }
+                        ]
+                    })
+                    .to_string(),
+                )),
+                "repos/owner/local-ai-fork/branches/master" => Some((Some(0), json!({ "name": "master" }).to_string())),
+                "repos/owner/local-ai-fork/actions/runs?branch=dev&per_page=10" => Some((
+                    Some(0),
+                    json!({
+                        "workflow_runs": [
+                            { "name": "Validate catalog", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "push" },
+                            { "name": "Validate catalog", "status": "completed", "conclusion": "success", "updated_at": "2026-12-22T01:52:00Z", "event": "push" },
+                            { "name": "Lint", "status": "completed", "conclusion": "success", "updated_at": "2026-12-23T01:51:00Z", "event": "push" }
+                        ]
+                    })
+                    .to_string(),
+                )),
+                "repos/owner/local-ai-fork/branches/dev" => Some((Some(0), json!({ "name": "dev" }).to_string())),
                 other => panic!("unexpected gh api call: {other}"),
             }
         });
         let kept_ids: Vec<&str> = filtered.iter().filter_map(|c| c.raw_id.as_deref()).collect();
-        assert_eq!(kept_ids, vec!["1003", "1005"]);
-        assert_eq!(patched, vec!["notifications/threads/1001", "notifications/threads/1002", "notifications/threads/1004"]);
-        assert_eq!(cache.len(), 4);
+        assert_eq!(kept_ids, vec!["1003", "1005", "1010"]);
+        assert_eq!(
+            deleted,
+            vec![
+                "notifications/threads/1001",
+                "notifications/threads/1002",
+                "notifications/threads/1004",
+                "notifications/threads/1006",
+                "notifications/threads/1007",
+                "notifications/threads/1008",
+                "notifications/threads/1009",
+            ]
+        );
+        assert_eq!(cache.resolved.len(), 8);
 
-        // Second poll hits `resolved_cache` for all resolved notifications (only checks `1003`, zero PATCH calls).
+        // Second poll hits `cache.resolved` for all resolved notifications (only re-checks `1003` and `1010`, zero DELETE calls).
         let mut calls2 = Vec::new();
-        let filtered2 = filter_resolved_gh_ci_failures_with(items, &mut cache, |method, ep| {
-            assert!(method.is_none(), "cached notifications must not re-PATCH: {method:?} {ep}");
+        let filtered2 = reconcile_gh_notifications_with(items, &gh_meta, &mut cache, |method, ep| {
+            assert!(method.is_none(), "cached notifications must not re-DELETE: {method:?} {ep}");
             calls2.push(ep.to_string());
             match ep {
                 "repos/upstream/pkgs/actions/runs?branch=my-pkg&per_page=10" => Some((
@@ -1769,17 +2189,194 @@ mod tests {
                 "repos/upstream/pkgs/pulls?state=all&head=me:my-pkg&per_page=5" => {
                     Some((Some(0), json!([{ "number": 1179, "state": "open" }]).to_string()))
                 }
+                "repos/upstream/pkgs/actions/runs?event=schedule&per_page=20" => Some((Some(0), json!({ "workflow_runs": [] }).to_string())),
+                "repos/owner/local-ai-fork/actions/runs?branch=dev&per_page=10" => Some((
+                    Some(0),
+                    json!({
+                        "workflow_runs": [
+                            { "name": "Validate catalog", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "push" },
+                            { "name": "Validate catalog", "status": "completed", "conclusion": "success", "updated_at": "2026-12-22T01:52:00Z", "event": "push" }
+                        ]
+                    })
+                    .to_string(),
+                )),
+                "repos/owner/local-ai-fork/branches/dev" => Some((Some(0), json!({ "name": "dev" }).to_string())),
                 other => panic!("cached resolved notification should not re-query: {other}"),
             }
         });
         let kept_ids2: Vec<&str> = filtered2.iter().filter_map(|c| c.raw_id.as_deref()).collect();
-        assert_eq!(kept_ids2, vec!["1003", "1005"]);
-        assert_eq!(calls2.len(), 2);
+        assert_eq!(kept_ids2, vec!["1003", "1005", "1010"]);
+        assert_eq!(calls2.len(), 5);
 
         // Truncation detection respects `--pageSize` and `--limit`.
         let cmd: Vec<String> = ["gwscli", "gmail", "search_threads", "--pageSize", "20"].map(str::to_string).to_vec();
         assert!(!snapshot_is_truncated(&cmd, 5));
         assert!(snapshot_is_truncated(&cmd, 20));
+    }
+
+    #[test]
+    fn reconciles_github_issue_pr_threads_enriches_human_comments_and_suppresses_read_items() {
+        let gh_cmd: Vec<String> = ["gh", "api", "notifications?all=true&is_done=false"].map(str::to_string).to_vec();
+        assert!(is_gh_notifications_command(&gh_cmd));
+        assert!(is_gh_notifications_command(&["gh", "api", "--paginate", "notifications?all=true&is_done=false"].map(str::to_string)));
+        assert_eq!(gh_api_rel_path("https://api.github.com/repos/a/b/issues/19").as_deref(), Some("repos/a/b/issues/19"));
+        assert_eq!(gh_api_rel_path("https://evil.example/repos/a/b/issues/19"), None);
+        assert_eq!(gh_api_rel_path("https://api.github.com/repos/a/b/issues/../secrets"), None);
+
+        let raw = json!([
+            // 1. Read closed issue -> still reconciled and DELETEd!
+            {
+                "id": "2001",
+                "unread": false,
+                "reason": "author",
+                "updated_at": "2026-12-21T15:16:48Z",
+                "subject": {
+                    "title": "Stale earnings dates",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/ferdousbhai/spicytrade/issues/19",
+                    "latest_comment_url": "https://api.github.com/repos/ferdousbhai/spicytrade/issues/19"
+                },
+                "repository": { "full_name": "ferdousbhai/spicytrade", "html_url": "https://github.com/ferdousbhai/spicytrade", "fork": false }
+            },
+            // 2. Read open issue where owner commented last -> reconciled and DELETEd!
+            {
+                "id": "2002",
+                "unread": false,
+                "reason": "comment",
+                "updated_at": "2026-12-21T14:58:10Z",
+                "subject": {
+                    "title": "[Verify]: Omacloud 1.1.0",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/omacom/omarchy-plugin-marketplace/issues/17876",
+                    "latest_comment_url": "https://api.github.com/repos/omacom/omarchy-plugin-marketplace/issues/comments/7916299625"
+                },
+                "repository": { "full_name": "omacom/omarchy-plugin-marketplace", "html_url": "https://github.com/omacom/omarchy-plugin-marketplace", "fork": false }
+            },
+            // 3. Unread open PR where latest comment is a Bot mention -> reconciled and DELETEd!
+            {
+                "id": "2003",
+                "unread": true,
+                "reason": "mention",
+                "updated_at": "2026-12-23T12:38:51Z",
+                "subject": {
+                    "title": "Add Omacloud to Development Tools",
+                    "type": "PullRequest",
+                    "url": "https://api.github.com/repos/aorumbayev/awesome-omarchy/pulls/107",
+                    "latest_comment_url": "https://api.github.com/repos/aorumbayev/awesome-omarchy/issues/comments/7992861018"
+                },
+                "repository": { "full_name": "aorumbayev/awesome-omarchy", "html_url": "https://github.com/aorumbayev/awesome-omarchy", "fork": false }
+            },
+            // 4. Unread open issue with real human reviewer comment -> KEPT, enriched `from` + `snippet` + recomputed fingerprint!
+            {
+                "id": "2004",
+                "unread": true,
+                "reason": "comment",
+                "updated_at": "2026-12-23T13:04:58Z",
+                "subject": {
+                    "title": "[Verify]: Messages 1.3.0",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/omacom/omarchy-plugin-marketplace/issues/17864",
+                    "latest_comment_url": "https://api.github.com/repos/omacom/omarchy-plugin-marketplace/issues/comments/7993636628"
+                },
+                "repository": { "full_name": "omacom/omarchy-plugin-marketplace", "html_url": "https://github.com/omacom/omarchy-plugin-marketplace", "fork": false }
+            },
+            // 5. Read open issue with real human comment -> NOT deleted, suppressed from For you feed because unread=false!
+            {
+                "id": "2005",
+                "unread": false,
+                "reason": "comment",
+                "updated_at": "2026-12-23T11:00:00Z",
+                "subject": {
+                    "title": "Open design question",
+                    "type": "Issue",
+                    "url": "https://api.github.com/repos/ferdousbhai/for-you/issues/12",
+                    "latest_comment_url": "https://api.github.com/repos/ferdousbhai/for-you/issues/comments/8000001"
+                },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you", "fork": false }
+            },
+            // 6. Unread `review_requested` PR with a bot comment -> NEVER auto-deleted on bot comment, KEPT!
+            {
+                "id": "2006",
+                "unread": true,
+                "reason": "review_requested",
+                "updated_at": "2026-12-23T12:00:00Z",
+                "subject": {
+                    "title": "Fix WAL race",
+                    "type": "PullRequest",
+                    "url": "https://api.github.com/repos/ferdousbhai/for-you/pulls/44",
+                    "latest_comment_url": "https://api.github.com/repos/ferdousbhai/for-you/issues/comments/8000002"
+                },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you", "fork": false }
+            }
+        ])
+        .to_string();
+
+        let (items, gh_meta) = extract_polled_items_with_gh_meta("github", &gh_cmd, &raw).unwrap();
+        assert_eq!(items.len(), 6);
+        assert_eq!(gh_meta.len(), 6);
+        assert!(!gh_meta["source:github:2001"].unread);
+        assert!(gh_meta["source:github:2004"].unread);
+        let orig_2004_fp = items.iter().find(|c| c.raw_id.as_deref() == Some("2004")).unwrap().fingerprint.clone();
+
+        let mut deleted = Vec::new();
+        let mut user_fetches = 0usize;
+        let mut cache = GhReconcileCache::default();
+        let kept = reconcile_gh_notifications_with(items.clone(), &gh_meta, &mut cache, |method, ep| {
+            if method == Some("DELETE") {
+                deleted.push(ep.to_string());
+                return Some((Some(0), String::new()));
+            }
+            match ep {
+                "user" => {
+                    user_fetches += 1;
+                    Some((Some(0), json!({ "login": "ferdousbhai" }).to_string()))
+                }
+                "repos/ferdousbhai/spicytrade/issues/19" => Some((Some(0), json!({ "state": "closed" }).to_string())),
+                "repos/omacom/omarchy-plugin-marketplace/issues/17876" => Some((Some(0), json!({ "state": "open" }).to_string())),
+                "repos/omacom/omarchy-plugin-marketplace/issues/comments/7916299625" => {
+                    Some((Some(0), json!({ "user": { "login": "ferdousbhai", "type": "User" }, "body": "Updated commit." }).to_string()))
+                }
+                "repos/aorumbayev/awesome-omarchy/pulls/107" => Some((Some(0), json!({ "state": "open" }).to_string())),
+                "repos/aorumbayev/awesome-omarchy/issues/comments/7992861018" => {
+                    Some((Some(0), json!({ "user": { "login": "glep-bot[bot]", "type": "Bot" }, "body": "Merge bar: green." }).to_string()))
+                }
+                "repos/omacom/omarchy-plugin-marketplace/issues/17864" => Some((Some(0), json!({ "state": "open" }).to_string())),
+                "repos/omacom/omarchy-plugin-marketplace/issues/comments/7993636628" => Some((
+                    Some(0),
+                    json!({
+                        "user": { "login": "HANCORE-linux", "type": "User" },
+                        "body": "Please preserve existing files unless mirror ownership is established.\nSecond line."
+                    })
+                    .to_string(),
+                )),
+                "repos/ferdousbhai/for-you/issues/12" => Some((Some(0), json!({ "state": "open" }).to_string())),
+                "repos/ferdousbhai/for-you/issues/comments/8000001" => {
+                    Some((Some(0), json!({ "user": { "login": "alice", "type": "User" }, "body": "Looks good, one question." }).to_string()))
+                }
+                "repos/ferdousbhai/for-you/pulls/44" => Some((Some(0), json!({ "state": "open" }).to_string())),
+                other => panic!("unexpected gh api call: {other}"),
+            }
+        });
+
+        assert_eq!(user_fetches, 1, "owner login should be fetched once and cached");
+        assert_eq!(deleted, vec!["notifications/threads/2001", "notifications/threads/2002", "notifications/threads/2003"]);
+        let kept_ids: Vec<&str> = kept.iter().filter_map(|c| c.raw_id.as_deref()).collect();
+        assert_eq!(kept_ids, vec!["2004", "2006"]);
+
+        let review = kept.iter().find(|c| c.raw_id.as_deref() == Some("2004")).unwrap();
+        assert_eq!(review.from, "HANCORE-linux (omacom/omarchy-plugin-marketplace)");
+        assert_eq!(review.snippet, "Please preserve existing files unless mirror ownership is established. Second line.");
+        assert_ne!(review.fingerprint, orig_2004_fp, "enriched candidate must recompute its fingerprint");
+
+        let req = kept.iter().find(|c| c.raw_id.as_deref() == Some("2006")).unwrap();
+        assert_eq!(req.from, "ferdousbhai/for-you");
+        assert_eq!(req.snippet, "review_requested");
+
+        // Second poll with unchanged timestamps makes ZERO API calls and preserves the exact enriched output!
+        let kept2 = reconcile_gh_notifications_with(items, &gh_meta, &mut cache, |method, ep| {
+            panic!("unchanged cached threads must make zero API calls: {method:?} {ep}");
+        });
+        assert_eq!(kept2, kept);
     }
 
     #[test]

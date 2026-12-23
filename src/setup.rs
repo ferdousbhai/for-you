@@ -327,10 +327,10 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
             (
                 "github".into(),
                 json!({
-                    "command": ["gh", "api", "notifications?participating=true"],
+                    "command": ["gh", "api", "notifications?all=true&is_done=false"],
                     "every": "5m",
                     "actions": {
-                        "archive": ["gh", "api", "-X", "PATCH", "notifications/threads/{id}"]
+                        "archive": ["gh", "api", "-X", "DELETE", "notifications/threads/{id}"]
                     },
                     "dryRun": true
                 }),
@@ -1038,6 +1038,12 @@ mod tests {
                 assert!(spec.dry_run, "source {name} with actions must default to dryRun: true");
             }
         }
+        let github = sources.get("github").expect("github source");
+        assert_eq!(github.command, vec!["gh", "api", "notifications?all=true&is_done=false"]);
+        assert_eq!(
+            github.actions.get("archive").map(Vec::as_slice),
+            Some(["gh", "api", "-X", "DELETE", "notifications/threads/{id}"].map(String::from).as_slice())
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -796,14 +796,19 @@ fn percent_encode(raw: &str) -> String {
     out
 }
 
+fn valid_gh_thread_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32 && id.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Filter out GitHub `ci_activity` `"workflow run failed for <branch> branch"` notifications that are
 /// provably already resolved: (1) a newer run of the same workflow on that branch succeeded,
 /// (2) every matching PR for that fork/branch is closed/merged, or (3) a non-PR branch was deleted (404).
-/// Fails open on any API/parse error so genuinely failing open branches or PRs are never hidden.
+/// Also marks resolved threads read via `PATCH notifications/threads/{id}` (best-effort) so GitHub's own
+/// bell clears cleanly. Fails open on any API/parse error so genuinely failing open branches or PRs are never hidden.
 fn filter_resolved_gh_ci_failures_with(
     items: Vec<Candidate>,
     resolved_cache: &mut HashSet<(String, i64)>,
-    mut run_gh_api: impl FnMut(&str) -> Option<(Option<i32>, String)>,
+    mut run_gh_api: impl FnMut(Option<&str>, &str) -> Option<(Option<i32>, String)>,
 ) -> Vec<Candidate> {
     if !items.iter().any(|c| parse_gh_ci_failure(c).is_some()) {
         return items;
@@ -834,7 +839,7 @@ fn filter_resolved_gh_ci_failures_with(
             unique_checks += 1;
             let enc_branch = percent_encode(branch);
             let endpoint = format!("repos/{repo}/actions/runs?branch={enc_branch}&per_page=10");
-            let parsed = run_gh_api(&endpoint).and_then(|(code, out)| {
+            let parsed = run_gh_api(None, &endpoint).and_then(|(code, out)| {
                 (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.get("workflow_runs")?.as_array().cloned()).flatten()
             });
             runs_cache.insert(rb_key.clone(), parsed);
@@ -844,74 +849,72 @@ fn filter_resolved_gh_ci_failures_with(
             continue;
         };
 
-        let mark_resolved = |cache: &mut HashSet<(String, i64)>, key: Option<(String, i64)>| {
-            if let Some(k) = key {
-                if cache.len() >= MAX_GH_RESOLVED_CACHE {
-                    cache.clear();
-                }
-                cache.insert(k);
-            }
-        };
-
         // 1. A newer completed successful run of the same workflow on this branch supersedes the failure.
-        let newer_success = runs.iter().any(|run| {
+        let mut resolved = runs.iter().any(|run| {
             let same_wf = run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow));
             let completed = run.get("status").and_then(Value::as_str) == Some("completed");
             let success = run.get("conclusion").and_then(Value::as_str) == Some("success");
             let run_at = ["updated_at", "created_at"].iter().find_map(|k| run.get(*k).and_then(when_ms)).unwrap_or(0);
             same_wf && completed && success && run_at > cand.at
         });
-        if newer_success {
-            mark_resolved(resolved_cache, cache_key);
-            continue;
-        }
 
-        // 2. If this failure came from a pull_request run, check whether its PR(s) are all closed/merged.
-        let pr_run = runs
-            .iter()
-            .find(|run| {
-                run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow))
-                    && matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))
-            })
-            .or_else(|| runs.iter().find(|run| matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))));
-        if let Some(run) = pr_run {
-            let head_owner = run
-                .get("head_repository")
-                .and_then(|hr| hr.get("owner"))
-                .and_then(|o| o.get("login"))
-                .and_then(Value::as_str)
-                .filter(|owner| valid_gh_segment(owner, 100));
-            if let Some(head_owner) = head_owner {
-                let pr_key = (repo.to_string(), head_owner.to_string(), branch.to_string());
-                if !prs_cache.contains_key(&pr_key) {
+        if !resolved {
+            // 2. If this failure came from a pull_request run, check whether its PR(s) are all closed/merged.
+            let pr_run = runs
+                .iter()
+                .find(|run| {
+                    run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow))
+                        && matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))
+                })
+                .or_else(|| runs.iter().find(|run| matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))));
+            if let Some(run) = pr_run {
+                let head_owner = run
+                    .get("head_repository")
+                    .and_then(|hr| hr.get("owner"))
+                    .and_then(|o| o.get("login"))
+                    .and_then(Value::as_str)
+                    .filter(|owner| valid_gh_segment(owner, 100));
+                if let Some(head_owner) = head_owner {
+                    let pr_key = (repo.to_string(), head_owner.to_string(), branch.to_string());
+                    if !prs_cache.contains_key(&pr_key) {
+                        let enc_branch = percent_encode(branch);
+                        let endpoint = format!("repos/{repo}/pulls?state=all&head={head_owner}:{enc_branch}&per_page=5");
+                        let prs = run_gh_api(None, &endpoint).and_then(|(code, out)| {
+                            (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.as_array().cloned()).flatten()
+                        });
+                        prs_cache.insert(pr_key.clone(), prs);
+                    }
+                    if let Some(Some(prs)) = prs_cache.get(&pr_key)
+                        && !prs.is_empty()
+                        && prs.iter().all(|pr| pr.get("state").and_then(Value::as_str) == Some("closed"))
+                    {
+                        resolved = true;
+                    }
+                }
+                // Never fall through to Check 3 for pull_request runs: fork branches don't live on the base repo.
+            } else {
+                // 3. Non-PR branch failure: if the branch itself was deleted on GitHub (HTTP 404), drop it.
+                resolved = *branch_deleted_cache.entry(rb_key).or_insert_with(|| {
                     let enc_branch = percent_encode(branch);
-                    let endpoint = format!("repos/{repo}/pulls?state=all&head={head_owner}:{enc_branch}&per_page=5");
-                    let prs = run_gh_api(&endpoint)
-                        .and_then(|(code, out)| (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.as_array().cloned()).flatten());
-                    prs_cache.insert(pr_key.clone(), prs);
-                }
-                if let Some(Some(prs)) = prs_cache.get(&pr_key)
-                    && !prs.is_empty()
-                    && prs.iter().all(|pr| pr.get("state").and_then(Value::as_str) == Some("closed"))
-                {
-                    mark_resolved(resolved_cache, cache_key);
-                    continue;
-                }
+                    let endpoint = format!("repos/{repo}/branches/{enc_branch}");
+                    run_gh_api(None, &endpoint).is_some_and(|(code, out)| {
+                        code != Some(0) && out.contains("404") && (out.contains("Not Found") || out.contains("Branch not found"))
+                    })
+                });
             }
-            // Open PR (or unknown PR state): keep it; never treat fork PRs as missing upstream branches.
-            kept.push(cand);
-            continue;
         }
 
-        // 3. Non-PR branch failure: if the branch itself was deleted on GitHub (HTTP 404), drop it.
-        let branch_deleted = *branch_deleted_cache.entry(rb_key).or_insert_with(|| {
-            let enc_branch = percent_encode(branch);
-            let endpoint = format!("repos/{repo}/branches/{enc_branch}");
-            run_gh_api(&endpoint)
-                .is_some_and(|(code, out)| code != Some(0) && out.contains("404") && (out.contains("Not Found") || out.contains("Branch not found")))
-        });
-        if branch_deleted {
-            mark_resolved(resolved_cache, cache_key);
+        if resolved {
+            if let Some(thread_id) = cand.raw_id.as_deref().filter(|id| valid_gh_thread_id(id)) {
+                let endpoint = format!("notifications/threads/{thread_id}");
+                let _ = run_gh_api(Some("PATCH"), &endpoint);
+            }
+            if let Some(key) = cache_key {
+                if resolved_cache.len() >= MAX_GH_RESOLVED_CACHE {
+                    resolved_cache.clear();
+                }
+                resolved_cache.insert(key);
+            }
             continue;
         }
 
@@ -980,14 +983,18 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
                             let truncated = snapshot_is_truncated(&spec.command, items.len());
                             if is_gh_notifs && !stop.is_aborted() {
                                 let gh_bin = spec.command[0].as_str();
-                                items = filter_resolved_gh_ci_failures_with(items, &mut gh_resolved_cache, |endpoint| {
+                                items = filter_resolved_gh_ci_failures_with(items, &mut gh_resolved_cache, |method, endpoint| {
                                     if stop.is_aborted() {
                                         return None;
                                     }
+                                    let argv: Vec<&str> = match method {
+                                        Some(m) => vec![gh_bin, "api", "-X", m, endpoint],
+                                        None => vec![gh_bin, "api", endpoint],
+                                    };
                                     let mut out = String::new();
                                     let res = run_process(
                                         ProcessOptions {
-                                            argv: &[gh_bin, "api", endpoint],
+                                            argv: &argv,
                                             cwd: &home,
                                             env: &env,
                                             abort: &stop,
@@ -1683,23 +1690,25 @@ mod tests {
         };
         let notif_at = crate::clock::parse_rfc3339("2026-12-23T01:52:11Z").unwrap();
         let items = vec![
-            // 1. Subsequent green CI run on `main` -> resolved!
-            mk_ci("n_green", "owner/app", "CI workflow run failed for main branch", notif_at),
-            // 2. Merged/closed fork PR -> resolved!
-            mk_ci("n_merged_pr", "owner/icloud", "Check workflow run failed for feat/cn branch", notif_at),
-            // 3. Still-open fork PR -> MUST BE KEPT (never falsely treated as deleted upstream branch)!
-            mk_ci("n_open_pr", "upstream/pkgs", "Check Shadowed Packages workflow run failed for my-pkg branch", notif_at),
-            // 4. Deleted non-PR push branch (404) -> resolved!
-            mk_ci("n_deleted_br", "owner/tool", "CI workflow run failed for old/topic branch", notif_at),
-            // 5. Non-CI notification -> untouched without API calls!
+            // 1. Subsequent green CI run on `main` -> resolved + PATCHed read!
+            mk_ci("1001", "owner/app", "CI workflow run failed for main branch", notif_at),
+            // 2. Merged/closed fork PR -> resolved + PATCHed read!
+            mk_ci("1002", "owner/icloud", "Check workflow run failed for feat/cn branch", notif_at),
+            // 3. Still-open fork PR -> MUST BE KEPT (never falsely treated as deleted upstream branch or PATCHed)!
+            mk_ci("1003", "upstream/pkgs", "Check Shadowed Packages workflow run failed for my-pkg branch", notif_at),
+            // 4. Deleted non-PR push branch (404) -> resolved + PATCHed read!
+            mk_ci("1004", "owner/tool", "CI workflow run failed for old/topic branch", notif_at),
+            // 5. Non-numeric thread id -> resolved locally, but refuses unsafe PATCH path!
+            mk_ci("../bad", "owner/app", "CI workflow run failed for main branch", notif_at),
+            // 6. Non-CI notification -> untouched without API calls!
             Candidate {
-                id: "source:github:n_mention".into(),
+                id: "source:github:1005".into(),
                 kind: "source".into(),
                 source: "github".into(),
                 title: "Fix auth".into(),
                 from: "owner/app".into(),
                 from_address: None,
-                raw_id: Some("n_mention".into()),
+                raw_id: Some("1005".into()),
                 snippet: "mention".into(),
                 due: None,
                 at: notif_at,
@@ -1708,10 +1717,13 @@ mod tests {
             },
         ];
 
-        let mut calls = Vec::new();
+        let mut patched = Vec::new();
         let mut cache = HashSet::new();
-        let filtered = filter_resolved_gh_ci_failures_with(items.clone(), &mut cache, |ep| {
-            calls.push(ep.to_string());
+        let filtered = filter_resolved_gh_ci_failures_with(items.clone(), &mut cache, |method, ep| {
+            if method == Some("PATCH") {
+                patched.push(ep.to_string());
+                return Some((Some(0), String::new()));
+            }
             match ep {
                 "repos/owner/app/actions/runs?branch=main&per_page=10" => Some((
                     Some(0),
@@ -1740,12 +1752,14 @@ mod tests {
             }
         });
         let kept_ids: Vec<&str> = filtered.iter().filter_map(|c| c.raw_id.as_deref()).collect();
-        assert_eq!(kept_ids, vec!["n_open_pr", "n_mention"]);
-        assert_eq!(cache.len(), 3);
+        assert_eq!(kept_ids, vec!["1003", "1005"]);
+        assert_eq!(patched, vec!["notifications/threads/1001", "notifications/threads/1002", "notifications/threads/1004"]);
+        assert_eq!(cache.len(), 4);
 
-        // Second poll hits `resolved_cache` for all 3 resolved notifications (only checks `n_open_pr`).
+        // Second poll hits `resolved_cache` for all resolved notifications (only checks `1003`, zero PATCH calls).
         let mut calls2 = Vec::new();
-        let filtered2 = filter_resolved_gh_ci_failures_with(items, &mut cache, |ep| {
+        let filtered2 = filter_resolved_gh_ci_failures_with(items, &mut cache, |method, ep| {
+            assert!(method.is_none(), "cached notifications must not re-PATCH: {method:?} {ep}");
             calls2.push(ep.to_string());
             match ep {
                 "repos/upstream/pkgs/actions/runs?branch=my-pkg&per_page=10" => Some((
@@ -1759,7 +1773,7 @@ mod tests {
             }
         });
         let kept_ids2: Vec<&str> = filtered2.iter().filter_map(|c| c.raw_id.as_deref()).collect();
-        assert_eq!(kept_ids2, vec!["n_open_pr", "n_mention"]);
+        assert_eq!(kept_ids2, vec!["1003", "1005"]);
         assert_eq!(calls2.len(), 2);
 
         // Truncation detection respects `--pageSize` and `--limit`.

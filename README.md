@@ -1,18 +1,8 @@
-# for-you
+# For you
 
-Cross-app attention and decision hub for Linux and Omarchy. Ships with its own CLI (`for-you`), minimalist bar widget (`ferdousbhai.for-you`), and agent skill (`skills/for-you/SKILL.md`). Use it standalone or directly with `agy`, Claude Code, Codex, Ghost, or any custom script.
+One ranked inbox for what needs your attention across mail, chats, calendar, GitHub, and reminders on Arch Linux and [Omarchy](https://omarchy.org). Runs quietly in the bar with a local 0.8B CPU model or Google's decision model, 1-click reversible actions with undo, and a CLI (`for-you`) that works standalone or with `agy`, Claude Code, Codex, [Ghost](https://github.com/ferdousbhai/ghost), or any script.
 
-## What it does
-
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
-- Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
-- Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
-  - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
-  - Cloud Google decision models (`google/gemini-decision-2`, or any newer `google/gemini-decision-*`; zero download, zero local RAM, works without `omarchy-local-ai`, ~$0.10/1M input tokens with a free AI Studio tier).
-  - None (unfiltered feed).
-- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
-- Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
-- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google decision-model teacher labels (`for-you decide audit --teacher --export`) for retraining via [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`).
+![For you: cross-app triage in the Omarchy bar with local ghost-decision-0.8b, 1-click actions, and undo](docs/preview.webp)
 
 ## Install and setup
 
@@ -50,6 +40,18 @@ for-you setup --decision local --apps ready --yes --json
 ```
 
 `for-you setup --status --json` is self-describing (`decision.options`, `agents`, per-app install/auth commands, `localFiles`, `agentGuide`, and `recommendedNextSteps`) and never blocks on stdin in non-interactive mode.
+
+## What it does
+
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
+- Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
+  - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
+  - Cloud Google decision models (`google/gemini-decision-2`, or any newer `google/gemini-decision-*`; zero download, zero local RAM, works without `omarchy-local-ai`, ~$0.10/1M input tokens with a free AI Studio tier).
+  - None (unfiltered feed).
+- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
+- Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
+- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google decision-model teacher labels (`for-you decide audit --teacher --export`) for retraining via [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`).
 
 ## Common CLI commands
 
@@ -110,3 +112,18 @@ Command examples (interactive bar / background `autoReviewCommand`):
 - Every `/api/*` request requires the mode-`0600` bearer token at `$XDG_STATE_HOME/for-you/api-token`.
 - Never scans `~/Documents/Notes/` (only optional `~/Documents/Reminders/*.md`, toggleable via `forYou.reminders` / `--no-reminders`).
 - Local and cloud decision models are strictly explicit; choosing local will not call Google behind your back.
+
+## License
+
+Apache-2.0 ([LICENSE](LICENSE)).
+
+## More Linux & Omarchy apps
+
+All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.com):
+
+- [Ghost](https://github.com/ferdousbhai/ghost): personal desktop assistant over your local mail, chats, calendar, notes, and files.
+- [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, and Signal in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.
+- [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
+- [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.

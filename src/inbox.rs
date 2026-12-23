@@ -51,6 +51,9 @@ pub struct Item {
     pub id: String,
     /// Unix milliseconds: the item's own time where its line gave one, else when ghostd read it.
     pub at: i64,
+    /// Unix milliseconds when `for-youd` ingested or last updated this item (guards against arrival
+    /// races during authoritative snapshot / runtime-state reconciliation).
+    pub received_at: i64,
     pub from: String,
     pub line: String,
     /// Optional native app opener metadata derived from the watch command and event payload.
@@ -58,11 +61,18 @@ pub struct Item {
     pub open_id: Option<String>,
     /// Optional validated `https://` URL carried by the event payload.
     pub url: Option<String>,
+    /// Optional mailbox folder reported by the watcher (e.g. `"inbox"` vs `"screener"`).
+    pub folder: Option<String>,
+    /// Optional event end timestamp in Unix milliseconds (e.g. calendar lead-time alerts).
+    pub end_at: Option<i64>,
 }
 
 impl Item {
     pub fn to_json(&self) -> Value {
         let mut obj = json!({ "source": self.source, "id": self.id, "at": self.at, "from": self.from, "line": self.line });
+        if self.received_at > 0 && self.received_at != self.at {
+            obj["receivedAt"] = json!(self.received_at);
+        }
         if let Some(app) = &self.app {
             obj["app"] = json!(app);
         }
@@ -72,20 +82,30 @@ impl Item {
         if let Some(url) = &self.url {
             obj["url"] = json!(url);
         }
+        if let Some(folder) = &self.folder {
+            obj["folder"] = json!(folder);
+        }
+        if let Some(end_at) = self.end_at {
+            obj["endAt"] = json!(end_at);
+        }
         obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
+        let at = value["at"].as_i64()?;
         Some(Self {
             source: text("source")?,
             id: text("id")?,
-            at: value["at"].as_i64()?,
+            at,
+            received_at: value["receivedAt"].as_i64().unwrap_or(at),
             from: text("from")?,
             line: text("line")?,
             app: text("app"),
             open_id: text("openId"),
             url: text("url").filter(|u| crate::for_you::valid_https_url(u)),
+            folder: text("folder"),
+            end_at: value["endAt"].as_i64(),
         })
     }
 }
@@ -285,9 +305,18 @@ fn extract_outbound_activity(source: &str, line: &Value, at: i64) -> Option<Outb
 }
 
 /// An event line as an item: who it is from and its first line, by the names the apps use for them. None for a
-/// line that says nothing to keep (an error, a line with no words, the owner's own message).
+/// line that says nothing to keep (an error, a system notice, an already-ended calendar event, a line with no words,
+/// or the owner's own message).
 fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: Option<&str>) -> Option<Item> {
-    if !line.is_object() || line.get("event").is_some_and(|event| event == "error") || field(line, &["from_me"]) == Some(&json!(true)) {
+    if !line.is_object()
+        || line.get("event").is_some_and(|event| event == "error")
+        || field(line, &["from_me"]) == Some(&json!(true))
+        || line.get("kind").and_then(Value::as_str) == Some("system")
+    {
+        return None;
+    }
+    let end_at = field(line, &["end", "ends_at"]).and_then(crate::sources_poll::event_end_ms);
+    if end_at.is_some_and(|end| end < now_ms) {
         return None;
     }
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
@@ -315,7 +344,20 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     let open_id = app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)));
     let app = open_id.as_ref().and(app).map(str::to_string);
     let url = crate::for_you::extract_https_url(line);
-    Some(Item { source: source.to_string(), id, at, from: one_line(&from, MAX_FROM), line: one_line(said, MAX_LINE), app, open_id, url })
+    let folder = words(&["folder"]).map(|f| f.to_ascii_lowercase());
+    Some(Item {
+        source: source.to_string(),
+        id,
+        at,
+        received_at: now_ms,
+        from: one_line(&from, MAX_FROM),
+        line: one_line(said, MAX_LINE),
+        app,
+        open_id,
+        url,
+        folder,
+        end_at,
+    })
 }
 
 /// What a turn is told arrived: one line an item, oldest first, inside `<inbox>`, where a closing tag in a line
@@ -540,6 +582,7 @@ impl Inbox {
                         (Some(base), Some(new_line)) => {
                             if let Some(existing) = state.waiting.iter_mut().find(|w| w.source == source && w.id == base) {
                                 existing.line = new_line;
+                                existing.received_at = now;
                                 if let Some(at) = at_opt {
                                     existing.at = at;
                                 }
@@ -563,11 +606,25 @@ impl Inbox {
                     }
                     return TakeOutcome::event(false, true);
                 }
+                // Group join/leave/add/rename notices (`wacli`, `tgcli`, `sigcli`): never actionable messages.
+                "system" => {
+                    let mut state = self.state.lock().unwrap();
+                    if bump_since(&mut state, source, at_opt, now) {
+                        *dirty = true;
+                    }
+                    return TakeOutcome::default();
+                }
                 _ => {}
             }
         }
 
-        let Some(item) = item(source, &line, now, app, subcommand) else { return TakeOutcome::default() };
+        let Some(item) = item(source, &line, now, app, subcommand) else {
+            let mut state = self.state.lock().unwrap();
+            if bump_since(&mut state, source, at_opt, now) {
+                *dirty = true;
+            }
+            return TakeOutcome::default();
+        };
         let mut state = self.state.lock().unwrap();
         // Where its watcher starts again: no later than now, whatever the line says.
         let since_changed = bump_since(&mut state, source, Some(item.at), now);
@@ -579,6 +636,9 @@ impl Inbox {
                     existing.line = item.line;
                     existing.from = item.from;
                     existing.at = item.at;
+                    existing.received_at = item.received_at;
+                    existing.folder = item.folder;
+                    existing.end_at = item.end_at;
                     updated_waiting = true;
                 } else {
                     state.waiting.push(item);
@@ -648,47 +708,174 @@ impl Inbox {
         Self::format_handed(&handed, more)
     }
 
+    /// True when a waiting item carries an `end_at` timestamp already in the past (e.g. a calendar alert
+    /// whose meeting has finished).
+    pub fn has_expired(&self, now_ms: i64) -> bool {
+        self.state.lock().unwrap().waiting.iter().any(|w| w.end_at.is_some_and(|end| end < now_ms))
+    }
+
+    /// Prune waiting items whose `end_at` has passed (`end_at < now_ms`); returns true if any were removed.
+    pub fn prune_expired(&self, now_ms: i64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let before = state.waiting.len();
+        state.waiting.retain(|w| !w.end_at.is_some_and(|end| end < now_ms));
+        let changed = state.waiting.len() != before;
+        if changed {
+            self.save(&state);
+        }
+        changed
+    }
+
     /// Prune waiting inbox items matching candidates that just vanished from an authoritative polled
     /// source snapshot (read, archived, deleted, or closed in another app/device), so stale `events`
     /// copies never resurface in For you once the polled snapshot drops them.
-    pub fn prune_vanished(&self, source: &str, app: Option<&str>, vanished: &[crate::for_you::Candidate]) -> bool {
+    pub fn prune_vanished(&self, source: &str, app: Option<&str>, subcommand: Option<&str>, vanished: &[crate::for_you::Candidate]) -> bool {
         if vanished.is_empty() {
             return false;
         }
-        let mut open_keys: HashSet<String> = HashSet::new();
-        let mut raw_ids: HashSet<&str> = HashSet::new();
-        let mut title_from: HashSet<(String, String)> = HashSet::new();
-        for cand in vanished {
-            if let Some(open) = &cand.open {
-                let key = match open {
-                    crate::for_you::OpenTarget::App { app, id } => format!("app:{app}:{id}"),
-                    crate::for_you::OpenTarget::Url(u) => format!("url:{u}"),
-                    crate::for_you::OpenTarget::File(p) => format!("file:{p}"),
+        let index = CandidateMatchIndex::from_candidates(vanished);
+        let mut state = self.state.lock().unwrap();
+        let before = state.waiting.len();
+        state.waiting.retain(|w| !(same_polled_origin(w, source, app, subcommand) && index.matches(w)));
+        let changed = state.waiting.len() != before;
+        if changed {
+            self.save(&state);
+        }
+        changed
+    }
+
+    /// Reconcile waiting inbox items against a complete authoritative polled snapshot for `(source, app, subcommand)`.
+    /// Unlike `prune_vanished` (which only sees `prev - new` in memory), this also clears items that were already
+    /// read/archived before the first poll or across a daemon restart, while preserving Screener items and events
+    /// received after `poll_started_ms`.
+    pub fn reconcile_polled(
+        &self,
+        source: &str,
+        app: Option<&str>,
+        subcommand: Option<&str>,
+        snapshot: &[crate::for_you::Candidate],
+        poll_started_ms: i64,
+    ) -> bool {
+        let index = CandidateMatchIndex::from_candidates(snapshot);
+        let mut state = self.state.lock().unwrap();
+        let before = state.waiting.len();
+        state.waiting.retain(|w| {
+            if !same_polled_origin(w, source, app, subcommand) {
+                return true;
+            }
+            if w.received_at >= poll_started_ms {
+                return true;
+            }
+            // Keep non-inbox folders (such as Cloudmail Screener) intact when polling an inbox-only view.
+            if w.folder.as_deref().is_some_and(|f| f == "screener") {
+                return true;
+            }
+            index.matches(w)
+        });
+        let changed = state.waiting.len() != before;
+        if changed {
+            self.save(&state);
+        }
+        changed
+    }
+
+    /// Reconcile waiting chat items (`whatsapp`, `telegram`, `signal`) against the live runtime state
+    /// files written by `wacli-sync` / `tgcli-sync` / `sigcli-sync` under `$XDG_RUNTIME_DIR/messages/*.json`.
+    /// Clears chats that have been read, muted, archived, or held in Screener on any device, while
+    /// failing open whenever a sync file is missing, stale (> 120 s), disconnected, or truncated (`unread > chats.len()`).
+    pub fn reconcile_messages_dir(&self, runtime_dir: &Path) -> bool {
+        const MESSENGERS: [(&str, &str); 3] = [("whatsapp", "wacli"), ("telegram", "tgcli"), ("signal", "sigcli")];
+        const MAX_STATE_AGE_SECS: i64 = 120;
+        const ARRIVAL_GRACE_MS: i64 = 2_000;
+
+        let messages_dir = runtime_dir.join("messages");
+        if !messages_dir.is_dir() {
+            return false;
+        }
+        let now_secs = crate::clock::now_ms() / 1_000;
+        // Key: (messenger, cli_app, account_name) -> (cutoff_ms, active_unread_chat_ids)
+        let mut complete_accounts: std::collections::HashMap<(&str, &str, String), (i64, HashSet<String>)> = std::collections::HashMap::new();
+        for (messenger, cli_app) in MESSENGERS {
+            let file_path = messages_dir.join(format!("{messenger}.json"));
+            let Ok(text) = std::fs::read_to_string(&file_path) else {
+                continue;
+            };
+            let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+                continue;
+            };
+            let Some(line_at) = doc.get("at").and_then(Value::as_i64).filter(|&at| at > 0 && now_secs.saturating_sub(at) <= MAX_STATE_AGE_SECS)
+            else {
+                continue;
+            };
+            let cutoff_ms = line_at.saturating_mul(1_000).saturating_sub(ARRIVAL_GRACE_MS);
+            let Some(accounts) = doc.get("accounts").and_then(Value::as_array) else {
+                continue;
+            };
+            for acct in accounts {
+                if acct.get("state").and_then(Value::as_str) != Some("connected") {
+                    continue;
+                }
+                let Some(name) = acct.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
                 };
-                open_keys.insert(key);
+                let Some(unread) = acct.get("unread").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let chats = acct.get("chats").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                // Skip if the status file capped `chats` below `unread` (e.g. > 20 unread chats).
+                if (unread as usize) > chats.len() {
+                    continue;
+                }
+                let mut ids = HashSet::with_capacity(chats.len());
+                let mut all_have_ids = true;
+                for chat in chats {
+                    match chat.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(id) => {
+                            ids.insert(id.to_string());
+                        }
+                        None => {
+                            all_have_ids = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_have_ids {
+                    continue;
+                }
+                complete_accounts.insert((messenger, cli_app, name.to_string()), (cutoff_ms, ids));
             }
-            if let Some(rid) = cand.raw_id.as_deref() {
-                raw_ids.insert(rid);
-            }
-            if !cand.title.is_empty() && !cand.from.is_empty() {
-                title_from.insert((cand.title.to_ascii_lowercase(), cand.from.to_ascii_lowercase()));
-            }
+        }
+        if complete_accounts.is_empty() {
+            return false;
         }
         let mut state = self.state.lock().unwrap();
         let before = state.waiting.len();
         state.waiting.retain(|w| {
-            let same_origin = w.source == source || (app.is_some() && w.app.as_deref() == app);
-            if !same_origin {
+            let Some((messenger, cli_app)) = MESSENGERS.iter().copied().find(|(m, cli)| w.app.as_deref() == Some(*cli) || w.source == *m) else {
+                return true;
+            };
+            let Some(open_id) = w.open_id.as_deref() else {
+                return true;
+            };
+            let Some((acct_thread, msg_id)) = open_id.rsplit_once('#') else {
+                return true;
+            };
+            if msg_id.is_empty() {
                 return true;
             }
-            let open_match = match (&w.app, &w.open_id) {
-                (Some(a), Some(oid)) => open_keys.contains(&format!("app:{a}:{oid}")),
-                _ => w.url.as_deref().is_some_and(|u| open_keys.contains(&format!("url:{u}"))),
+            let Some((account, thread)) = acct_thread.split_once('/') else {
+                return true;
             };
-            let id_match = raw_ids.contains(w.id.as_str()) || w.id.split_once('|').is_some_and(|(base, _)| raw_ids.contains(base));
-            let title_match =
-                !w.line.is_empty() && !w.from.is_empty() && title_from.contains(&(w.line.to_ascii_lowercase(), w.from.to_ascii_lowercase()));
-            !(open_match || id_match || title_match)
+            if account.is_empty() || thread.is_empty() {
+                return true;
+            }
+            let Some((cutoff_ms, unread_ids)) = complete_accounts.get(&(messenger, cli_app, account.to_string())) else {
+                return true;
+            };
+            if w.received_at > *cutoff_ms {
+                return true;
+            }
+            unread_ids.contains(thread)
         });
         let changed = state.waiting.len() != before;
         if changed {
@@ -701,6 +888,67 @@ impl Inbox {
     fn since(&self, source: &str) -> Option<i64> {
         self.state.lock().unwrap().since.get(source).copied()
     }
+}
+
+struct CandidateMatchIndex<'a> {
+    open_keys: HashSet<String>,
+    raw_ids: HashSet<&'a str>,
+    title_from: HashSet<(String, String)>,
+}
+
+impl<'a> CandidateMatchIndex<'a> {
+    fn from_candidates(candidates: &'a [crate::for_you::Candidate]) -> Self {
+        let mut open_keys = HashSet::with_capacity(candidates.len());
+        let mut raw_ids = HashSet::with_capacity(candidates.len());
+        let mut title_from = HashSet::with_capacity(candidates.len());
+        for cand in candidates {
+            if let Some(open) = &cand.open {
+                open_keys.insert(match open {
+                    crate::for_you::OpenTarget::App { app, id } => format!("app:{app}:{id}"),
+                    crate::for_you::OpenTarget::Url(u) => format!("url:{u}"),
+                    crate::for_you::OpenTarget::File(p) => format!("file:{p}"),
+                });
+            }
+            if let Some(rid) = cand.raw_id.as_deref() {
+                raw_ids.insert(rid);
+            }
+            if !cand.title.is_empty() && !cand.from.is_empty() {
+                title_from.insert((cand.title.to_ascii_lowercase(), cand.from.to_ascii_lowercase()));
+            }
+        }
+        Self { open_keys, raw_ids, title_from }
+    }
+
+    fn matches(&self, w: &Item) -> bool {
+        let open_match = match (&w.app, &w.open_id) {
+            (Some(a), Some(oid)) => self.open_keys.contains(&format!("app:{a}:{oid}")),
+            _ => w.url.as_deref().is_some_and(|u| self.open_keys.contains(&format!("url:{u}"))),
+        };
+        let id_match = self.raw_ids.contains(w.id.as_str()) || w.id.split_once('|').is_some_and(|(base, _)| self.raw_ids.contains(base));
+        let title_match =
+            !w.line.is_empty() && !w.from.is_empty() && self.title_from.contains(&(w.line.to_ascii_lowercase(), w.from.to_ascii_lowercase()));
+        open_match || id_match || title_match
+    }
+}
+
+fn same_polled_origin(w: &Item, source: &str, app: Option<&str>, subcommand: Option<&str>) -> bool {
+    if w.source == source {
+        return true;
+    }
+    let Some(poll_app) = app else {
+        return false;
+    };
+    if w.app.as_deref() != Some(poll_app) {
+        return false;
+    }
+    if poll_app == "icloud" {
+        let Some(sub) = subcommand else {
+            return false;
+        };
+        let prefix = format!("{sub}:");
+        return w.open_id.as_deref().is_some_and(|oid| oid.starts_with(&prefix));
+    }
+    true
 }
 
 /// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`) that require
@@ -920,11 +1168,14 @@ mod tests {
                 source: "mail".into(),
                 id: "t_1".into(),
                 at: 1_761_280_773_000,
+                received_at: now,
                 from: "Dana Putri".into(),
                 line: "Lunch tomorrow?".into(),
                 app: Some("cloudmail".into()),
                 open_id: Some("t_1".into()),
                 url: None,
+                folder: Some("inbox".into()),
+                end_at: None,
             }
         );
         let chat = item("whatsapp", &serde_json::from_str(CHAT).unwrap(), now, Some("wacli"), Some("watch")).unwrap();
@@ -1342,10 +1593,168 @@ mod tests {
             fingerprint: "fp".into(),
             open: Some(crate::for_you::OpenTarget::App { app: "icloud".into(), id: "mail:m11".into() }),
         }];
-        assert!(inbox.prune_vanished("icloud-mail", Some("icloud"), &vanished));
+        assert!(inbox.prune_vanished("icloud-mail", Some("icloud"), Some("mail"), &vanished));
         let left = inbox.waiting().0;
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "scr_1");
+    }
+
+    #[test]
+    fn skips_system_chat_events_expires_ended_calendar_alerts_and_reconciles_polled_and_messages_state() {
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0));
+        let now = crate::clock::now_ms();
+
+        // 1. Incoming `kind: "system"` chat notices (joins/leaves/adds) are ignored instead of queued.
+        let join = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "120363@g.us", "chat": "Curious & Creative",
+            "id": "wacli:join:248039277068481:1797991055", "at": now - 10_000, "from": "Curious & Creative",
+            "from_me": false, "kind": "system", "text": "Someone added 248039277068481"
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("whatsapp", &join, Some("wacli"), Some("watch")), TakeOutcome::default());
+        assert_eq!(inbox.count(), 0);
+        assert_eq!(inbox.since("whatsapp"), Some(now - 10_000));
+
+        // 2. Calendar lead-time alerts carry `end_at`: already-ended alerts are dropped on ingest, and active
+        // ones expire automatically once `now_ms > end_at`.
+        let ended_cal = json!({
+            "source": "calendar", "id": "work/past|1|10", "event": "work/past",
+            "at": now - 7_200_000, "from": "Work", "title": "Past standup",
+            "text": "Past standup · in 10 min", "start": crate::clock::iso(now - 7_200_000),
+            "end": crate::clock::iso(now - 3_600_000)
+        })
+        .to_string();
+        assert_eq!(inbox.take_in_from("calendar", &ended_cal, Some("icloud"), Some("calendar")), TakeOutcome::default());
+        assert_eq!(inbox.count(), 0);
+
+        let live_cal = json!({
+            "source": "calendar", "id": "work/live|2|10", "event": "work/live",
+            "at": now - 60_000, "from": "Work", "title": "Therapy",
+            "text": "Therapy · in 10 min", "start": crate::clock::iso(now - 60_000),
+            "end": crate::clock::iso(now + 600_000)
+        })
+        .to_string();
+        assert!(inbox.take_in_from("calendar", &live_cal, Some("icloud"), Some("calendar")).inbox_changed);
+        assert!(!inbox.has_expired(now));
+        assert!(inbox.has_expired(now + 700_000));
+        assert!(inbox.prune_expired(now + 700_000));
+        assert_eq!(inbox.count(), 0);
+
+        // 3. `reconcile_polled` clears stale watcher items absent from a complete snapshot (e.g. HEY read before
+        // poll or across restart) while preserving Cloudmail Screener, unrelated iCloud subcommands, and new arrivals.
+        let hey_stale = json!({
+            "change": "added", "at": crate::clock::iso(now - 60_000), "posting_id": 901, "new": true,
+            "posting": { "id": 901, "name": "Already read", "creator": { "name": "Sender" }, "summary": "Body" }
+        })
+        .to_string();
+        let cm_inbox_read = json!({
+            "event": "thread",
+            "thread": { "id": "t_read", "folder": "inbox", "from": { "name": "Bob" }, "subject": "Read mail", "last_at": now - 60_000 }
+        })
+        .to_string();
+        let cm_screener = json!({
+            "event": "thread",
+            "thread": { "id": "t_scr", "folder": "screener", "from": { "name": "New" }, "subject": "First email", "last_at": now - 60_000 }
+        })
+        .to_string();
+        let ic_rem = json!({
+            "source": "reminders", "id": "r9|1", "at": now - 60_000, "from": "Bills", "title": "Pay rent", "text": "Pay rent · due 09:00"
+        })
+        .to_string();
+        let ic_mail = json!({
+            "source": "mail", "id": "im1", "at": now - 60_000, "from": "Dana", "subject": "Old unread", "unread": true
+        })
+        .to_string();
+        assert!(inbox.take_in_from("hey", &hey_stale, Some("hey"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("mail", &cm_inbox_read, Some("cloudmail"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("mail", &cm_screener, Some("cloudmail"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("reminders", &ic_rem, Some("icloud"), Some("reminders")).inbox_changed);
+        assert!(inbox.take_in_from("icloud-mail", &ic_mail, Some("icloud"), Some("mail")).inbox_changed);
+        let poll_started = crate::clock::now_ms() + 1;
+        assert!(inbox.reconcile_polled("hey", Some("hey"), Some("box"), &[], poll_started));
+        assert!(inbox.reconcile_polled("cloudmail", Some("cloudmail"), Some("inbox"), &[], poll_started));
+        assert!(inbox.reconcile_polled("icloud-mail", Some("icloud"), Some("mail"), &[], poll_started));
+        let remaining_ids: Vec<String> = inbox.waiting().0.into_iter().map(|i| i.id).collect();
+        assert_eq!(remaining_ids, vec!["t_scr", "r9|1"], "screener and unrelated icloud subcommand must survive");
+
+        // 4. `reconcile_messages_dir` clears read/muted/archived chats from `$XDG_RUNTIME_DIR/messages/*.json`,
+        // keeps genuinely unread active chats, respects arrival grace, and fails open on stale/truncated state.
+        let runtime = scratch.0.join("runtime");
+        let msg_dir = runtime.join("messages");
+        std::fs::create_dir_all(&msg_dir).unwrap();
+        let wa_unread = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "active@s.whatsapp.net", "chat": "Made",
+            "id": "m_keep", "at": now - 30_000, "from": "Made", "from_me": false, "kind": "text", "text": "Need reply"
+        })
+        .to_string();
+        let wa_read = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "read@s.whatsapp.net", "chat": "FWD",
+            "id": "m_drop", "at": now - 30_000, "from": "FWD", "from_me": false, "kind": "text", "text": "Archived promo"
+        })
+        .to_string();
+        let tg_read = json!({
+            "source": "telegram", "account": "+6282", "thread": "channel1", "chat": "Singularity",
+            "id": "133084", "at": now - 30_000, "from": "Mourad", "from_me": false, "kind": "text", "text": "News link"
+        })
+        .to_string();
+        assert!(inbox.take_in_from("whatsapp", &wa_unread, Some("wacli"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("whatsapp", &wa_read, Some("wacli"), Some("watch")).inbox_changed);
+        assert!(inbox.take_in_from("telegram", &tg_read, Some("tgcli"), Some("watch")).inbox_changed);
+        // Backdate `received_at` on the 3 test items so they are past the 2 s arrival grace window.
+        {
+            let mut st = inbox.state.lock().unwrap();
+            for w in &mut st.waiting {
+                if matches!(w.source.as_str(), "whatsapp" | "telegram") {
+                    w.received_at = now - 30_000;
+                }
+            }
+        }
+        let fresh_secs = crate::clock::now_ms() / 1_000;
+        // Stale state file (> 120 s old) must fail open and prune nothing.
+        std::fs::write(
+            msg_dir.join("whatsapp.json"),
+            json!({ "at": fresh_secs - 300, "accounts": [{ "name": "+1437", "state": "connected", "unread": 0 }] }).to_string(),
+        )
+        .unwrap();
+        assert!(!inbox.reconcile_messages_dir(&runtime));
+        // Truncated state file (`unread > chats.len()`) must also fail open.
+        std::fs::write(
+            msg_dir.join("whatsapp.json"),
+            json!({ "at": fresh_secs, "accounts": [{ "name": "+1437", "state": "connected", "unread": 25, "chats": [{ "id": "active@s.whatsapp.net", "name": "Made" }] }] }).to_string(),
+        )
+        .unwrap();
+        assert!(!inbox.reconcile_messages_dir(&runtime));
+        // Fresh, complete state prunes `read@s.whatsapp.net` and `channel1`, while keeping `active@s.whatsapp.net`!
+        std::fs::write(
+            msg_dir.join("whatsapp.json"),
+            json!({
+                "at": fresh_secs,
+                "accounts": [{
+                    "name": "+1437",
+                    "state": "connected",
+                    "unread": 1,
+                    "chats": [{ "id": "active@s.whatsapp.net", "name": "Made", "at": fresh_secs - 30 }]
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            msg_dir.join("telegram.json"),
+            json!({ "at": fresh_secs, "accounts": [{ "name": "+6282", "state": "connected", "unread": 0 }] }).to_string(),
+        )
+        .unwrap();
+        // Brand-new message arriving right now (inside the 2 s grace window) must NOT be falsely pruned.
+        let wa_brand_new = json!({
+            "source": "whatsapp", "account": "+1437", "thread": "brandnew@s.whatsapp.net", "chat": "Fresh",
+            "id": "m_fresh", "at": crate::clock::now_ms(), "from": "Fresh", "from_me": false, "kind": "text", "text": "Just arrived"
+        })
+        .to_string();
+        assert!(inbox.take_in_from("whatsapp", &wa_brand_new, Some("wacli"), Some("watch")).inbox_changed);
+        assert!(inbox.reconcile_messages_dir(&runtime));
+        let left_ids: Vec<String> = inbox.waiting().0.into_iter().map(|i| i.id).collect();
+        assert_eq!(left_ids, vec!["t_scr", "r9|1", "m_keep", "m_fresh"]);
     }
 
     #[test]

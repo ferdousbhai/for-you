@@ -14,7 +14,7 @@ use crate::for_you::{
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -170,7 +170,7 @@ fn latest_message_from_me(object: &Value) -> bool {
     has("SENT") && !has("UNREAD") && !has("DRAFT")
 }
 
-fn event_end_ms(field: &Value) -> Option<i64> {
+pub(crate) fn event_end_ms(field: &Value) -> Option<i64> {
     match field {
         Value::Number(_) => when_ms(field),
         Value::String(s) => {
@@ -738,12 +738,216 @@ pub fn watch_with_store(pollers: Pollers, config: ConfigStore, stop: Abort) -> P
     control
 }
 
+const GH_CI_CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_GH_CI_CHECKS_PER_POLL: usize = 10;
+const MAX_GH_RESOLVED_CACHE: usize = 500;
+
+fn is_gh_notifications_command(command: &[String]) -> bool {
+    command.first().and_then(|c| c.rsplit('/').next()) == Some("gh")
+        && command.get(1).map(String::as_str) == Some("api")
+        && command.get(2).is_some_and(|arg| arg == "notifications" || arg.starts_with("notifications?"))
+}
+
+fn valid_gh_segment(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s != "."
+        && s != ".."
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn parse_gh_ci_failure(cand: &Candidate) -> Option<(&str, &str, &str)> {
+    if cand.snippet != "ci_activity" {
+        return None;
+    }
+    let repo = cand.from.trim();
+    let (owner, name) = repo.split_once('/')?;
+    if name.contains('/') || !valid_gh_segment(owner, 100) || !valid_gh_segment(name, 100) {
+        return None;
+    }
+    let (workflow, rest) = cand.title.split_once(" workflow run failed for ")?;
+    let workflow = workflow.trim();
+    let branch = rest.strip_suffix(" branch")?.trim();
+    if workflow.is_empty()
+        || branch.is_empty()
+        || branch.len() > 255
+        || branch.starts_with('-')
+        || branch.contains("..")
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '&'))
+    {
+        return None;
+    }
+    Some((repo, workflow, branch))
+}
+
+fn percent_encode(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Filter out GitHub `ci_activity` `"workflow run failed for <branch> branch"` notifications that are
+/// provably already resolved: (1) a newer run of the same workflow on that branch succeeded,
+/// (2) every matching PR for that fork/branch is closed/merged, or (3) a non-PR branch was deleted (404).
+/// Fails open on any API/parse error so genuinely failing open branches or PRs are never hidden.
+fn filter_resolved_gh_ci_failures_with(
+    items: Vec<Candidate>,
+    resolved_cache: &mut HashSet<(String, i64)>,
+    mut run_gh_api: impl FnMut(&str) -> Option<(Option<i32>, String)>,
+) -> Vec<Candidate> {
+    if !items.iter().any(|c| parse_gh_ci_failure(c).is_some()) {
+        return items;
+    }
+    let mut runs_cache: HashMap<(String, String), Option<Vec<Value>>> = HashMap::new();
+    let mut prs_cache: HashMap<(String, String, String), Option<Vec<Value>>> = HashMap::new();
+    let mut branch_deleted_cache: HashMap<(String, String), bool> = HashMap::new();
+    let mut unique_checks = 0usize;
+
+    let mut kept = Vec::with_capacity(items.len());
+    for cand in items {
+        let Some((repo, workflow, branch)) = parse_gh_ci_failure(&cand) else {
+            kept.push(cand);
+            continue;
+        };
+        let cache_key = cand.raw_id.as_ref().map(|id| (id.clone(), cand.at));
+        if let Some(key) = &cache_key
+            && resolved_cache.contains(key)
+        {
+            continue;
+        }
+        let rb_key = (repo.to_string(), branch.to_string());
+        if !runs_cache.contains_key(&rb_key) {
+            if unique_checks >= MAX_GH_CI_CHECKS_PER_POLL {
+                kept.push(cand);
+                continue;
+            }
+            unique_checks += 1;
+            let enc_branch = percent_encode(branch);
+            let endpoint = format!("repos/{repo}/actions/runs?branch={enc_branch}&per_page=10");
+            let parsed = run_gh_api(&endpoint).and_then(|(code, out)| {
+                (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.get("workflow_runs")?.as_array().cloned()).flatten()
+            });
+            runs_cache.insert(rb_key.clone(), parsed);
+        }
+        let Some(Some(runs)) = runs_cache.get(&rb_key) else {
+            kept.push(cand);
+            continue;
+        };
+
+        let mark_resolved = |cache: &mut HashSet<(String, i64)>, key: Option<(String, i64)>| {
+            if let Some(k) = key {
+                if cache.len() >= MAX_GH_RESOLVED_CACHE {
+                    cache.clear();
+                }
+                cache.insert(k);
+            }
+        };
+
+        // 1. A newer completed successful run of the same workflow on this branch supersedes the failure.
+        let newer_success = runs.iter().any(|run| {
+            let same_wf = run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow));
+            let completed = run.get("status").and_then(Value::as_str) == Some("completed");
+            let success = run.get("conclusion").and_then(Value::as_str) == Some("success");
+            let run_at = ["updated_at", "created_at"].iter().find_map(|k| run.get(*k).and_then(when_ms)).unwrap_or(0);
+            same_wf && completed && success && run_at > cand.at
+        });
+        if newer_success {
+            mark_resolved(resolved_cache, cache_key);
+            continue;
+        }
+
+        // 2. If this failure came from a pull_request run, check whether its PR(s) are all closed/merged.
+        let pr_run = runs
+            .iter()
+            .find(|run| {
+                run.get("name").and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(workflow))
+                    && matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))
+            })
+            .or_else(|| runs.iter().find(|run| matches!(run.get("event").and_then(Value::as_str), Some("pull_request" | "pull_request_target"))));
+        if let Some(run) = pr_run {
+            let head_owner = run
+                .get("head_repository")
+                .and_then(|hr| hr.get("owner"))
+                .and_then(|o| o.get("login"))
+                .and_then(Value::as_str)
+                .filter(|owner| valid_gh_segment(owner, 100));
+            if let Some(head_owner) = head_owner {
+                let pr_key = (repo.to_string(), head_owner.to_string(), branch.to_string());
+                if !prs_cache.contains_key(&pr_key) {
+                    let enc_branch = percent_encode(branch);
+                    let endpoint = format!("repos/{repo}/pulls?state=all&head={head_owner}:{enc_branch}&per_page=5");
+                    let prs = run_gh_api(&endpoint)
+                        .and_then(|(code, out)| (code == Some(0)).then(|| serde_json::from_str::<Value>(&out).ok()?.as_array().cloned()).flatten());
+                    prs_cache.insert(pr_key.clone(), prs);
+                }
+                if let Some(Some(prs)) = prs_cache.get(&pr_key)
+                    && !prs.is_empty()
+                    && prs.iter().all(|pr| pr.get("state").and_then(Value::as_str) == Some("closed"))
+                {
+                    mark_resolved(resolved_cache, cache_key);
+                    continue;
+                }
+            }
+            // Open PR (or unknown PR state): keep it; never treat fork PRs as missing upstream branches.
+            kept.push(cand);
+            continue;
+        }
+
+        // 3. Non-PR branch failure: if the branch itself was deleted on GitHub (HTTP 404), drop it.
+        let branch_deleted = *branch_deleted_cache.entry(rb_key).or_insert_with(|| {
+            let enc_branch = percent_encode(branch);
+            let endpoint = format!("repos/{repo}/branches/{enc_branch}");
+            run_gh_api(&endpoint)
+                .is_some_and(|(code, out)| code != Some(0) && out.contains("404") && (out.contains("Not Found") || out.contains("Branch not found")))
+        });
+        if branch_deleted {
+            mark_resolved(resolved_cache, cache_key);
+            continue;
+        }
+
+        kept.push(cand);
+    }
+    kept
+}
+
+fn snapshot_is_truncated(command: &[String], item_count: usize) -> bool {
+    let mut iter = command.iter();
+    while let Some(arg) = iter.next() {
+        let cap_str = if let Some(val) = arg.strip_prefix("--pageSize=").or_else(|| arg.strip_prefix("--limit=")) {
+            Some(val)
+        } else if matches!(arg.as_str(), "--pageSize" | "--limit" | "-n") {
+            iter.next().map(String::as_str)
+        } else {
+            None
+        };
+        if let Some(limit) = cap_str.and_then(|s| s.parse::<usize>().ok())
+            && limit > 0
+            && item_count >= limit
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc<PollerHandle>, stop: Abort) {
     let Pollers { for_you, inbox, env, home, changed, logger } = pollers.clone();
-    let (spec_app, _) = command_app_parts(&spec.command, spec.app.as_deref());
+    let (spec_app, spec_subcommand) = command_app_parts(&spec.command, spec.app.as_deref());
+    let is_gh_notifs = is_gh_notifications_command(&spec.command);
     std::thread::spawn(move || {
         let on_stop = handle.clone();
         let _wake_on_abort = stop.on_abort(move || on_stop.mark_stopped());
+        let mut gh_resolved_cache: HashSet<(String, i64)> = HashSet::new();
         while !stop.is_aborted() {
             let run_gen = {
                 let mut slot = handle.state.lock().unwrap();
@@ -751,6 +955,7 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
                 slot.coalesce_until = None;
                 slot.started_gen
             };
+            let poll_started_ms = crate::clock::now_ms();
             let argv: Vec<&str> = spec.command.iter().map(String::as_str).collect();
             let (app, subcommand) = command_app_parts(&spec.command, spec.app.as_deref());
             let ctx = ExtractCtx { source: &source, app: app.as_deref(), subcommand: subcommand.as_deref(), open_url: spec.open_url.as_deref() };
@@ -771,15 +976,49 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
             if !stop.is_aborted() {
                 if outcome.code == Some(0) && outcome.signal.is_none() && outcome.spawn_error.is_none() && !outcome.timed_out {
                     match parser.finish() {
-                        Ok(items) => {
-                            let (source_changed, vanished) = for_you.replace_source_diff(&source, items);
-                            let pruned = if !vanished.is_empty()
-                                && let Some(inbox) = &inbox
-                            {
-                                inbox.prune_vanished(&source, spec_app.as_deref(), &vanished)
+                        Ok(mut items) => {
+                            let truncated = snapshot_is_truncated(&spec.command, items.len());
+                            if is_gh_notifs && !stop.is_aborted() {
+                                let gh_bin = spec.command[0].as_str();
+                                items = filter_resolved_gh_ci_failures_with(items, &mut gh_resolved_cache, |endpoint| {
+                                    if stop.is_aborted() {
+                                        return None;
+                                    }
+                                    let mut out = String::new();
+                                    let res = run_process(
+                                        ProcessOptions {
+                                            argv: &[gh_bin, "api", endpoint],
+                                            cwd: &home,
+                                            env: &env,
+                                            abort: &stop,
+                                            timeout: Some(GH_CI_CHECK_TIMEOUT),
+                                            stdin: None,
+                                            merge_stderr: true,
+                                            tick: false,
+                                        },
+                                        |chunk| {
+                                            if out.len() < 256 * 1024 {
+                                                out.push_str(chunk);
+                                            }
+                                        },
+                                    );
+                                    if res.signal.is_some() || res.spawn_error.is_some() || res.timed_out || stop.is_aborted() {
+                                        return None;
+                                    }
+                                    Some((res.code, out))
+                                });
+                            }
+                            let mut pruned = if !truncated && let Some(inbox) = &inbox {
+                                inbox.reconcile_polled(&source, spec_app.as_deref(), spec_subcommand.as_deref(), &items, poll_started_ms)
                             } else {
                                 false
                             };
+                            let (source_changed, vanished) = for_you.replace_source_diff(&source, items);
+                            if !vanished.is_empty()
+                                && let Some(inbox) = &inbox
+                            {
+                                pruned |= inbox.prune_vanished(&source, spec_app.as_deref(), spec_subcommand.as_deref(), &vanished);
+                            }
                             if source_changed || pruned {
                                 changed();
                             }
@@ -858,10 +1097,20 @@ fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_
 /// Watch `Documents/Reminders/` via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
 /// so edits or Apple Reminders syncs refresh **For you** immediately.
 pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
+    watch_dir_for_ext(documents, "Reminders", ".md", changed, stop);
+}
+
+/// Watch `$XDG_RUNTIME_DIR/messages/` via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
+/// so WhatsApp/Telegram/Signal read, mute, archive, and Screener updates prune waiting chats promptly.
+pub fn watch_messages_dir(runtime_dir: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
+    watch_dir_for_ext(runtime_dir, "messages", ".json", changed, stop);
+}
+
+fn watch_dir_for_ext(parent: PathBuf, subdir: &'static str, ext: &'static str, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
     let Some(fd) = InotifyFd::open() else {
         return;
     };
-    let reminders = documents.join("Reminders");
+    let target = parent.join(subdir);
     let file_mask = libc::IN_CLOSE_WRITE
         | libc::IN_MOVED_TO
         | libc::IN_MOVED_FROM
@@ -871,19 +1120,19 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
         | libc::IN_MOVE_SELF;
     let dir_mask = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
 
-    let arm_watch = move |inotify_fd: libc::c_int, documents: &Path, reminders: &Path| -> (Option<libc::c_int>, bool) {
-        if reminders.is_dir() {
-            let wd = add_inotify_watch(inotify_fd, reminders, file_mask);
-            let is_rem = wd.is_some();
-            (wd, is_rem)
-        } else if documents.is_dir() {
-            (add_inotify_watch(inotify_fd, documents, dir_mask), false)
+    let arm_watch = move |inotify_fd: libc::c_int, parent: &Path, target: &Path| -> (Option<libc::c_int>, bool) {
+        if target.is_dir() {
+            let wd = add_inotify_watch(inotify_fd, target, file_mask);
+            let is_target = wd.is_some();
+            (wd, is_target)
+        } else if parent.is_dir() {
+            (add_inotify_watch(inotify_fd, parent, dir_mask), false)
         } else {
             (None, false)
         }
     };
     // Arm synchronously before spawning the thread so writes immediately after return are never missed.
-    let (mut wd, mut watching_reminders) = arm_watch(fd.as_raw_fd(), &documents, &reminders);
+    let (mut wd, mut watching_target) = arm_watch(fd.as_raw_fd(), &parent, &target);
     let wake = stop.wake_fd().ok();
 
     std::thread::spawn(move || {
@@ -894,9 +1143,9 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
 
         while !stop.is_aborted() {
             if wd.is_none() {
-                let (next_wd, next_rem) = arm_watch(fd.as_raw_fd(), &documents, &reminders);
+                let (next_wd, next_target) = arm_watch(fd.as_raw_fd(), &parent, &target);
                 wd = next_wd;
-                watching_reminders = next_rem;
+                watching_target = next_target;
                 if wd.is_none() {
                     stop.wait(Duration::from_secs(2));
                     continue;
@@ -946,11 +1195,11 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
                     if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0 {
                         rearm = true;
                         notify = true;
-                    } else if watching_reminders {
-                        if name.ends_with(".md") || name.is_empty() {
+                    } else if watching_target {
+                        if name.ends_with(ext) || name.is_empty() {
                             notify = true;
                         }
-                    } else if name == "Reminders" && reminders.is_dir() {
+                    } else if name == subdir && target.is_dir() {
                         rearm = true;
                         notify = true;
                     }
@@ -962,7 +1211,7 @@ pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sy
                     // SAFETY: removes previously registered watch descriptor.
                     unsafe { libc::inotify_rm_watch(fd.as_raw_fd(), old_wd) };
                 }
-                watching_reminders = false;
+                watching_target = false;
             }
             if notify && !stop.is_aborted() {
                 changed();
@@ -1414,5 +1663,138 @@ mod tests {
         assert_eq!(for_you.polled()[0].title, "Keep me");
         stop.abort();
         control.join();
+    }
+
+    #[test]
+    fn filters_resolved_github_ci_failures_and_preserves_open_pr_failures() {
+        let mk_ci = |id: &str, repo: &str, title: &str, at: i64| Candidate {
+            id: format!("source:github:{id}"),
+            kind: "source".into(),
+            source: "github".into(),
+            title: title.into(),
+            from: repo.into(),
+            from_address: None,
+            raw_id: Some(id.into()),
+            snippet: "ci_activity".into(),
+            due: None,
+            at,
+            fingerprint: id.into(),
+            open: None,
+        };
+        let notif_at = crate::clock::parse_rfc3339("2026-12-23T01:52:11Z").unwrap();
+        let items = vec![
+            // 1. Subsequent green CI run on `main` -> resolved!
+            mk_ci("n_green", "owner/app", "CI workflow run failed for main branch", notif_at),
+            // 2. Merged/closed fork PR -> resolved!
+            mk_ci("n_merged_pr", "owner/icloud", "Check workflow run failed for feat/cn branch", notif_at),
+            // 3. Still-open fork PR -> MUST BE KEPT (never falsely treated as deleted upstream branch)!
+            mk_ci("n_open_pr", "upstream/pkgs", "Check Shadowed Packages workflow run failed for my-pkg branch", notif_at),
+            // 4. Deleted non-PR push branch (404) -> resolved!
+            mk_ci("n_deleted_br", "owner/tool", "CI workflow run failed for old/topic branch", notif_at),
+            // 5. Non-CI notification -> untouched without API calls!
+            Candidate {
+                id: "source:github:n_mention".into(),
+                kind: "source".into(),
+                source: "github".into(),
+                title: "Fix auth".into(),
+                from: "owner/app".into(),
+                from_address: None,
+                raw_id: Some("n_mention".into()),
+                snippet: "mention".into(),
+                due: None,
+                at: notif_at,
+                fingerprint: "m".into(),
+                open: None,
+            },
+        ];
+
+        let mut calls = Vec::new();
+        let mut cache = HashSet::new();
+        let filtered = filter_resolved_gh_ci_failures_with(items.clone(), &mut cache, |ep| {
+            calls.push(ep.to_string());
+            match ep {
+                "repos/owner/app/actions/runs?branch=main&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "CI", "status": "completed", "conclusion": "success", "updated_at": "2026-12-23T01:55:17Z", "event": "push" }] }).to_string(),
+                )),
+                "repos/owner/icloud/actions/runs?branch=feat%2Fcn&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Check", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "pull_request", "head_repository": { "owner": { "login": "contrib" } } }] }).to_string(),
+                )),
+                "repos/owner/icloud/pulls?state=all&head=contrib:feat%2Fcn&per_page=5" => {
+                    Some((Some(0), json!([{ "number": 36, "state": "closed" }]).to_string()))
+                }
+                "repos/upstream/pkgs/actions/runs?branch=my-pkg&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Check Shadowed Packages", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "pull_request", "head_repository": { "owner": { "login": "me" } } }] }).to_string(),
+                )),
+                "repos/upstream/pkgs/pulls?state=all&head=me:my-pkg&per_page=5" => {
+                    Some((Some(0), json!([{ "number": 1179, "state": "open" }]).to_string()))
+                }
+                "repos/owner/tool/actions/runs?branch=old%2Ftopic&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "CI", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:51:00Z", "event": "push" }] }).to_string(),
+                )),
+                "repos/owner/tool/branches/old%2Ftopic" => Some((Some(1), "gh: Branch not found (HTTP 404)".to_string())),
+                other => panic!("unexpected gh api call: {other}"),
+            }
+        });
+        let kept_ids: Vec<&str> = filtered.iter().filter_map(|c| c.raw_id.as_deref()).collect();
+        assert_eq!(kept_ids, vec!["n_open_pr", "n_mention"]);
+        assert_eq!(cache.len(), 3);
+
+        // Second poll hits `resolved_cache` for all 3 resolved notifications (only checks `n_open_pr`).
+        let mut calls2 = Vec::new();
+        let filtered2 = filter_resolved_gh_ci_failures_with(items, &mut cache, |ep| {
+            calls2.push(ep.to_string());
+            match ep {
+                "repos/upstream/pkgs/actions/runs?branch=my-pkg&per_page=10" => Some((
+                    Some(0),
+                    json!({ "workflow_runs": [{ "name": "Check Shadowed Packages", "status": "completed", "conclusion": "failure", "updated_at": "2026-12-23T01:52:00Z", "event": "pull_request", "head_repository": { "owner": { "login": "me" } } }] }).to_string(),
+                )),
+                "repos/upstream/pkgs/pulls?state=all&head=me:my-pkg&per_page=5" => {
+                    Some((Some(0), json!([{ "number": 1179, "state": "open" }]).to_string()))
+                }
+                other => panic!("cached resolved notification should not re-query: {other}"),
+            }
+        });
+        let kept_ids2: Vec<&str> = filtered2.iter().filter_map(|c| c.raw_id.as_deref()).collect();
+        assert_eq!(kept_ids2, vec!["n_open_pr", "n_mention"]);
+        assert_eq!(calls2.len(), 2);
+
+        // Truncation detection respects `--pageSize` and `--limit`.
+        let cmd: Vec<String> = ["gwscli", "gmail", "search_threads", "--pageSize", "20"].map(str::to_string).to_vec();
+        assert!(!snapshot_is_truncated(&cmd, 5));
+        assert!(snapshot_is_truncated(&cmd, 20));
+    }
+
+    #[test]
+    fn watches_messages_runtime_directory_for_live_state_updates() {
+        let scratch = Scratch::new();
+        let runtime = scratch.0.join("runtime");
+        let messages = runtime.join("messages");
+        std::fs::create_dir_all(&messages).unwrap();
+        let stop = Abort::new();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        watch_messages_dir(
+            runtime,
+            Arc::new(move || {
+                hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+            stop.clone(),
+        );
+        std::thread::sleep(Duration::from_millis(120));
+        std::fs::write(messages.join("whatsapp.json"), r#"{"at":1,"accounts":[]}"#).unwrap();
+        let fired = (0..40).any(|_| {
+            if hits.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+                false
+            }
+        });
+        stop.abort();
+        assert!(fired, "inotify messages watcher did not fire after writing whatsapp.json");
     }
 }

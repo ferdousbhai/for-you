@@ -311,6 +311,18 @@ impl ForYouHost {
         self.schedule_refresh();
     }
 
+    pub fn reconcile_messages_state(&self) {
+        let Some(runtime_dir) = self.inner.env.get("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) else {
+            return;
+        };
+        if let Some(inbox) = self.inbox()
+            && inbox.reconcile_messages_dir(&runtime_dir)
+        {
+            self.publish_state();
+            self.schedule_refresh();
+        }
+    }
+
     pub fn notify_outbound_activity(&self, activity: crate::inbox::OutboundActivity) {
         if self.inner.for_you.record_outbound(activity) {
             self.inner.for_you.enqueue_pending_ocr(&self.inner.env, &self.inner.owner_home);
@@ -378,7 +390,8 @@ impl ForYouHost {
                     return;
                 };
                 let host = ForYouHost { inner };
-                if host.inner.for_you.has_expired_snoozes() {
+                let expired_inbox = host.inbox().is_some_and(|inbox| inbox.has_expired(clock::now_ms()));
+                if host.inner.for_you.has_expired_snoozes() || expired_inbox {
                     host.schedule_refresh();
                 } else {
                     host.publish_heartbeat();
@@ -520,7 +533,13 @@ impl ForYouHost {
     }
 
     fn run_refresh_once(&self, abort: &Abort) -> Snapshot {
-        let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+        let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| {
+            inbox.prune_expired(clock::now_ms());
+            if let Some(runtime_dir) = self.inner.env.get("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) {
+                inbox.reconcile_messages_dir(&runtime_dir);
+            }
+            inbox.waiting().0
+        });
         let cfg = self.inner.config.current();
         let docs = self.documents_dir();
         let ctx = RefreshContext {

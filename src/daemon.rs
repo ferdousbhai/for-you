@@ -214,6 +214,11 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         watching.clone(),
     );
 
+    if let Some(runtime_dir) = env.get("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()).map(PathBuf::from) {
+        let msg_host = host.clone();
+        crate::sources_poll::watch_messages_dir(runtime_dir, Arc::new(move || msg_host.reconcile_messages_state()), watching.clone());
+    }
+
     let shutdown = ShutdownSignal::install();
     let listening = match start_server(ServerOptions { host: host.clone(), logger: logger.clone(), port: config.port, env, home: home.to_path_buf() })
     {

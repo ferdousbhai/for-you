@@ -1544,10 +1544,16 @@ fn reminder_title_matches(candidate_lower: &str, rem_title_lower: &str) -> bool 
     false
 }
 
+struct CollectedCandidates {
+    candidates: Vec<Candidate>,
+    /// Polled `source:*` winner id -> shadowed `inbox:*` `(id, fingerprint)` entries suppressed by `dup_polled`.
+    shadowed_inbox: HashMap<String, Vec<(String, String)>>,
+}
+
 /// Gather all current candidates across posted items, polled sources, inbox, and Reminders.
 #[cfg(test)]
 pub fn collect_candidates(documents: &Path, inbox_items: &[InboxItem], polled: &[Candidate], posted: &[PostedItem]) -> Vec<Candidate> {
-    collect_candidates_cached(documents, true, inbox_items, polled, posted, &mut LocalDocCache::default())
+    collect_candidates_cached(documents, true, inbox_items, polled, posted, &mut LocalDocCache::default()).candidates
 }
 
 fn collect_candidates_cached(
@@ -1557,9 +1563,10 @@ fn collect_candidates_cached(
     polled: &[Candidate],
     posted: &[PostedItem],
     cache: &mut LocalDocCache,
-) -> Vec<Candidate> {
+) -> CollectedCandidates {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
+    let mut shadowed_inbox: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     for item in posted {
         let fp = fnv1a_hex(&["posted", &item.id, &item.kind, &item.source, &item.title, &item.from, &item.snippet]);
@@ -1610,9 +1617,9 @@ fn collect_candidates_cached(
 
     // Polled sources come before `events` inbox items so live snapshot items (with actions & automatic removal)
     // win whenever both a `watch` stream and a `sources` poll cover the same mailbox or service.
-    let mut polled_open: HashSet<String> = HashSet::new();
-    let mut polled_raw_ids: HashSet<String> = HashSet::new();
-    let mut polled_title_from: HashSet<(String, String)> = HashSet::new();
+    let mut polled_open: HashMap<String, String> = HashMap::new();
+    let mut polled_raw_ids: HashMap<String, String> = HashMap::new();
+    let mut polled_title_from: HashMap<(String, String), String> = HashMap::new();
     for item in polled {
         if is_reminder_source(&item.source, item.open.as_ref())
             && matches_markdown_reminder(&item.source, item.open.as_ref(), &item.from.to_ascii_lowercase(), &item.title.to_ascii_lowercase())
@@ -1621,17 +1628,18 @@ fn collect_candidates_cached(
         }
         if seen_ids.insert(item.id.clone()) {
             if let Some(open) = &item.open {
-                polled_open.insert(match open {
+                let key = match open {
                     OpenTarget::App { app, id } => format!("app:{app}:{id}"),
                     OpenTarget::Url(u) => format!("url:{u}"),
                     OpenTarget::File(p) => format!("file:{p}"),
-                });
+                };
+                polled_open.entry(key).or_insert_with(|| item.id.clone());
             }
             if let Some(rid) = &item.raw_id {
-                polled_raw_ids.insert(rid.clone());
+                polled_raw_ids.entry(rid.clone()).or_insert_with(|| item.id.clone());
             }
             if !item.from.is_empty() && !item.title.is_empty() {
-                polled_title_from.insert((item.title.to_ascii_lowercase(), item.from.to_ascii_lowercase()));
+                polled_title_from.entry((item.title.to_ascii_lowercase(), item.from.to_ascii_lowercase())).or_insert_with(|| item.id.clone());
             }
             all.push(item.clone());
         }
@@ -1656,11 +1664,18 @@ fn collect_candidates_cached(
         let from = clean_line(&item.from, MAX_FROM);
         let norm_title = title.to_ascii_lowercase();
         let norm_from = from.to_ascii_lowercase();
-        let dup_polled = open_key.as_ref().is_some_and(|k| polled_open.contains(k))
-            || polled_raw_ids.contains(&item.id)
-            || (!from.is_empty() && !title.is_empty() && polled_title_from.contains(&(norm_title.clone(), norm_from.clone())));
+        let dup_polled_owner =
+            open_key.as_ref().and_then(|k| polled_open.get(k)).or_else(|| polled_raw_ids.get(&item.id)).or_else(|| {
+                (!from.is_empty() && !title.is_empty()).then(|| polled_title_from.get(&(norm_title.clone(), norm_from.clone()))).flatten()
+            });
+        if let Some(winner_id) = dup_polled_owner {
+            let inbox_id = inbox_candidate_id(item);
+            let inbox_fp = fnv1a_hex(&["inbox", &item.source, &item.id, &item.from, &item.line]);
+            shadowed_inbox.entry(winner_id.clone()).or_default().push((inbox_id, inbox_fp));
+            continue;
+        }
         let dup_reminder = matches_markdown_reminder(&item.source, open.as_ref(), &norm_from, &norm_title);
-        if dup_polled || dup_reminder {
+        if dup_reminder {
             continue;
         }
         let id = inbox_candidate_id(item);
@@ -1704,7 +1719,7 @@ fn collect_candidates_cached(
         });
     }
 
-    all
+    CollectedCandidates { candidates: all, shadowed_inbox }
 }
 
 fn today_ymd() -> String {
@@ -2202,14 +2217,95 @@ fn thread_subject_key(title: &str) -> Option<String> {
     (norm.len() >= 8).then_some(norm)
 }
 
-/// Collapse repeated identical-series notifications within the same `(kind, source, from)` and split
-/// email threads sharing the same normalized subject within `(kind, source)` onto the newest item,
-/// preserving distinct items untouched. Also returns the collapsed member ids per representative item id
-/// so checking off a collapsed thread clears every folded member at once.
+fn parse_english_month(tok: &str) -> Option<u32> {
+    match tok {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "sept" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn extract_invite_date(when: &str) -> Option<String> {
+    // 1. ISO date (`YYYY-MM-DD`).
+    for word in when.split_whitespace() {
+        let trimmed = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+        if trimmed.len() == 10
+            && trimmed.as_bytes()[4] == b'-'
+            && trimmed.as_bytes()[7] == b'-'
+            && trimmed.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+        {
+            return Some(trimmed.to_string());
+        }
+    }
+    // 2. English calendar date (`Dec 24, 2026` or `24 Dec 2026`).
+    let tokens: Vec<String> = when.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).map(str::to_ascii_lowercase).collect();
+    for win in tokens.windows(3) {
+        if let Some(month) = parse_english_month(&win[0])
+            && let (Ok(day), Ok(year)) = (win[1].parse::<u32>(), win[2].parse::<u32>())
+            && (1..=31).contains(&day)
+            && (2000..=2099).contains(&year)
+        {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+        if let Some(month) = parse_english_month(&win[1])
+            && let (Ok(day), Ok(year)) = (win[0].parse::<u32>(), win[2].parse::<u32>())
+            && (1..=31).contains(&day)
+            && (2000..=2099).contains(&year)
+        {
+            return Some(format!("{year:04}-{month:02}-{day:02}"));
+        }
+    }
+    None
+}
+
+/// Normalize cross-mailbox calendar invitation subjects (e.g. `"Invitation: <event> @ Thu Dec 24, 2026 11am (WIB) (a@x)"`
+/// vs `"Invitation from an unknown sender: <event> @ Thu Dec 24, 2026 12pm (GMT+8) (b@y)"`) into a
+/// timezone- and recipient-independent `(event, date)` key so duplicate invites sent to multiple email
+/// addresses collapse cleanly across sources.
+fn calendar_invite_key(title: &str) -> Option<String> {
+    const PREFIXES: [&str; 8] = [
+        "invitation from an unknown sender:",
+        "updated invitation with note:",
+        "updated invitation:",
+        "invitation:",
+        "canceled event with note:",
+        "canceled event:",
+        "cancelled event with note:",
+        "cancelled event:",
+    ];
+    let trimmed = title.trim();
+    let rest = PREFIXES.iter().find_map(|prefix| {
+        trimmed.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)).then(|| trimmed[prefix.len()..].trim_start())
+    })?;
+    let (event_raw, when_raw) = rest.split_once(" @ ")?;
+    let event_norm: String = event_raw.split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
+    if event_norm.len() < 6 {
+        return None;
+    }
+    let date_norm = extract_invite_date(when_raw)?;
+    Some(format!("{event_norm}|{date_norm}"))
+}
+
+/// Collapse repeated identical-series notifications within the same `(kind, source, from)`, split
+/// email threads sharing the same normalized subject within `(kind, source)`, and duplicate calendar
+/// invitations across email sources onto the best representative item, preserving distinct items
+/// untouched. Also returns the collapsed member ids per representative item id so checking off a
+/// collapsed thread clears every folded member at once.
 fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, Vec<String>>) {
     let mut kept: Vec<ForYouItem> = Vec::with_capacity(items.len());
     let mut members_by_slot: Vec<Vec<String>> = Vec::with_capacity(items.len());
     let mut index_by_series: HashMap<(String, String, String, String), (usize, usize)> = HashMap::new();
+    let mut index_by_invite: HashMap<String, usize> = HashMap::new();
     let mut index_by_subject: HashMap<(String, String, String), (usize, usize)> = HashMap::new();
     for item in items {
         if matches!(item.kind.as_str(), "source" | "inbox")
@@ -2231,6 +2327,20 @@ fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, 
                 continue;
             }
             index_by_series.insert(key, (kept.len(), 0));
+        } else if matches!(item.kind.as_str(), "source" | "inbox")
+            && !is_live_chat_item(&item)
+            && let Some(invite_key) = calendar_invite_key(&item.title)
+        {
+            if let Some(&slot) = index_by_invite.get(&invite_key) {
+                members_by_slot[slot].push(item.id.clone());
+                let prefer_new = (kind_dedup_rank(&item.kind), !item.actions.is_empty(), item.at)
+                    > (kind_dedup_rank(&kept[slot].kind), !kept[slot].actions.is_empty(), kept[slot].at);
+                if prefer_new {
+                    kept[slot] = item;
+                }
+                continue;
+            }
+            index_by_invite.insert(invite_key, kept.len());
         } else if matches!(item.kind.as_str(), "source" | "inbox")
             && !is_live_chat_item(&item)
             && let Some(subject) = thread_subject_key(&item.title)
@@ -4391,7 +4501,7 @@ impl ForYou {
     ) -> (Snapshot, Option<String>) {
         let posted = self.posted();
         let polled = self.polled();
-        let raw = {
+        let CollectedCandidates { candidates: raw, shadowed_inbox } = {
             let mut cache = self.doc_cache.lock().unwrap();
             collect_candidates_cached(ctx.documents, include_reminders, ctx.inbox_items, &polled, &posted, &mut cache)
         };
@@ -4451,7 +4561,18 @@ impl ForYou {
         let (collapsed, mut collapsed_members) = collapse_series(kept);
         kept = rank_ambient_items(collapsed, now_ms, &today);
 
-        let active_fps: HashMap<String, String> = active.iter().map(|c| (c.id.clone(), c.fingerprint.clone())).collect();
+        let mut active_fps: HashMap<String, String> = active.iter().map(|c| (c.id.clone(), c.fingerprint.clone())).collect();
+        for (winner_id, shadowed) in shadowed_inbox {
+            let target_id =
+                collapsed_members.iter().find_map(|(rep, members)| members.iter().any(|m| m == &winner_id).then(|| rep.clone())).unwrap_or(winner_id);
+            let entry = collapsed_members.entry(target_id).or_default();
+            for (inbox_id, inbox_fp) in shadowed {
+                if !entry.contains(&inbox_id) {
+                    entry.push(inbox_id.clone());
+                }
+                active_fps.entry(inbox_id).or_insert(inbox_fp);
+            }
+        }
         if filtered && kept.len() >= 2 {
             kept = self.dedupe_semantic_items(kept, &active_fps, &mut collapsed_members, &today, decide, abort);
         }
@@ -4491,6 +4612,14 @@ impl ForYou {
         for candidate in &active {
             if !auto_executed.contains(&candidate.id) && !auto_done_ids.contains(&candidate.id) {
                 state.fingerprints.insert(candidate.id.clone(), candidate.fingerprint.clone());
+            }
+        }
+        {
+            let st = &mut *state;
+            for member_id in st.collapsed_members.values().flatten() {
+                if let Some(fp) = active_fps.get(member_id) {
+                    st.fingerprints.entry(member_id.clone()).or_insert_with(|| fp.clone());
+                }
             }
         }
         let snapshot_changed = state.snapshot.updated_at.is_none()
@@ -4549,7 +4678,7 @@ impl ForYou {
         inbox_all.extend_from_slice(remaining_inbox);
         let raw = {
             let mut cache = self.doc_cache.lock().unwrap();
-            collect_candidates_cached(documents, include_reminders, &inbox_all, &polled, &posted, &mut cache)
+            collect_candidates_cached(documents, include_reminders, &inbox_all, &polled, &posted, &mut cache).candidates
         };
         let active = self.filter_hidden(raw);
         if active.is_empty() {
@@ -4700,21 +4829,27 @@ mod tests {
                 source: "mail".into(),
                 id: "1".into(),
                 at: 1000,
+                received_at: 1000,
                 from: "Promo".into(),
                 line: "50% OFF SALE".into(),
                 app: None,
                 open_id: None,
                 url: None,
+                folder: None,
+                end_at: None,
             },
             InboxItem {
                 source: "mail".into(),
                 id: "2".into(),
                 at: 2000,
+                received_at: 2000,
                 from: "Dana".into(),
                 line: "Can we move lunch?".into(),
                 app: Some("cloudmail".into()),
                 open_id: Some("2".into()),
                 url: None,
+                folder: None,
+                end_at: None,
             },
         ];
         let calls = std::sync::atomic::AtomicUsize::new(0);
@@ -4795,21 +4930,27 @@ mod tests {
                 source: "mail".into(),
                 id: "10".into(),
                 at: 1000,
+                received_at: 1000,
                 from: "Bank".into(),
                 line: "Urgent fraud alert".into(),
                 app: None,
                 open_id: None,
                 url: None,
+                folder: None,
+                end_at: None,
             },
             InboxItem {
                 source: "mail".into(),
                 id: "11".into(),
                 at: 1001,
+                received_at: 1001,
                 from: "Store".into(),
                 line: "Newsletter".into(),
                 app: None,
                 open_id: None,
                 url: None,
+                folder: None,
+                end_at: None,
             },
         ];
         let decider = |req: &DecisionRequest, _abort: &Abort| -> Result<DecisionResponse, String> {
@@ -5196,11 +5337,14 @@ mod tests {
             source: "mail".into(),
             id: "cm1".into(),
             at: 4_000,
+            received_at: 4_000,
             from: "Dana <dana@example.com>".into(),
             line: "Contract draft".into(),
             app: Some("cloudmail".into()),
             open_id: Some("cm1".into()),
             url: None,
+            folder: None,
+            end_at: None,
         }];
 
         let mut sources = BTreeMap::new();
@@ -5292,11 +5436,14 @@ mod tests {
             source: "reminders".into(),
             id: "icloud-rem-1".into(),
             at: 2_000,
+            received_at: 2_000,
             from: "Work".into(),
             line: "Due today task".into(),
             app: Some("icloud".into()),
             open_id: Some("reminders:icloud-rem-1".into()),
             url: None,
+            folder: None,
+            end_at: None,
         }];
         let cands = collect_candidates(&docs, &rem_inbox, &[], &[]);
         let due_matches: Vec<&Candidate> = cands.iter().filter(|c| c.title == "Due today task").collect();
@@ -5454,21 +5601,27 @@ mod tests {
             source: "whatsapp".into(),
             id: id.into(),
             at,
+            received_at: at,
             from: "Alice🌟 (Alice Example)".into(),
             line: line.into(),
             app: Some("wacli".into()),
             open_id: Some(format!("+15550100/1001@s.whatsapp.net#{id}")),
             url: None,
+            folder: None,
+            end_at: None,
         };
         let tg_msg = |id: &str, at: i64, from: &str, line: &str| InboxItem {
             source: "telegram".into(),
             id: id.into(),
             at,
+            received_at: at,
             from: from.into(),
             line: line.into(),
             app: Some("tgcli".into()),
             open_id: Some(format!("+15550100/channel2001#{id}")),
             url: None,
+            folder: None,
+            end_at: None,
         };
         let mut inbox = vec![
             wa_msg("m1", 1_000, "K"),
@@ -5741,16 +5894,16 @@ mod tests {
         std::fs::write(&rem, "- [ ] First task 📅 2026-12-12\n").unwrap();
         std::fs::write(&note, "# Private note\nBody one\n").unwrap();
         let mut cache = LocalDocCache::default();
-        let first = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache);
+        let first = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache).candidates;
         assert!(first.iter().any(|c| c.title == "First task"));
         assert!(!first.iter().any(|c| c.kind == "note" || c.title == "Private note"));
 
         std::fs::write(&rem, "- [ ] Updated reminder task 📅 2026-12-12\n").unwrap();
-        let second = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache);
+        let second = collect_candidates_cached(&scratch.docs(), true, &[], &[], &[], &mut cache).candidates;
         assert!(second.iter().any(|c| c.title == "Updated reminder task"));
         assert!(!second.iter().any(|c| c.kind == "note"));
         // Disabling local reminders skips Reminders/*.md cleanly.
-        assert!(collect_candidates_cached(&scratch.docs(), false, &[], &[], &[], &mut cache).is_empty());
+        assert!(collect_candidates_cached(&scratch.docs(), false, &[], &[], &[], &mut cache).candidates.is_empty());
     }
 
     #[test]
@@ -6056,11 +6209,14 @@ mod tests {
             source: "reminders".into(),
             id: "r1|1797200000000".into(),
             at: 1_797_200_000_000,
+            received_at: 1_797_200_000_000,
             from: "Bills".into(),
             line: "Pay Rentokil".into(),
             app: Some("icloud".into()),
             open_id: Some("reminders:r1".into()),
             url: None,
+            folder: None,
+            end_at: None,
         };
         let cands = collect_candidates(&scratch.docs(), &[stale_done], &[], &[]);
         assert!(!cands.iter().any(|c| c.title.contains("Pay Rentokil")), "completed reminder resurfaced: {cands:?}");
@@ -6272,41 +6428,53 @@ mod tests {
                 source: "reminders".into(),
                 id: "r1|1797200000000".into(),
                 at: 1_000,
+                received_at: 1_000,
                 from: "Bills".into(),
                 line: format!("{long_title} · due 09:00"),
                 app: Some("icloud".into()),
                 open_id: Some("reminders:r1".into()),
                 url: None,
+                folder: None,
+                end_at: None,
             },
             InboxItem {
                 source: "icloud-reminders".into(),
                 id: "r2|1797200000001".into(),
                 at: 1_001,
+                received_at: 1_001,
                 from: "PT Lokah compliance".into(),
                 line: "Pak Kadek: FY2025 annual report & SABH · due today".into(),
                 app: Some("icloud".into()),
                 open_id: Some("reminders:r2".into()),
                 url: None,
+                folder: None,
+                end_at: None,
             },
             InboxItem {
                 source: "reminders".into(),
                 id: "r3|1797200000002".into(),
                 at: 1_002,
+                received_at: 1_002,
                 from: "Bills".into(),
                 line: "Already paid invoice · due 08:00".into(),
                 app: Some("icloud".into()),
                 open_id: Some("reminders:r3".into()),
                 url: None,
+                folder: None,
+                end_at: None,
             },
             InboxItem {
                 source: "reminders".into(),
                 id: "r4|1797200000003".into(),
                 at: 1_003,
+                received_at: 1_003,
                 from: "Unsynced".into(),
                 line: "Only in iCloud · due 10:00".into(),
                 app: Some("icloud".into()),
                 open_id: Some("reminders:r4".into()),
                 url: None,
+                folder: None,
+                end_at: None,
             },
         ];
         let polled = vec![Candidate {
@@ -7384,5 +7552,124 @@ mod tests {
 
         let actual: Vec<String> = rank_ambient_items(items, now, today).into_iter().map(|i| i.id).collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn shadowed_inbox_duplicates_and_cross_source_calendar_invites_fold_cleanly_on_done_and_undo() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let store = ForYou::open(path(&scratch.0));
+        let now = clock::now_ms();
+
+        // 1. Completing a polled `source:icloud-cal` item also marks its shadowed `inbox:calendar` lead alert done,
+        // so removing the polled event later never resurfaces the stale watcher alert; undo restores both.
+        store.replace_source(
+            "icloud-cal",
+            vec![Candidate {
+                id: "source:icloud-cal:home/ev1".into(),
+                kind: "source".into(),
+                source: "icloud-cal".into(),
+                title: "Flight: BKK -> DPS".into(),
+                from: "Home".into(),
+                from_address: None,
+                raw_id: Some("home/ev1".into()),
+                snippet: String::new(),
+                due: Some(today_ymd()),
+                at: now,
+                fingerprint: "fp-cal-1".into(),
+                open: Some(OpenTarget::App { app: "icloud".into(), id: "calendar:home/ev1".into() }),
+            }],
+        );
+        let cal_inbox = vec![InboxItem {
+            source: "calendar".into(),
+            id: "home/ev1|1797831300|10".into(),
+            at: now,
+            received_at: now,
+            from: "Home".into(),
+            line: "Flight: BKK -> DPS · in 10 min".into(),
+            app: Some("icloud".into()),
+            open_id: Some("calendar:home/ev1".into()),
+            url: None,
+            folder: None,
+            end_at: None,
+        }];
+        let empty_sources = BTreeMap::new();
+        let env = Env::new();
+        let no_decide = |_: &DecisionRequest, _: &Abort| Err("unused".into());
+        let ctx = RefreshContext {
+            documents: &docs,
+            inbox_items: &cal_inbox,
+            sources: &empty_sources,
+            env: &env,
+            owner_home: &scratch.0,
+            has_decision_model: false,
+        };
+        let (snap1, _) = store.refresh(&ctx, &no_decide, &Abort::new());
+        assert_eq!(snap1.items.len(), 1);
+        assert_eq!(snap1.items[0].id, "source:icloud-cal:home/ev1");
+
+        let done_act = store.complete("source:icloud-cal:home/ev1", &docs).unwrap();
+        assert_eq!(done_act.member_ids, vec!["inbox:calendar:home/ev1|1797831300|10".to_string()]);
+        // Even after the polled source drops the ended flight, the shadowed inbox alert must NOT resurface!
+        store.replace_source("icloud-cal", Vec::new());
+        let (snap_after_drop, _) = store.refresh(&ctx, &no_decide, &Abort::new());
+        assert!(snap_after_drop.items.is_empty(), "shadowed inbox copy resurfaced: {:?}", snap_after_drop.items);
+
+        // Undoing restores it cleanly.
+        store.undo(&done_act.id, &docs, &empty_sources, &env, &scratch.0, &Abort::new()).unwrap();
+        let (snap_undone, _) = store.refresh(&ctx, &no_decide, &Abort::new());
+        assert_eq!(snap_undone.items.len(), 1);
+        assert_eq!(snap_undone.items[0].id, "inbox:calendar:home/ev1|1797831300|10");
+
+        // 2. Duplicate calendar invitations sent to two email accounts with different timezones & prefixes
+        // collapse across sources onto the polled `source:` item, while different dates remain separate.
+        let inv_cloudmail = ForYouItem {
+            id: "inbox:mail:t_1".into(),
+            kind: "inbox".into(),
+            source: "mail".into(),
+            title: "Invitation: AMODA X Lokah Sanctuary @ Thu Dec 24, 2026 11am - 12pm (WIB) (info@lokah.example)".into(),
+            from: "Maudy".into(),
+            snippet: String::new(),
+            due: None,
+            at: now,
+            scored: true,
+            action: "handle".into(),
+            priority: 2.0,
+            keep: 0.7,
+            confidence: 0.8,
+            safety_risk: 0.5,
+            open: Some(OpenTarget::App { app: "cloudmail".into(), id: "t_1".into() }),
+            actions: Vec::new(),
+            recommended_action: None,
+        };
+        let inv_gmail = ForYouItem {
+            id: "source:gmail:g_1".into(),
+            kind: "source".into(),
+            source: "gmail".into(),
+            title: "Invitation from an unknown sender: AMODA X Lokah Sanctuary @ Thu Dec 24, 2026 12pm - 1pm (GMT+8) (me@gmail.example)".into(),
+            from: "maudy@amoda.example".into(),
+            snippet: String::new(),
+            due: None,
+            at: now - 1_000,
+            scored: true,
+            action: "handle".into(),
+            priority: 1.8,
+            keep: 0.8,
+            confidence: 0.8,
+            safety_risk: 0.5,
+            open: Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/g_1".into())),
+            actions: vec!["archive".into()],
+            recommended_action: None,
+        };
+        let inv_next_week = ForYouItem {
+            id: "source:gmail:g_2".into(),
+            title: "Invitation: AMODA X Lokah Sanctuary @ Thu Dec 31, 2026 12pm - 1pm (GMT+8) (me@gmail.example)".into(),
+            ..inv_gmail.clone()
+        };
+        let (collapsed, members) = collapse_series(vec![inv_cloudmail, inv_gmail, inv_next_week]);
+        assert_eq!(collapsed.len(), 2);
+        let winner = collapsed.iter().find(|i| i.id == "source:gmail:g_1").expect("polled gmail invite should win");
+        assert_eq!(members.get(&winner.id), Some(&vec!["inbox:mail:t_1".to_string()]));
+        assert!(collapsed.iter().any(|i| i.id == "source:gmail:g_2"), "different date must remain separate");
     }
 }

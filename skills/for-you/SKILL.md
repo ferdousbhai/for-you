@@ -22,6 +22,7 @@ Every app integration is optional; never install tools the user does not use. Op
    - Optional apps they actually use:
      - Mail & Calendar: `gmail` (Gmail + Google Calendar via `gwscli`), `icloud` (Mail, Calendar, Reminders, Notes), `hey` (HEY Mail), `cloudmail`
      - Chats: `whatsapp` (`wacli`), `telegram` (`tgcli`), `signal` (`sigcli`)
+     - Native macOS apps: `imessage` (`imsg`), `apple-mail` (`ghost-apple mail`), `apple-reminders` (`remindctl`), `apple-calendar` (`ghost-apple calendar`)
      - Code: `github` (`gh` notifications & PR reviews)
      - Local Markdown: `~/Documents/Reminders/*.md` (optional, toggle via `--reminders` / `--no-reminders`; `~/Documents/Notes/` is never auto-scanned).
 3. Preview the exact batched install and auth plan before mutating anything:

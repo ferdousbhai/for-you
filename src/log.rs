@@ -2,7 +2,6 @@
 //! message body or a credential can land. Callers log categorical facts —
 //! ghost names, event counts, error classes — not message text.
 use serde_json::{Map, Value};
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -53,11 +52,19 @@ pub struct Logger {
     bound: Map<String, Value>,
 }
 
+fn stderr_dev_ino() -> Option<(u64, u64)> {
+    // SAFETY: `fstat` writes into a stack-allocated `libc::stat` for fd 2 (stderr).
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        (libc::fstat(libc::STDERR_FILENO, &raw mut st) == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+    }
+}
+
 /// True when stderr is the journal stream systemd handed this process, not one a child inherited.
 pub fn stderr_is_journal(journal_stream: Option<&str>) -> bool {
     let Some((dev, ino)) = journal_stream.and_then(|value| value.split_once(':')) else { return false };
     let (Ok(dev), Ok(ino)) = (dev.parse::<u64>(), ino.parse::<u64>()) else { return false };
-    std::fs::metadata("/proc/self/fd/2").is_ok_and(|info| info.dev() == dev && info.ino() == ino)
+    stderr_dev_ino().is_some_and(|(actual_dev, actual_ino)| actual_dev == dev && actual_ino == ino)
 }
 
 fn is_secret_key(key: &str) -> bool {
@@ -253,9 +260,9 @@ mod tests {
         assert!(!stderr_is_journal(None) && !stderr_is_journal(Some("1:1")) && !stderr_is_journal(Some("nonsense")));
         assert!(!stderr_is_journal(Some("1:1:1")) && !stderr_is_journal(Some(":")) && !stderr_is_journal(Some("")));
         // The stream systemd names is this stderr only when both numbers are its own.
-        let info = std::fs::metadata("/proc/self/fd/2").unwrap();
-        assert!(stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino()))));
-        assert!(!stderr_is_journal(Some(&format!("{}:{}", info.dev(), info.ino() + 1))));
+        let (dev, ino) = stderr_dev_ino().unwrap();
+        assert!(stderr_is_journal(Some(&format!("{dev}:{ino}"))));
+        assert!(!stderr_is_journal(Some(&format!("{dev}:{}", ino + 1))));
     }
 
     #[test]

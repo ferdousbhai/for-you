@@ -967,8 +967,15 @@ impl ForYouHost {
     }
 
     fn runtime_dir(&self) -> Option<PathBuf> {
-        let runtime = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty())?;
-        Some(Path::new(runtime).join("for-you"))
+        if let Some(runtime) = self.inner.env.get("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
+            return Some(Path::new(runtime).join("for-you"));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Some(crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home).join("for-you"))
+        }
+        #[cfg(not(target_os = "macos"))]
+        None
     }
 
     fn state_path(&self) -> Option<PathBuf> {
@@ -1062,8 +1069,8 @@ mod tests {
                     "every": "1h",
                     "dryRun": false,
                     "actions": {
-                        "archive": ["/bin/true"],
-                        "undo_archive": ["/bin/true"]
+                        "archive": ["/bin/sh", "-c", "exit 0"],
+                        "undo_archive": ["/bin/sh", "-c", "exit 0"]
                     }
                 }
             }

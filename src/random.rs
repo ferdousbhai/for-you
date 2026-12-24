@@ -3,17 +3,30 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 
 pub(crate) fn bytes<const N: usize>() -> [u8; N] {
     let mut buffer = [0u8; N];
-    let mut filled = 0;
-    while filled < N {
-        // SAFETY: `buffer[filled..]` is valid writable memory of length `N - filled`.
-        let got = unsafe { libc::getrandom(buffer[filled..].as_mut_ptr().cast(), N - filled, 0) };
-        if got < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0;
+        while filled < N {
+            // SAFETY: `buffer[filled..]` is valid writable memory of length `N - filled`.
+            let got = unsafe { libc::getrandom(buffer[filled..].as_mut_ptr().cast(), N - filled, 0) };
+            if got < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("getrandom failed: {}", std::io::Error::last_os_error());
             }
-            panic!("getrandom failed: {}", std::io::Error::last_os_error());
+            filled += got as usize;
         }
-        filled += got as usize;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        for chunk in buffer.chunks_mut(256) {
+            // SAFETY: `chunk` is valid writable memory of at most 256 bytes (`getentropy` limit).
+            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) };
+            if rc != 0 {
+                panic!("getentropy failed: {}", std::io::Error::last_os_error());
+            }
+        }
     }
     buffer
 }

@@ -3,7 +3,7 @@ use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
 use crate::for_you::OpenTarget;
 use serde_json::{Map, Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -200,6 +200,27 @@ pub fn log_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
+fn resolve_system_opener(env: &crate::env::Env) -> Result<(String, PathBuf), CliError> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(found) = crate::env::which("open", env) {
+            return Ok(("/usr/bin/open".to_string(), found));
+        }
+        let fallback = PathBuf::from("/usr/bin/open");
+        if fallback.is_file() {
+            Ok(("/usr/bin/open".to_string(), fallback))
+        } else {
+            Err(CliError::failure("Cannot find `/usr/bin/open` on this machine."))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::env::which("xdg-open", env)
+            .map(|found| ("xdg-open".to_string(), found))
+            .ok_or_else(|| CliError::failure("Cannot find `xdg-open` on PATH."))
+    }
+}
+
 pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
     reject_flags(ctx, &["refresh", "undo", "hours", "source", "from", "snippet", "kind", "id", "url"], "for-you open")?;
     if ctx.parsed.positionals.len() != 1 {
@@ -213,9 +234,15 @@ pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
     let Some(target) = item.get("open").and_then(OpenTarget::from_json) else {
         return Err(CliError::failure(format!("Item {id} has no local opener.")));
     };
-    let (program, args): (String, Vec<String>) = match &target {
-        OpenTarget::App { app, id: open_id } => (app.clone(), vec!["open".to_string(), open_id.clone()]),
-        OpenTarget::Url(url) => ("xdg-open".to_string(), vec![url.clone()]),
+    let (label, resolved, args): (String, PathBuf, Vec<String>) = match &target {
+        OpenTarget::App { app, id: open_id } => {
+            let resolved = crate::env::which(app, ctx.runtime.env).ok_or_else(|| CliError::failure(format!("Cannot find `{app}` on PATH.")))?;
+            (app.clone(), resolved, vec!["open".to_string(), open_id.clone()])
+        }
+        OpenTarget::Url(url) => {
+            let (label, resolved) = resolve_system_opener(ctx.runtime.env)?;
+            (label, resolved, vec![url.clone()])
+        }
         OpenTarget::File(raw_path) => {
             let docs = crate::xdg::documents_dir(ctx.runtime.env, ctx.runtime.home);
             let canonical_docs =
@@ -225,10 +252,10 @@ pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
             if !canonical_file.starts_with(&canonical_docs) || !canonical_file.is_file() {
                 return Err(CliError::failure("Refusing to open a file outside the Documents directory."));
             }
-            ("xdg-open".to_string(), vec![canonical_file.to_string_lossy().into_owned()])
+            let (label, resolved) = resolve_system_opener(ctx.runtime.env)?;
+            (label, resolved, vec![canonical_file.to_string_lossy().into_owned()])
         }
     };
-    let resolved = crate::env::which(&program, ctx.runtime.env).ok_or_else(|| CliError::failure(format!("Cannot find `{program}` on PATH.")))?;
     Command::new(resolved)
         .args(&args)
         .env_clear()
@@ -237,7 +264,7 @@ pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|err| CliError::failure(format!("Failed to launch {program}: {err}")))?;
+        .map_err(|err| CliError::failure(format!("Failed to launch {label}: {err}")))?;
     let body = json!({ "ok": true, "id": id, "open": target.to_json() });
     ctx.emit(&body, || Rendered::Secondary(format!("Opened {id}.\n")));
     Ok(EXIT_SUCCESS)

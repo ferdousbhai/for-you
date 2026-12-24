@@ -10,13 +10,17 @@ use crate::config::{ConfigStore, SourceConfig};
 use crate::env::Env;
 use crate::for_you::{
     Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id,
-    extract_email_addr, extract_https_url, fnv1a_hex, valid_https_url, valid_open_arg,
+    derive_native_open_url, extract_email_addr, extract_native_open_url, extract_open_url, fnv1a_hex, percent_encode_uri_component, valid_open_arg,
+    valid_open_url,
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
@@ -25,21 +29,57 @@ use std::time::{Duration, Instant};
 const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENT_COALESCE: Duration = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(1) };
 
-const ID_KEYS: &[&str] = &["posting_id", "recording_id", "thread_id", "threadId", "id", "resourceName", "number"];
+const ID_KEYS: &[&str] = &[
+    "posting_id",
+    "recording_id",
+    "thread_id",
+    "threadId",
+    "id",
+    "event_id",
+    "eventIdentifier",
+    "message_id",
+    "messageId",
+    "chat_id",
+    "resourceName",
+    "number",
+];
 const CONTAINER_ARRAY_KEYS: &[&str] =
-    &["postings", "threads", "items", "events", "notifications", "entries", "results", "records", "topics", "emails"];
-const TITLE_KEYS: &[&str] = &["subject", "title", "name", "summary", "displayName", "text", "snippet"];
-const FROM_KEYS: &[&str] = &["from", "sender", "creator", "author", "organizer", "repository", "calendar", "chat", "list"];
-const SNIPPET_KEYS: &[&str] = &["snippet", "preview", "text", "reason", "body", "description", "summary"];
+    &["postings", "threads", "items", "events", "notifications", "entries", "results", "records", "topics", "emails", "reminders", "chats"];
+const TITLE_KEYS: &[&str] = &["subject", "title", "name", "summary", "displayName", "text", "snippet", "last_message", "lastMessage"];
+const FROM_KEYS: &[&str] = &[
+    "from",
+    "sender",
+    "creator",
+    "author",
+    "organizer",
+    "repository",
+    "calendar",
+    "calendarName",
+    "calendar_name",
+    "chat",
+    "identifier",
+    "chat_identifier",
+    "list",
+    "listName",
+    "list_name",
+];
+const SNIPPET_KEYS: &[&str] =
+    &["snippet", "preview", "text", "last_message", "lastMessage", "reason", "notes", "location", "body", "description", "summary"];
 const AT_KEYS: &[&str] = &[
     "at",
     "last_at",
+    "last_message_at",
+    "received_at",
+    "receivedAt",
     "updated_at",
     "updatedAt",
     "date",
     "internalDate",
     "start",
     "starts_at",
+    "startDate",
+    "dueDate",
+    "due_date",
     "active_at",
     "created_at",
     "createdAt",
@@ -197,7 +237,7 @@ fn expand_open_url(template: &str, raw_id: Option<&str>) -> Option<String> {
     } else {
         template.to_string()
     };
-    valid_https_url(&url).then_some(url)
+    valid_open_url(&url).then_some(url)
 }
 
 fn thread_message_count(object: &Value) -> usize {
@@ -219,7 +259,7 @@ fn latest_message_from_me(object: &Value) -> bool {
     let Some(msg) = object.get("messages").and_then(Value::as_array).and_then(|arr| arr.last()) else {
         return false;
     };
-    if msg.get("from_me") == Some(&Value::Bool(true)) {
+    if msg.get("from_me") == Some(&Value::Bool(true)) || msg.get("is_from_me") == Some(&Value::Bool(true)) {
         return true;
     }
     // Gmail threads matching `is:unread in:inbox` stay unread if the owner or another agent
@@ -253,10 +293,10 @@ fn is_cancelled_or_ended_event(map: &serde_json::Map<String, Value>) -> bool {
     if map.get("status").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("cancelled")) {
         return true;
     }
-    if !(map.contains_key("start") || map.contains_key("starts_at")) {
+    if !(map.contains_key("start") || map.contains_key("starts_at") || map.contains_key("startDate")) {
         return false;
     }
-    let Some(end_ms) = ["end", "ends_at"].iter().find_map(|k| map.get(*k).and_then(event_end_ms)) else {
+    let Some(end_ms) = ["end", "ends_at", "endDate"].iter().find_map(|k| map.get(*k).and_then(event_end_ms)) else {
         return false;
     };
     end_ms < crate::clock::now_ms()
@@ -266,7 +306,10 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
     let Some(map) = object.as_object() else { return ObjectMatch::None };
     if map.get("event").is_some_and(|v| v == "error")
         || map.get("from_me") == Some(&Value::Bool(true))
+        || map.get("is_from_me") == Some(&Value::Bool(true))
         || map.get("done") == Some(&Value::Bool(true))
+        || map.get("isCompleted") == Some(&Value::Bool(true))
+        || map.get("completed") == Some(&Value::Bool(true))
         || map.get("ok") == Some(&Value::Bool(false))
         || latest_message_from_me(object)
         || is_cancelled_or_ended_event(map)
@@ -307,7 +350,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .map(|s| clean_line(&s, MAX_SNIPPET))
         .find(|s| !s.is_empty() && *s != title)
         .unwrap_or_default();
-    let due = ["due", "start", "starts_at"].iter().find_map(|k| object.get(*k).and_then(extract_date));
+    let due = ["due", "dueDate", "due_date", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
     let at = AT_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(when_ms))
@@ -319,7 +362,8 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     });
-    let url = extract_https_url(object);
+    let native_url = extract_native_open_url(object);
+    let url = extract_open_url(object);
     let has_detail = !from.is_empty() || !snippet.is_empty() || at.is_some() || due.is_some() || url.is_some();
     let item_key = raw_id
         .clone()
@@ -335,9 +379,10 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
                 .and_then(|rid| derive_app_open_id(a, ctx.subcommand, rid, object))
                 .map(|oid| OpenTarget::App { app: a.to_string(), id: oid })
         })
+        .or_else(|| native_url.map(OpenTarget::Url))
         .or_else(|| match ctx.open_url {
             Some(tpl) => expand_open_url(tpl, raw_id.as_deref()).map(OpenTarget::Url),
-            None => url.map(OpenTarget::Url),
+            None => ctx.app.and_then(|a| derive_native_open_url(a, ctx.subcommand, raw_id.as_deref(), object)).or(url).map(OpenTarget::Url),
         });
     let due_str = due.as_deref().unwrap_or("");
     let fp = fnv1a_hex(&["source", ctx.source, &clean_key, &title, &from, &snippet, due_str]);
@@ -880,18 +925,7 @@ fn parse_gh_ci_failure(cand: &Candidate) -> Option<(&str, &str, &str)> {
 }
 
 fn percent_encode(raw: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    out
+    percent_encode_uri_component(raw)
 }
 
 fn valid_gh_thread_id(id: &str) -> bool {
@@ -1408,8 +1442,10 @@ fn run_poller(pollers: &Pollers, source: String, spec: SourceConfig, handle: Arc
     });
 }
 
+#[cfg(target_os = "linux")]
 struct InotifyFd(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl InotifyFd {
     fn open() -> Option<Self> {
         // SAFETY: syscall with standard flags; returns -1 on error.
@@ -1426,6 +1462,7 @@ impl InotifyFd {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_int> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `fd` is a valid inotify fd and `c_path` is NUL-terminated.
@@ -1433,18 +1470,53 @@ fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_
     (wd >= 0).then_some(wd)
 }
 
-/// Watch `Documents/Reminders/` via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
+/// Watch `Documents/Reminders/` (Linux `inotify` + `eventfd`, or directory snapshot polling elsewhere)
 /// so edits or Apple Reminders syncs refresh **For you** immediately.
 pub fn watch_reminders_dir(documents: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
     watch_dir_for_ext(documents, "Reminders", ".md", changed, stop);
 }
 
-/// Watch `$XDG_RUNTIME_DIR/messages/` via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
+/// Watch `$XDG_RUNTIME_DIR/messages/` (Linux `inotify` + `eventfd`, or directory snapshot polling elsewhere)
 /// so WhatsApp/Telegram/Signal read, mute, archive, and Screener updates prune waiting chats promptly.
 pub fn watch_messages_dir(runtime_dir: PathBuf, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
     watch_dir_for_ext(runtime_dir, "messages", ".json", changed, stop);
 }
 
+#[cfg(not(target_os = "linux"))]
+fn dir_ext_snapshot(dir: &Path, ext: &str) -> Vec<(String, u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(ext) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            out.push((name, meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()));
+        }
+    }
+    out.sort();
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn watch_dir_for_ext(parent: PathBuf, subdir: &'static str, ext: &'static str, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
+    let target = parent.join(subdir);
+    let interval = if cfg!(test) { Duration::from_millis(80) } else { Duration::from_secs(2) };
+    let mut last = dir_ext_snapshot(&target, ext);
+    std::thread::spawn(move || {
+        while !stop.wait(interval) {
+            let now = dir_ext_snapshot(&target, ext);
+            if now != last {
+                last = now;
+                changed();
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
 fn watch_dir_for_ext(parent: PathBuf, subdir: &'static str, ext: &'static str, changed: Arc<dyn Fn() + Send + Sync>, stop: Abort) {
     let Some(fd) = InotifyFd::open() else {
         return;
@@ -2407,5 +2479,196 @@ mod tests {
         });
         stop.abort();
         assert!(fired, "inotify messages watcher did not fire after writing whatsapp.json");
+    }
+
+    #[test]
+    fn extracts_macos_imessage_apple_mail_reminders_and_calendar_adapters() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. iMessage (`imsg chats --limit 20 --json`): derives `messages://open?chat=...` and skips `is_from_me: true`.
+        let imsg_cmd: Vec<String> = ["imsg", "chats", "--limit", "20", "--json"].map(str::to_string).to_vec();
+        let imsg_out = [
+            json!({
+                "id": 42,
+                "identifier": "+14155551212",
+                "name": "Alice",
+                "last_message": "Dinner at 7?",
+                "last_message_at": "2026-12-24T08:00:00Z",
+                "is_from_me": false
+            })
+            .to_string(),
+            json!({
+                "id": 43,
+                "identifier": "+14155559999",
+                "name": "Bob",
+                "last_message": "Sounds good!",
+                "last_message_at": "2026-12-24T08:05:00Z",
+                "is_from_me": true
+            })
+            .to_string(),
+        ]
+        .join("\n");
+        let imsg_items = extract_polled_items("imessage", &imsg_cmd, None, None, &imsg_out);
+        assert_eq!(imsg_items.len(), 1);
+        assert_eq!(imsg_items[0].raw_id.as_deref(), Some("42"));
+        assert_eq!(imsg_items[0].title, "Alice");
+        assert_eq!(imsg_items[0].from, "+14155551212");
+        assert_eq!(imsg_items[0].snippet, "Dinner at 7?");
+        assert_eq!(imsg_items[0].open, Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())));
+
+        // 2. Apple Mail (`ghost-apple mail list --unread --json`): derives `message://%3C...%3E` and honors explicit `open_url`.
+        let mail_cmd: Vec<String> = ["ghost-apple", "mail", "list", "--unread", "--json"].map(str::to_string).to_vec();
+        let mail_out = json!([
+            {
+                "id": "101",
+                "message_id": "<invoice-42@acme.example>",
+                "subject": "December invoice",
+                "from": "Billing <billing@acme.example>",
+                "snippet": "Please confirm wire details",
+                "received_at": "2026-12-24T07:30:00Z"
+            },
+            {
+                "id": "102",
+                "subject": "Flight itinerary",
+                "from": "Airline <noreply@air.example>",
+                "snippet": "Gate B12 boarding at 09:40",
+                "date": "2026-12-24T07:45:00Z",
+                "open_url": "message://%3Cflight-102%40air.example%3E"
+            }
+        ])
+        .to_string();
+        let mail_items = extract_polled_items("apple-mail", &mail_cmd, None, None, &mail_out);
+        assert_eq!(mail_items.len(), 2);
+        assert_eq!(mail_items[0].from_address.as_deref(), Some("billing@acme.example"));
+        assert_eq!(mail_items[0].open, Some(OpenTarget::Url("message://%3Cinvoice-42%40acme.example%3E".into())));
+        assert_eq!(mail_items[1].open, Some(OpenTarget::Url("message://%3Cflight-102%40air.example%3E".into())));
+
+        // 3. Apple Reminders (`remindctl open --json`): skips `isCompleted: true`, extracts `dueDate` + `listName`, opens `x-apple-reminderkit://`.
+        let rem_cmd: Vec<String> = ["remindctl", "open", "--json"].map(str::to_string).to_vec();
+        let rem_out = json!([
+            {
+                "id": "REM-UUID-101",
+                "title": "Renew passport",
+                "notes": "Bring two photos",
+                "listName": "Personal",
+                "dueDate": "2026-12-25T09:00:00Z",
+                "isCompleted": false
+            },
+            {
+                "id": "REM-UUID-102",
+                "title": "Already finished",
+                "listName": "Personal",
+                "dueDate": "2026-12-24T09:00:00Z",
+                "isCompleted": true
+            }
+        ])
+        .to_string();
+        let rem_items = extract_polled_items("apple-reminders", &rem_cmd, None, Some("x-apple-reminderkit://REMCDReminder/{id}"), &rem_out);
+        assert_eq!(rem_items.len(), 1);
+        assert_eq!(rem_items[0].raw_id.as_deref(), Some("REM-UUID-101"));
+        assert_eq!(rem_items[0].from, "Personal");
+        assert_eq!(rem_items[0].snippet, "Bring two photos");
+        assert_eq!(rem_items[0].due.as_deref(), Some("2026-12-25"));
+        assert_eq!(rem_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-101".into())));
+
+        // 4. Apple Calendar (`ghost-apple calendar list --range today --json`): skips ended/cancelled events and opens `ical://ekevent/...`.
+        let cal_cmd: Vec<String> = ["ghost-apple", "calendar", "list", "--range", "today", "--json"].map(str::to_string).to_vec();
+        let future_start = crate::clock::iso(crate::clock::now_ms() + 1_800_000);
+        let future_end = crate::clock::iso(crate::clock::now_ms() + 5_400_000);
+        let past_end = crate::clock::iso(crate::clock::now_ms() - 1_800_000);
+        let cal_out = json!({
+            "events": [
+                {
+                    "id": "EVT-202",
+                    "title": "Design review",
+                    "calendarName": "Work",
+                    "location": "Studio B",
+                    "startDate": future_start,
+                    "endDate": future_end
+                },
+                {
+                    "id": "EVT-203",
+                    "title": "Earlier standup",
+                    "calendarName": "Work",
+                    "startDate": past_end,
+                    "endDate": past_end
+                },
+                {
+                    "id": "EVT-204",
+                    "title": "Cancelled sync",
+                    "status": "cancelled",
+                    "startDate": future_start,
+                    "endDate": future_end
+                }
+            ]
+        })
+        .to_string();
+        let cal_items = extract_polled_items("apple-calendar", &cal_cmd, None, Some("ical://ekevent/{id}"), &cal_out);
+        assert_eq!(cal_items.len(), 1);
+        assert_eq!(cal_items[0].raw_id.as_deref(), Some("EVT-202"));
+        assert_eq!(cal_items[0].from, "Work");
+        assert_eq!(cal_items[0].snippet, "Studio B");
+        assert_eq!(cal_items[0].open, Some(OpenTarget::Url("ical://ekevent/EVT-202".into())));
+
+        // 5. End-to-end poller integration with fake stub CLIs on a scratch PATH (never touching live services).
+        let scratch = Scratch::new();
+        let bin = scratch.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_stub("imsg", &format!("printf '%s\\n' '{}'", imsg_out.replace('\'', "'\"'\"'")));
+        write_stub("remindctl", &format!("printf '%s\\n' '{}'", rem_out.replace('\'', "'\"'\"'")));
+        write_stub(
+            "ghost-apple",
+            &format!(
+                "case \"$1\" in\n  mail) printf '%s\\n' '{}' ;;\n  calendar) printf '%s\\n' '{}' ;;\nesac",
+                mail_out.replace('\'', "'\"'\"'"),
+                cal_out.replace('\'', "'\"'\"'")
+            ),
+        );
+
+        let for_you = Arc::new(ForYou::open(crate::for_you::path(&scratch.0)));
+        let cfg_path = scratch.0.join("config.json");
+        let mut sources = serde_json::Map::new();
+        for app_id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+            for (k, v) in crate::setup::default_sources_for(app_id) {
+                sources.insert(k, v);
+            }
+        }
+        std::fs::write(&cfg_path, json!({ "sources": sources }).to_string()).unwrap();
+
+        let stop = Abort::new();
+        let pollers = Pollers {
+            for_you: for_you.clone(),
+            inbox: None,
+            env: Env::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()))]),
+            home: scratch.0.clone(),
+            changed: Arc::new(|| {}),
+            logger: crate::log::Logger::silent(),
+        };
+        let control = watch(pollers, cfg_path, stop.clone());
+        let until = |pred: &dyn Fn() -> bool| (0..80).any(|_| pred() || (std::thread::sleep(Duration::from_millis(50)), false).1);
+        assert!(until(&|| for_you.polled().len() == 5), "polled: {:?}", for_you.polled());
+        assert!(
+            for_you.polled().iter().any(|c| c.source == "imessage" && c.open == Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())))
+        );
+        assert!(
+            for_you
+                .polled()
+                .iter()
+                .any(|c| c.source == "apple-mail" && c.open == Some(OpenTarget::Url("message://%3Cinvoice-42%40acme.example%3E".into())))
+        );
+        assert!(
+            for_you
+                .polled()
+                .iter()
+                .any(|c| c.source == "apple-reminders" && c.open == Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-101".into())))
+        );
+        assert!(for_you.polled().iter().any(|c| c.source == "apple-calendar" && c.open == Some(OpenTarget::Url("ical://ekevent/EVT-202".into()))));
+        stop.abort();
+        control.join();
     }
 }

@@ -4,8 +4,11 @@ use crate::env::{Env, var};
 use crate::xdg::{Base, base_dir, expand_home};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -107,7 +110,7 @@ pub struct ConfigSnapshot {
     pub error: Option<String>,
 }
 
-type FileStamp = (u64, Option<SystemTime>, u64);
+type FileStamp = (u64, Option<SystemTime>, u64, i64, i64);
 type ChangeCallback = Arc<dyn Fn(&ConfigSnapshot) + Send + Sync>;
 
 const CONFIG_FALLBACK_POLL: Duration = if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(2) };
@@ -137,9 +140,10 @@ pub struct ConfigStore {
 }
 
 fn file_stamp(path: &Path) -> Option<FileStamp> {
-    std::fs::metadata(path).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len()))
+    std::fs::metadata(path).ok().map(|meta| (meta.ino(), meta.modified().ok(), meta.len(), meta.ctime(), meta.ctime_nsec()))
 }
 
+#[cfg(target_os = "linux")]
 fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_int> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `fd` is an open inotify descriptor and `c_path` is NUL-terminated.
@@ -147,6 +151,7 @@ fn add_inotify_watch(fd: libc::c_int, path: &Path, mask: u32) -> Option<libc::c_
     (wd >= 0).then_some(wd)
 }
 
+#[cfg(target_os = "linux")]
 fn deepest_existing_dir(path: &Path) -> Option<PathBuf> {
     let mut cur = Some(path);
     while let Some(dir) = cur {
@@ -158,6 +163,7 @@ fn deepest_existing_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
 struct ConfigInotify {
     fd: OwnedFd,
     parent_wd: Option<libc::c_int>,
@@ -168,6 +174,7 @@ struct ConfigInotify {
     file_name: String,
 }
 
+#[cfg(target_os = "linux")]
 impl ConfigInotify {
     fn open(config_path: &Path) -> Option<Self> {
         // SAFETY: syscall with standard flags; returns -1 on failure.
@@ -256,129 +263,133 @@ impl ConfigStore {
     }
 
     /// Load `path` and watch it via Linux `inotify` + `eventfd` (`poll(..., -1)`, zero idle wakeups)
-    /// until `stop` fires. Falls back to mtime checking only if `inotify` cannot be initialized.
+    /// until `stop` fires. Falls back to metadata-stamp polling on non-Linux platforms or if `inotify` cannot be initialized.
     pub fn watch(path: PathBuf, stop: Abort) -> Self {
         let store = Self::new(path.clone());
-        let inotify = ConfigInotify::open(&path);
-        let wake = stop.wake_fd().ok();
-        if let Some(mut watches) = inotify {
-            let active = watches.parent_wd.is_some();
-            store.inner.state.lock().unwrap().inotify_active = active;
-            // Catch any edit that raced between initial load and `inotify_add_watch`.
-            let _ = store.reload_now();
-            let thread_store = store.clone();
-            std::thread::spawn(move || {
-                let _wake_guard = wake.as_ref().map(|(_, guard)| guard);
-                let wake_fd = wake.as_ref().map(|(w, _)| w.as_raw_fd());
-                let mut buf = [0u8; 4096];
-                while !stop.is_aborted() {
-                    if watches.parent_wd.is_none() {
-                        watches.arm(&path);
-                        let active = watches.parent_wd.is_some();
-                        thread_store.inner.state.lock().unwrap().inotify_active = active;
-                        if !active {
-                            stop.wait(CONFIG_FALLBACK_POLL);
+        #[cfg(target_os = "linux")]
+        {
+            let inotify = ConfigInotify::open(&path);
+            let wake = stop.wake_fd().ok();
+            if let Some(mut watches) = inotify {
+                let active = watches.parent_wd.is_some();
+                store.inner.state.lock().unwrap().inotify_active = active;
+                // Catch any edit that raced between initial load and `inotify_add_watch`.
+                let _ = store.reload_now();
+                let thread_store = store.clone();
+                std::thread::spawn(move || {
+                    let _wake_guard = wake.as_ref().map(|(_, guard)| guard);
+                    let wake_fd = wake.as_ref().map(|(w, _)| w.as_raw_fd());
+                    let mut buf = [0u8; 4096];
+                    while !stop.is_aborted() {
+                        if watches.parent_wd.is_none() {
+                            watches.arm(&path);
+                            let active = watches.parent_wd.is_some();
+                            thread_store.inner.state.lock().unwrap().inotify_active = active;
+                            if !active {
+                                stop.wait(CONFIG_FALLBACK_POLL);
+                                continue;
+                            }
+                            let _ = thread_store.reload_now();
+                        }
+                        let ready = if let Some(wfd) = wake_fd {
+                            let mut pfds = [
+                                libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                                libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
+                            ];
+                            // SAFETY: `pfds` holds 2 valid open descriptors (`inotify` + `eventfd`).
+                            let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                            if r > 0 && pfds[1].revents != 0 {
+                                break;
+                            }
+                            if r > 0 && pfds[0].revents == 0 {
+                                continue;
+                            }
+                            r
+                        } else {
+                            let mut pfd = libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                            // SAFETY: `pfd` points to a single valid `pollfd` struct.
+                            unsafe { libc::poll(&mut pfd, 1, 500) }
+                        };
+                        if ready <= 0 || stop.is_aborted() {
                             continue;
                         }
-                        let _ = thread_store.reload_now();
-                    }
-                    let ready = if let Some(wfd) = wake_fd {
-                        let mut pfds = [
-                            libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                            libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
-                        ];
-                        // SAFETY: `pfds` holds 2 valid open descriptors (`inotify` + `eventfd`).
-                        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-                        if r > 0 && pfds[1].revents != 0 {
-                            break;
-                        }
-                        if r > 0 && pfds[0].revents == 0 {
-                            continue;
-                        }
-                        r
-                    } else {
-                        let mut pfd = libc::pollfd { fd: watches.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                        // SAFETY: `pfd` points to a single valid `pollfd` struct.
-                        unsafe { libc::poll(&mut pfd, 1, 500) }
-                    };
-                    if ready <= 0 || stop.is_aborted() {
-                        continue;
-                    }
-                    let mut need_reload = false;
-                    let mut need_rearm = false;
-                    loop {
-                        // SAFETY: reads into stack buffer from valid non-blocking inotify fd.
-                        let n = unsafe { libc::read(watches.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                        if n <= 0 {
-                            break;
-                        }
-                        let bytes = &buf[..(n as usize)];
-                        let header_len = std::mem::size_of::<libc::inotify_event>();
-                        let mut offset = 0usize;
-                        while offset + header_len <= bytes.len() {
-                            // SAFETY: `inotify_event` read unaligned within received byte slice.
-                            let ev = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>()) };
-                            let name_start = offset + header_len;
-                            let name_len = (ev.len as usize).min(bytes.len().saturating_sub(name_start));
-                            let name_slice = &bytes[name_start..name_start + name_len];
-                            let nul = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
-                            let name = std::str::from_utf8(&name_slice[..nul]).unwrap_or("");
-                            if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW)) != 0 {
-                                need_rearm = true;
-                                need_reload = true;
-                            } else if Some(ev.wd) == watches.parent_wd {
-                                if watches.watching_parent {
-                                    if name == watches.file_name || name.is_empty() {
-                                        let only_create = (ev.mask & !libc::IN_CREATE) == 0;
-                                        if only_create {
-                                            if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                                                need_rearm = true;
-                                                need_reload = true;
-                                            }
-                                        } else {
-                                            need_reload = true;
-                                            if (ev.mask & (libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0
-                                                && (watches.target_wd.is_some() || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
-                                            {
-                                                need_rearm = true;
-                                            }
-                                        }
-                                    }
-                                } else if let Some(parent) = path.parent()
-                                    && deepest_existing_dir(parent).as_deref() != watches.watched_dir.as_deref()
-                                {
+                        let mut need_reload = false;
+                        let mut need_rearm = false;
+                        loop {
+                            // SAFETY: reads into stack buffer from valid non-blocking inotify fd.
+                            let n = unsafe { libc::read(watches.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                            if n <= 0 {
+                                break;
+                            }
+                            let bytes = &buf[..(n as usize)];
+                            let header_len = std::mem::size_of::<libc::inotify_event>();
+                            let mut offset = 0usize;
+                            while offset + header_len <= bytes.len() {
+                                // SAFETY: `inotify_event` read unaligned within received byte slice.
+                                let ev = unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(offset).cast::<libc::inotify_event>()) };
+                                let name_start = offset + header_len;
+                                let name_len = (ev.len as usize).min(bytes.len().saturating_sub(name_start));
+                                let name_slice = &bytes[name_start..name_start + name_len];
+                                let nul = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+                                let name = std::str::from_utf8(&name_slice[..nul]).unwrap_or("");
+                                if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED | libc::IN_Q_OVERFLOW)) != 0 {
                                     need_rearm = true;
                                     need_reload = true;
+                                } else if Some(ev.wd) == watches.parent_wd {
+                                    if watches.watching_parent {
+                                        if name == watches.file_name || name.is_empty() {
+                                            let only_create = (ev.mask & !libc::IN_CREATE) == 0;
+                                            if only_create {
+                                                if path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                                                    need_rearm = true;
+                                                    need_reload = true;
+                                                }
+                                            } else {
+                                                need_reload = true;
+                                                if (ev.mask & (libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM)) != 0
+                                                    && (watches.target_wd.is_some()
+                                                        || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()))
+                                                {
+                                                    need_rearm = true;
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(parent) = path.parent()
+                                        && deepest_existing_dir(parent).as_deref() != watches.watched_dir.as_deref()
+                                    {
+                                        need_rearm = true;
+                                        need_reload = true;
+                                    }
+                                } else if Some(ev.wd) == watches.target_wd && (watches.target_name.as_deref() == Some(name) || name.is_empty()) {
+                                    need_reload = true;
                                 }
-                            } else if Some(ev.wd) == watches.target_wd && (watches.target_name.as_deref() == Some(name) || name.is_empty()) {
-                                need_reload = true;
+                                offset = name_start + name_len;
                             }
-                            offset = name_start + name_len;
+                        }
+                        if need_rearm {
+                            watches.arm(&path);
+                            let active = watches.parent_wd.is_some();
+                            thread_store.inner.state.lock().unwrap().inotify_active = active;
+                        }
+                        if need_reload && !stop.is_aborted() {
+                            let _ = thread_store.reload_now();
                         }
                     }
-                    if need_rearm {
-                        watches.arm(&path);
-                        let active = watches.parent_wd.is_some();
-                        thread_store.inner.state.lock().unwrap().inotify_active = active;
-                    }
-                    if need_reload && !stop.is_aborted() {
-                        let _ = thread_store.reload_now();
-                    }
-                }
-            });
-        } else {
-            // Fallback when `inotify` is unavailable: poll metadata stamp only.
-            let thread_store = store.clone();
-            std::thread::spawn(move || {
-                while !stop.wait(CONFIG_FALLBACK_POLL) {
-                    let stamp = file_stamp(&path);
-                    let changed = thread_store.inner.state.lock().unwrap().last_stamp != stamp;
-                    if changed {
-                        let _ = thread_store.reload_now();
-                    }
-                }
-            });
+                });
+                return store;
+            }
         }
+        // Fallback when `inotify` is unavailable (including macOS): poll metadata stamp only.
+        let thread_store = store.clone();
+        std::thread::spawn(move || {
+            while !stop.wait(CONFIG_FALLBACK_POLL) {
+                let stamp = file_stamp(&path);
+                let changed = thread_store.inner.state.lock().unwrap().last_stamp != stamp;
+                if changed {
+                    let _ = thread_store.reload_now();
+                }
+            }
+        });
         store
     }
 
@@ -565,8 +576,8 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
                 let text = raw_url
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| crate::for_you::valid_https_url(s))
-                    .ok_or_else(|| format!("{path}: \"sources.{name}.openUrl\" must be an https:// URL template."))?;
+                    .filter(|s| crate::for_you::valid_open_url(s))
+                    .ok_or_else(|| format!("{path}: \"sources.{name}.openUrl\" must be an https:// or allowlisted native app URL template."))?;
                 Some(text.to_string())
             }
             None => None,

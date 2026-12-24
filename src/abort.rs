@@ -7,9 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Non-blocking Linux `eventfd` used to wake blocking `poll()` loops immediately without timers.
+/// Non-blocking wakeup descriptor (`eventfd` on Linux, self-pipe elsewhere) used to wake blocking
+/// `poll()` loops immediately without timers.
+#[cfg(target_os = "linux")]
 pub(crate) struct WakeFd(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl WakeFd {
     pub(crate) fn new() -> io::Result<Self> {
         // SAFETY: `eventfd` returns a fresh file descriptor or -1 on error.
@@ -35,6 +38,57 @@ impl WakeFd {
 
     pub(crate) fn as_raw_fd(&self) -> libc::c_int {
         self.0.as_raw_fd()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct WakeFd {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl WakeFd {
+    pub(crate) fn new() -> io::Result<Self> {
+        let mut ends = [0 as libc::c_int; 2];
+        // SAFETY: creating a fresh OS pipe and wrapping both descriptors in `OwnedFd`.
+        unsafe {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in ends {
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+                let fl = libc::fcntl(fd, libc::F_GETFL);
+                if fl >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+            Ok(Self { read: OwnedFd::from_raw_fd(ends[0]), write: OwnedFd::from_raw_fd(ends[1]) })
+        }
+    }
+
+    pub(crate) fn wake(&self) {
+        let one: u8 = 1;
+        // SAFETY: `self.write` is an open non-blocking pipe write end.
+        let _ = unsafe { libc::write(self.write.as_raw_fd(), (&raw const one).cast(), 1) };
+    }
+
+    pub(crate) fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read` is an open non-blocking pipe read end.
+            let n = unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn as_raw_fd(&self) -> libc::c_int {
+        self.read.as_raw_fd()
     }
 }
 
@@ -122,6 +176,7 @@ impl Abort {
     }
 
     /// An `eventfd` that becomes readable as soon as this signal aborts (or immediately if already aborted).
+    #[cfg(target_os = "linux")]
     pub(crate) fn wake_fd(&self) -> io::Result<(Arc<WakeFd>, AbortGuard)> {
         let wake = Arc::new(WakeFd::new()?);
         let trigger = wake.clone();

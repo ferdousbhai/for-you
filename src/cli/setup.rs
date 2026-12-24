@@ -20,6 +20,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+const START_DAEMON_CMD: &str = "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist";
+#[cfg(not(target_os = "macos"))]
+const START_DAEMON_CMD: &str = "systemctl --user enable --now for-youd.service";
+
 const SETUP_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 const SETUP_SMOKE_TIMEOUT: Duration = Duration::from_secs(30);
 const CONFIG_RELOAD_WAIT: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_millis(2_500) };
@@ -167,7 +172,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
 
     let mut next_steps: Vec<String> = Vec::new();
     if !daemon_reachable {
-        next_steps.push("Start for-youd: systemctl --user enable --now for-youd.service".to_string());
+        next_steps.push(format!("Start for-youd: {START_DAEMON_CMD}"));
     }
     if !ghost_import_keys.is_empty() {
         next_steps.push("Import existing Ghost watchers/sources: for-you setup --import-ghost".to_string());
@@ -283,7 +288,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
 fn format_status_human(body: &Value, apps: &[AppStatus], show_non_tty_hint: bool) -> String {
     let mut lines = Vec::new();
     let daemon_ok = body["daemon"]["reachable"] == Value::Bool(true);
-    lines.push(format!("Daemon          {}", if daemon_ok { "running" } else { "not reachable (systemctl --user enable --now for-youd.service)" }));
+    lines.push(format!("Daemon          {}", if daemon_ok { "running".to_string() } else { format!("not reachable ({START_DAEMON_CMD})") }));
     let dm = &body["decision"]["active"];
     let dm_line = if let Some(obj) = dm.as_object() {
         let name = obj.get("name").and_then(Value::as_str).or_else(|| obj.get("chosen").and_then(Value::as_str)).unwrap_or("active");
@@ -1277,7 +1282,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         } else if let Some(err) = &for_you_error {
             lines.push(format!("  For you refresh note: {err}"));
         } else {
-            lines.push("  Start for-youd to populate For you: systemctl --user enable --now for-youd.service".to_string());
+            lines.push(format!("  Start for-youd to populate For you: {START_DAEMON_CMD}"));
         }
         let local_present = probe_omarchy_decision(ctx.runtime.env, ctx.runtime.home).recipe.is_some();
         if local_present {

@@ -103,7 +103,7 @@ impl Item {
             line: text("line")?,
             app: text("app"),
             open_id: text("openId"),
-            url: text("url").filter(|u| crate::for_you::valid_https_url(u)),
+            url: text("url").filter(|u| crate::for_you::valid_open_url(u)),
             folder: text("folder"),
             end_at: value["endAt"].as_i64(),
         })
@@ -178,7 +178,13 @@ fn field<'a>(line: &'a Value, names: &[&str]) -> Option<&'a Value> {
 }
 
 fn line_at_ms(line: &Value) -> Option<i64> {
-    field(line, &["at", "last_at"]).and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?))).filter(|at| *at > 0)
+    field(line, &["at", "last_at", "created_at", "date"])
+        .and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?)))
+        .filter(|at| *at > 0)
+}
+
+fn is_from_me(line: &Value) -> bool {
+    field(line, &["from_me", "is_from_me"]) == Some(&json!(true))
 }
 
 fn line_id(line: &Value) -> Option<String> {
@@ -213,9 +219,11 @@ fn remove_waiting(state: &mut State, source: &str, id: &str) -> bool {
 fn remove_waiting_for_chat(state: &mut State, source: &str, line: &Value, up_to_at: Option<i64>) -> bool {
     let account = field(line, &["account"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let thread = field(line, &["thread"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let chat = field(line, &["chat"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat = field(line, &["chat", "chat_name", "display_name"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat_identifier = field(line, &["chat_identifier", "identifier"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let messages_url = chat_identifier.map(|id| format!("messages://open?chat={}", crate::for_you::percent_encode_uri_component(id)));
     let id_thread = line_id(line).and_then(|raw| raw.contains('/').then(|| raw.split('#').next().unwrap_or(&raw).to_string()));
-    if thread.is_none() && chat.is_none() && id_thread.is_none() {
+    if thread.is_none() && chat.is_none() && id_thread.is_none() && messages_url.is_none() {
         return false;
     }
     let full_thread = match (account, thread) {
@@ -234,7 +242,10 @@ fn remove_waiting_for_chat(state: &mut State, source: &str, line: &Value, up_to_
         });
         let match_thread = thread
             .is_some_and(|t| w.open_id.as_deref().is_some_and(|oid| oid == t || oid.ends_with(&format!("/{t}")) || oid.contains(&format!("/{t}#"))));
-        let match_chat = chat.is_some_and(|c| w.from == c) || suffix.as_deref().is_some_and(|s| w.from.ends_with(s));
+        let match_chat = chat.is_some_and(|c| w.from == c)
+            || suffix.as_deref().is_some_and(|s| w.from.ends_with(s))
+            || chat_identifier.is_some_and(|ci| w.from == ci)
+            || messages_url.as_deref().is_some_and(|u| w.url.as_deref() == Some(u));
         !(match_full || match_thread || match_chat)
     });
     state.waiting.len() != before
@@ -294,7 +305,7 @@ fn resolve_outbound_media(line: &Value) -> Option<PathBuf> {
 
 fn extract_outbound_activity(source: &str, line: &Value, at: i64) -> Option<OutboundActivity> {
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let chat = words(&["chat"]).map(|c| one_line(c, MAX_FROM)).unwrap_or_default();
+    let chat = words(&["chat", "chat_name", "display_name", "chat_identifier", "identifier"]).map(|c| one_line(c, MAX_FROM)).unwrap_or_default();
     let text = words(&["text", "subject", "caption", "snippet"]).map(|t| one_line(t, MAX_OUTBOUND_TEXT)).unwrap_or_default();
     let media_path = resolve_outbound_media(line);
     if text.is_empty() && media_path.is_none() {
@@ -310,18 +321,18 @@ fn extract_outbound_activity(source: &str, line: &Value, at: i64) -> Option<Outb
 fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: Option<&str>) -> Option<Item> {
     if !line.is_object()
         || line.get("event").is_some_and(|event| event == "error")
-        || field(line, &["from_me"]) == Some(&json!(true))
+        || is_from_me(line)
         || line.get("kind").and_then(Value::as_str) == Some("system")
     {
         return None;
     }
-    let end_at = field(line, &["end", "ends_at"]).and_then(crate::sources_poll::event_end_ms);
+    let end_at = field(line, &["end", "ends_at", "endDate"]).and_then(crate::sources_poll::event_end_ms);
     if end_at.is_some_and(|end| end < now_ms) {
         return None;
     }
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
     // A sender is a name, or an object with one (mail's `{ name, address }`).
-    let from = match field(line, &["from", "creator"]) {
+    let from = match field(line, &["from", "sender", "creator", "chat_identifier", "identifier"]) {
         Some(Value::String(name)) => name.trim().to_string(),
         Some(sender) => ["name", "address", "email", "email_address"]
             .iter()
@@ -331,7 +342,7 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
         None => String::new(),
     };
     // A chat's name says more than its sender alone where the two differ.
-    let from = match words(&["chat"]) {
+    let from = match words(&["chat", "chat_name", "display_name"]) {
         Some(chat) if !from.is_empty() && chat != from => format!("{from} ({chat})"),
         Some(chat) if from.is_empty() => chat.to_string(),
         _ => from,
@@ -342,8 +353,10 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     let id = raw_id.clone().unwrap_or_else(crate::random::uuid);
     let at = line_at_ms(line).unwrap_or(now_ms);
     let open_id = app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)));
+    let url = crate::for_you::extract_native_open_url(line)
+        .or_else(|| app.and_then(|a| crate::for_you::derive_native_open_url(a, subcommand, raw_id.as_deref(), line)))
+        .or_else(|| crate::for_you::extract_open_url(line));
     let app = open_id.as_ref().and(app).map(str::to_string);
-    let url = crate::for_you::extract_https_url(line);
     let folder = words(&["folder"]).map(|f| f.to_ascii_lowercase());
     Some(Item {
         source: source.to_string(),
@@ -467,7 +480,7 @@ impl Inbox {
         // An outbound message sent by the owner (from phone, Ghost, or any other agent) clears
         // earlier waiting incoming messages in that same chat thread and surfaces outbound evidence
         // for cross-source completion detection (e.g. a transfer screenshot satisfying an open bill).
-        if field(&line, &["from_me"]) == Some(&json!(true)) {
+        if is_from_me(&line) {
             let kind = line.get("kind").and_then(Value::as_str);
             if matches!(kind, Some("react" | "delete" | "edit" | "gone" | "system")) {
                 return TakeOutcome::default();
@@ -1318,7 +1331,26 @@ mod tests {
         let alive = |source: &str| {
             let pid = std::fs::read_to_string(scratch.0.join(source)).unwrap_or_default();
             let pid = pid.lines().last().unwrap_or_default().trim().to_string();
-            !pid.is_empty() && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+            if pid.is_empty() {
+                return false;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.contains(") Z "))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                std::process::Command::new("ps")
+                    .args(["-o", "state=", "-p", &pid])
+                    .output()
+                    .ok()
+                    .filter(|out| out.status.success())
+                    .and_then(|out| String::from_utf8(out.stdout).ok())
+                    .is_some_and(|state| {
+                        let trimmed = state.trim();
+                        !trimmed.is_empty() && !trimmed.starts_with('Z')
+                    })
+            }
         };
         // Nothing named, nothing watched.
         write(json!({}));
@@ -1793,5 +1825,48 @@ mod tests {
             .to_string();
             assert!(inbox.take_in_from("whatsapp", &line, Some("wacli"), Some("watch")).outbound.is_none(), "accepted {bad_media}");
         }
+    }
+
+    #[test]
+    fn imsg_watch_ingests_inbound_with_messages_url_and_clears_on_outbound_is_from_me() {
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0));
+        let inbound = json!({
+            "id": 901,
+            "chat_id": 42,
+            "chat_identifier": "+14155551212",
+            "sender": "Alice",
+            "text": "Can you pick up coffee?",
+            "is_from_me": false,
+            "created_at": "2026-12-24T08:15:00Z"
+        })
+        .to_string();
+        let res = inbox.take_in_from("imessage", &inbound, Some("imsg"), Some("watch"));
+        assert!(res.inbox_changed);
+        let (waiting, _) = inbox.waiting();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].from, "Alice");
+        assert_eq!(waiting[0].line, "Can you pick up coffee?");
+        assert_eq!(waiting[0].url.as_deref(), Some("messages://open?chat=%2B14155551212"));
+
+        // Reloading from disk preserves the native `messages://` deep link.
+        let reloaded = Inbox::open(path(&scratch.0));
+        assert_eq!(reloaded.waiting().0[0].url.as_deref(), Some("messages://open?chat=%2B14155551212"));
+
+        // An outbound reply from Mac/iPhone (`is_from_me: true`) clears the waiting inbound chat and surfaces outbound evidence.
+        let outbound = json!({
+            "id": 902,
+            "chat_id": 42,
+            "chat_identifier": "+14155551212",
+            "text": "Picked it up!",
+            "is_from_me": true,
+            "created_at": "2026-12-24T08:16:00Z"
+        })
+        .to_string();
+        let out = reloaded.take_in_from("imessage", &outbound, Some("imsg"), Some("watch"));
+        assert!(out.inbox_changed);
+        assert!(reloaded.waiting().0.is_empty(), "outbound is_from_me reply must clear waiting inbound iMessage");
+        let evidence = out.outbound.expect("outbound activity captured");
+        assert_eq!((evidence.source.as_str(), evidence.chat.as_str(), evidence.text.as_str()), ("imessage", "+14155551212", "Picked it up!"));
     }
 }

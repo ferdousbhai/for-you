@@ -51,7 +51,7 @@ impl OpenTarget {
             }
             "url" => {
                 let url = value.get("url")?.as_str()?;
-                valid_https_url(url).then(|| Self::Url(url.to_string()))
+                valid_open_url(url).then(|| Self::Url(url.to_string()))
             }
             "file" => {
                 let path = value.get("path")?.as_str()?;
@@ -67,6 +67,9 @@ pub fn valid_open_arg(arg: &str) -> bool {
     !arg.trim().is_empty() && arg.len() <= 1_000 && !arg.trim_start().starts_with('-') && arg.chars().all(|c| !c.is_control())
 }
 
+/// Allowlisted native Apple deep-link URI schemes opened via `/usr/bin/open` on macOS.
+pub const NATIVE_OPEN_SCHEMES: [&str; 5] = ["message://", "messages://", "x-apple-reminderkit://", "ical://", "mobilenotes://"];
+
 /// Strict `https://` browser URL without whitespace or control characters.
 pub fn valid_https_url(raw: &str) -> bool {
     let Some(rest) = raw.strip_prefix("https://") else { return false };
@@ -74,13 +77,41 @@ pub fn valid_https_url(raw: &str) -> bool {
     !host.is_empty() && raw.len() <= 2_000 && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// Extract a validated `https://` URL from a JSON object (checking preferred browser-link keys first, then `url`,
-/// at the top level or one nested object down).
-pub(crate) fn extract_https_url(value: &Value) -> Option<String> {
-    let pick_keys = |obj: &Value, keys: &[&str]| -> Option<String> {
-        keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|u| valid_https_url(u)).map(str::to_string))
+/// Validated native Apple deep-link URL (`message://`, `messages://`, `x-apple-reminderkit://`,
+/// `ical://`, `mobilenotes://`) with a non-empty payload and no whitespace or control characters.
+pub fn valid_native_open_url(raw: &str) -> bool {
+    let Some(rest) = NATIVE_OPEN_SCHEMES.iter().find_map(|scheme| raw.strip_prefix(scheme)) else {
+        return false;
     };
-    const PREFERRED: [&str; 5] = ["html_url", "viewUrl", "htmlLink", "app_url", "web_url"];
+    !rest.is_empty() && raw.len() <= 2_000 && !raw.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// Strict `https://` browser URL or allowlisted native Apple deep-link URL.
+pub fn valid_open_url(raw: &str) -> bool {
+    valid_https_url(raw) || valid_native_open_url(raw)
+}
+
+/// RFC 3986 percent-encoding for URI path segments and query values.
+pub(crate) fn percent_encode_uri_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn extract_url_matching(value: &Value, valid: fn(&str) -> bool) -> Option<String> {
+    let pick_keys = |obj: &Value, keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|u| valid(u)).map(str::to_string))
+    };
+    const PREFERRED: [&str; 9] = ["open_url", "openUrl", "deep_link", "deepLink", "html_url", "viewUrl", "htmlLink", "app_url", "web_url"];
     if let Some(url) = pick_keys(value, &PREFERRED) {
         return Some(url);
     }
@@ -112,6 +143,56 @@ pub(crate) fn extract_https_url(value: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Extract a validated native Apple deep-link URL (`message://`, `messages://`,
+/// `x-apple-reminderkit://`, `ical://`, `mobilenotes://`) from a JSON object.
+pub(crate) fn extract_native_open_url(value: &Value) -> Option<String> {
+    extract_url_matching(value, valid_native_open_url)
+}
+
+/// Extract a validated `https://` or native Apple deep-link URL from a JSON object
+/// (checking preferred link keys first, then `url`, at the top level or one nested object down).
+pub(crate) fn extract_open_url(value: &Value) -> Option<String> {
+    extract_url_matching(value, valid_open_url)
+}
+
+/// Derive a native Apple deep-link URL for macOS CLI adapters (`imsg`, `ghost-apple mail`,
+/// `ghost-apple calendar`, `remindctl`) when the payload does not already specify one.
+pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id: Option<&str>, object: &Value) -> Option<String> {
+    let field_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| match object.get(*k) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        })
+    };
+    let url = match (app, subcommand) {
+        ("imsg", _) => {
+            let chat = field_str(&["chat_identifier", "identifier", "sender", "chat_id"])
+                .or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+            format!("messages://open?chat={}", percent_encode_uri_component(&chat))
+        }
+        ("ghost-apple", Some("mail")) => {
+            let msg_id = field_str(&["message_id", "messageId"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+            let bare = msg_id.trim().trim_start_matches('<').trim_end_matches('>').trim();
+            if bare.is_empty() {
+                return None;
+            }
+            format!("message://{}", percent_encode_uri_component(&format!("<{bare}>")))
+        }
+        ("ghost-apple", Some("calendar")) => {
+            let ev_id =
+                field_str(&["eventIdentifier", "event_id", "id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+            format!("ical://ekevent/{}", percent_encode_uri_component(&ev_id))
+        }
+        ("remindctl", _) => {
+            let rem_id = field_str(&["id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+            format!("x-apple-reminderkit://REMCDReminder/{}", percent_encode_uri_component(&rem_id))
+        }
+        _ => return None,
+    };
+    valid_open_url(&url).then_some(url)
 }
 
 /// Derive the native `<app> open <id>` argument for apps in `OPEN_APPS`, following each CLI's documented id format
@@ -545,7 +626,7 @@ impl PostedItem {
         self.source = clean_line(&self.source, MAX_SOURCE);
         self.from = clean_line(&self.from, MAX_FROM);
         self.snippet = clean_line(&self.snippet, MAX_SNIPPET);
-        self.url = self.url.filter(|u| valid_https_url(u));
+        self.url = self.url.filter(|u| valid_open_url(u));
         Some(self)
     }
 }
@@ -571,7 +652,7 @@ impl OpenTargetDisk {
     fn into_validated(self) -> Option<OpenTarget> {
         match self {
             Self::App { app, id } => (OPEN_APPS.contains(&app.as_str()) && valid_open_arg(&id)).then_some(OpenTarget::App { app, id }),
-            Self::Url { url } => valid_https_url(&url).then_some(OpenTarget::Url(url)),
+            Self::Url { url } => valid_open_url(&url).then_some(OpenTarget::Url(url)),
             Self::File { path } => valid_open_arg(&path).then_some(OpenTarget::File(path)),
         }
     }
@@ -1498,13 +1579,14 @@ fn inbox_open_target(item: &InboxItem) -> Option<OpenTarget> {
         (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
             Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
         }
-        _ => item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
+        _ => item.url.as_ref().filter(|u| valid_open_url(u)).cloned().map(OpenTarget::Url),
     }
 }
 
 fn is_reminder_source(source: &str, open: Option<&OpenTarget>) -> bool {
-    matches!(source, "reminders" | "icloud-reminders")
+    matches!(source, "reminders" | "icloud-reminders" | "apple-reminders")
         || matches!(open, Some(OpenTarget::App { app, id }) if app == "icloud" && id.starts_with("reminders:"))
+        || matches!(open, Some(OpenTarget::Url(u)) if u.starts_with("x-apple-reminderkit://"))
 }
 
 fn strip_reminder_due_suffix(title_lower: &str) -> &str {
@@ -1583,7 +1665,7 @@ fn collect_candidates_cached(
                 due: None,
                 at: item.at,
                 fingerprint: fp,
-                open: item.url.as_ref().filter(|u| valid_https_url(u)).cloned().map(OpenTarget::Url),
+                open: item.url.as_ref().filter(|u| valid_open_url(u)).cloned().map(OpenTarget::Url),
             });
         }
     }
@@ -3420,7 +3502,7 @@ impl ForYou {
         item.title = clean_line(&item.title, MAX_TITLE);
         item.from = clean_line(&item.from, MAX_FROM);
         item.snippet = clean_line(&item.snippet, MAX_SNIPPET);
-        item.url = item.url.filter(|u| valid_https_url(u));
+        item.url = item.url.filter(|u| valid_open_url(u));
         let mut state = self.state.lock().unwrap();
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
@@ -7671,5 +7753,190 @@ mod tests {
         let winner = collapsed.iter().find(|i| i.id == "source:gmail:g_1").expect("polled gmail invite should win");
         assert_eq!(members.get(&winner.id), Some(&vec!["inbox:mail:t_1".to_string()]));
         assert!(collapsed.iter().any(|i| i.id == "source:gmail:g_2"), "different date must remain separate");
+    }
+
+    #[test]
+    fn macos_adapters_support_reversible_done_snooze_dismiss_archive_trash_undo_and_native_urls() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Strict allowlist for native Apple deep-link schemes + https://; reject dangerous or empty schemes.
+        for ok in [
+            "https://github.com/ferdousbhai/for-you",
+            "message://%3Cinvoice-42%40acme.example%3E",
+            "messages://open?chat=%2B14155551212",
+            "x-apple-reminderkit://REMCDReminder/REM-UUID-101",
+            "ical://ekevent/EVT-202",
+            "mobilenotes://showNote?identifier=NOTE-303",
+        ] {
+            assert!(valid_open_url(ok), "expected valid_open_url to accept {ok}");
+            let target = OpenTarget::Url(ok.to_string());
+            assert_eq!(OpenTarget::from_json(&target.to_json()), Some(target));
+        }
+        for bad in [
+            "http://example.com",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "shortcuts://run-shortcut?name=evil",
+            "message://",
+            "messages://open?chat=has space",
+            "ical://ekevent/bad\nid",
+        ] {
+            assert!(!valid_open_url(bad), "expected valid_open_url to reject {bad}");
+        }
+
+        // 2. Reversible actions (`archive`, `trash`, `undo`, `done`, `snooze`, `dismiss`) via scratch stub CLIs.
+        let scratch = Scratch::new();
+        let bin = scratch.0.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log_file = scratch.0.join("actions.log");
+        for cli in ["ghost-apple", "remindctl"] {
+            let stub = bin.join(cli);
+            std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s %s\\n' '{cli}' \"$*\" >> '{}'\n", log_file.display())).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = Env::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()))]);
+
+        let cfg_path = scratch.0.join("config.json");
+        let mut raw_sources = serde_json::Map::new();
+        for app_id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+            for (k, mut v) in crate::setup::default_sources_for(app_id) {
+                if let Some(obj) = v.as_object_mut()
+                    && obj.contains_key("dryRun")
+                {
+                    obj.insert("dryRun".into(), json!(false));
+                }
+                raw_sources.insert(k, v);
+            }
+        }
+        std::fs::write(&cfg_path, json!({ "sources": raw_sources }).to_string()).unwrap();
+        let sources = crate::config::read_sources(&cfg_path).unwrap();
+
+        let store = ForYou::open(path(&scratch.0));
+        let now = clock::now_ms();
+        store.replace_source(
+            "apple-mail",
+            vec![
+                Candidate {
+                    id: "source:apple-mail:101".into(),
+                    kind: "source".into(),
+                    source: "apple-mail".into(),
+                    title: "Invoice 101".into(),
+                    from: "Billing <billing@acme.example>".into(),
+                    from_address: Some("billing@acme.example".into()),
+                    raw_id: Some("101".into()),
+                    snippet: "Due Friday".into(),
+                    due: None,
+                    at: now,
+                    fingerprint: "fp-mail-101".into(),
+                    open: Some(OpenTarget::Url("message://%3Cinvoice-101%40acme.example%3E".into())),
+                },
+                Candidate {
+                    id: "source:apple-mail:102".into(),
+                    kind: "source".into(),
+                    source: "apple-mail".into(),
+                    title: "Promo 102".into(),
+                    from: "Promo <promo@spam.example>".into(),
+                    from_address: Some("promo@spam.example".into()),
+                    raw_id: Some("102".into()),
+                    snippet: "50% off".into(),
+                    due: None,
+                    at: now,
+                    fingerprint: "fp-mail-102".into(),
+                    open: Some(OpenTarget::Url("message://%3Cpromo-102%40spam.example%3E".into())),
+                },
+            ],
+        );
+        store.replace_source(
+            "apple-reminders",
+            vec![Candidate {
+                id: "source:apple-reminders:REM-101".into(),
+                kind: "source".into(),
+                source: "apple-reminders".into(),
+                title: "Renew passport".into(),
+                from: "Personal".into(),
+                from_address: None,
+                raw_id: Some("REM-101".into()),
+                snippet: "Bring photos".into(),
+                due: Some("2026-12-25".into()),
+                at: now,
+                fingerprint: "fp-rem-101".into(),
+                open: Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-101".into())),
+            }],
+        );
+        store.replace_source(
+            "imessage",
+            vec![Candidate {
+                id: "source:imessage:42".into(),
+                kind: "source".into(),
+                source: "imessage".into(),
+                title: "Alice".into(),
+                from: "+14155551212".into(),
+                from_address: None,
+                raw_id: Some("42".into()),
+                snippet: "Dinner at 7?".into(),
+                due: None,
+                at: now,
+                fingerprint: "fp-imsg-42".into(),
+                open: Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())),
+            }],
+        );
+        store.replace_source(
+            "apple-calendar",
+            vec![Candidate {
+                id: "source:apple-calendar:EVT-202".into(),
+                kind: "source".into(),
+                source: "apple-calendar".into(),
+                title: "Design review".into(),
+                from: "Work".into(),
+                from_address: None,
+                raw_id: Some("EVT-202".into()),
+                snippet: "Studio B".into(),
+                due: Some("2026-12-24".into()),
+                at: now,
+                fingerprint: "fp-cal-202".into(),
+                open: Some(OpenTarget::Url("ical://ekevent/EVT-202".into())),
+            }],
+        );
+
+        let abort = Abort::new();
+        // Apple Mail archive + undo, and trash + undo.
+        let mail_arch = store.act("source:apple-mail:101", "archive", &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(mail_arch.can_undo);
+        let mail_arch_undone = store.undo(&mail_arch.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(mail_arch_undone.undone);
+
+        let mail_trash = store.act("source:apple-mail:102", "trash", &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(mail_trash.can_undo);
+        let mail_trash_undone = store.undo(&mail_trash.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(mail_trash_undone.undone);
+
+        // Apple Reminders complete (`archive`) + undo (`edit --incomplete`).
+        let rem_comp = store.act("source:apple-reminders:REM-101", "archive", &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(rem_comp.can_undo);
+        let rem_undone = store.undo(&rem_comp.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
+        assert!(rem_undone.undone);
+
+        // iMessage & Apple Calendar reversible done/undo, snooze/unsnooze, and dismiss/undismiss.
+        let imsg_done = store.complete("source:imessage:42", &scratch.docs()).unwrap();
+        assert!(imsg_done.can_undo);
+        assert!(store.undo(&imsg_done.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap().undone);
+        assert!(store.snooze("source:imessage:42", Some(now + 3_600_000)));
+        assert!(store.snooze("source:imessage:42", None));
+        assert!(store.dismiss("source:apple-calendar:EVT-202", false));
+        assert!(store.dismiss("source:apple-calendar:EVT-202", true));
+
+        let logged = std::fs::read_to_string(&log_file).unwrap();
+        let cmds: Vec<&str> = logged.lines().collect();
+        assert_eq!(
+            cmds,
+            vec![
+                "ghost-apple mail archive 101",
+                "ghost-apple mail unarchive 101",
+                "ghost-apple mail trash 102",
+                "ghost-apple mail untrash 102",
+                "remindctl complete REM-101",
+                "remindctl edit REM-101 --incomplete",
+            ]
+        );
     }
 }

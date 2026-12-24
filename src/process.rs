@@ -6,7 +6,9 @@
 use crate::abort::{Abort, WakeFd};
 use crate::env::Env;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::FromRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{ChildStderr, ChildStdout, Command, Stdio};
@@ -85,10 +87,18 @@ fn leader_exited_no_reap(pid: u32) -> bool {
     // SAFETY: zeroed `siginfo_t` passed to POSIX `waitid` on a child we spawned.
     unsafe {
         let mut info: libc::siginfo_t = std::mem::zeroed();
-        libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) == 0 && info.si_pid() == pid as i32
+        if libc::waitid(libc::P_PID, pid, &raw mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) != 0 {
+            return false;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let exited_pid = info.si_pid;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let exited_pid = info.si_pid();
+        exited_pid == pid as i32
     }
 }
 
+#[cfg(target_os = "linux")]
 fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     if pid <= 1 || pid > i32::MAX as u32 {
         return None;
@@ -100,6 +110,11 @@ fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     }
     // SAFETY: `raw` is a valid owned file descriptor just returned by `pidfd_open`.
     Some(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_pidfd(_pid: u32) -> Option<OwnedFd> {
+    None
 }
 
 fn set_nonblocking(fd: libc::c_int) {
@@ -709,8 +724,24 @@ mod tests {
 
     /// A zombie has exited and holds nothing: only a process that can still run is alive.
     fn alive(pid: i32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .is_ok_and(|stat| stat.rfind(')').and_then(|end| stat[end + 1..].split_whitespace().next()).is_some_and(|state| state != "Z"))
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|stat| stat.rfind(')').and_then(|end| stat[end + 1..].split_whitespace().next()).is_some_and(|state| state != "Z"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Command::new("ps")
+                .args(["-o", "state=", "-p", &pid.to_string()])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .is_some_and(|state| {
+                    let trimmed = state.trim();
+                    !trimmed.is_empty() && !trimmed.starts_with('Z')
+                })
+        }
     }
 
     /// Poll for what has no signal to wait on: another process's files and exit.
@@ -731,12 +762,18 @@ mod tests {
         let (gate, pid_file, outcome) = (scratch.path("write-late"), scratch.path("descendant.pid"), scratch.path("outcome"));
         // A detached descendant keeps the command's stdout and writes to it once
         // the gate opens, until a write fails: the reader letting go of the pipe.
+        // Use `/bin/echo` (not bash's builtin `echo`) so bash 3.2 on macOS never leaves
+        // unflushed `"late\n"` in its stdio buffer after EPIPE to spill into the redirected outcome file.
         let descendant = format!(
             "trap '' PIPE; while [ ! -e '{gate}' ]; do sleep 0.01; done; deadline=$((SECONDS + 5)); \
-             while echo late 2>/dev/null; do if [ \"$SECONDS\" -ge \"$deadline\" ]; then echo open > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'; exit; fi; sleep 0.02; done; \
+             while /bin/echo late 2>/dev/null; do if [ \"$SECONDS\" -ge \"$deadline\" ]; then echo open > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'; exit; fi; sleep 0.02; done; \
              echo closed > '{outcome}.tmp'; mv '{outcome}.tmp' '{outcome}'"
         );
-        let script = format!("setsid bash -c \"$DESCENDANT\" < /dev/null & echo $! > '{pid_file}.tmp'; mv '{pid_file}.tmp' '{pid_file}'; echo early");
+        #[cfg(target_os = "linux")]
+        let detach = r#"setsid bash -c "$DESCENDANT""#;
+        #[cfg(not(target_os = "linux"))]
+        let detach = r#"perl -MPOSIX -e 'POSIX::setsid(); exec("bash", "-c", $ENV{DESCENDANT})'"#;
+        let script = format!("{detach} < /dev/null & echo $! > '{pid_file}.tmp'; mv '{pid_file}.tmp' '{pid_file}'; echo early");
         let mut env = env();
         env.insert("DESCENDANT".into(), descendant);
         let mut output = String::new();

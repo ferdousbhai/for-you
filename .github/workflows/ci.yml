@@ -30,3 +30,26 @@ jobs:
         run: cargo build --release --locked
       - name: Validate install script
         run: bash -n install.sh
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Dependency budget
+        run: |
+          bash -n bin/check-deps
+          bin/check-deps
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Validate LaunchAgent plist
+        run: plutil -lint contrib/launchd/com.ferdousbhai.for-youd.plist

@@ -31,8 +31,18 @@ const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that stops mid-request, or stops reading a response, is dropped after this.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+#[cfg(target_os = "linux")]
+const POLL_RDHUP: libc::c_short = libc::POLLRDHUP;
+#[cfg(not(target_os = "linux"))]
+const POLL_RDHUP: libc::c_short = 0;
+
 /// Enable OS TCP keepalive probes when read timeouts are disabled so dead peers are still detected.
 fn enable_tcp_keepalive(socket: &TcpStream) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    const TCP_KEEPIDLE_OPT: libc::c_int = libc::TCP_KEEPIDLE;
+
     let fd = socket.as_raw_fd();
     let one: libc::c_int = 1;
     let idle: libc::c_int = 30;
@@ -42,7 +52,7 @@ fn enable_tcp_keepalive(socket: &TcpStream) {
     // SAFETY: `fd` is a valid open socket owned by `socket` and each optval points to a `c_int`.
     unsafe {
         let _ = libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, (&raw const one).cast(), len);
-        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, (&raw const idle).cast(), len);
+        let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, TCP_KEEPIDLE_OPT, (&raw const idle).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, (&raw const interval).cast(), len);
         let _ = libc::setsockopt(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, (&raw const count).cast(), len);
     }
@@ -586,7 +596,7 @@ impl Responder {
         let done = self.done.clone();
         std::thread::Builder::new().spawn(move || {
             let mut pfds = [
-                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN | POLL_RDHUP, revents: 0 },
                 libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
             while !done.load(Ordering::Acquire) {
@@ -604,7 +614,7 @@ impl Responder {
                 if pfds[1].revents != 0 || done.load(Ordering::Acquire) {
                     break;
                 }
-                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+                if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | POLL_RDHUP) != 0 {
                     signal.abort();
                     break;
                 }
@@ -695,7 +705,7 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
     let fd = reader.get_ref().socket().as_raw_fd();
     let deadline = Instant::now() + idle_timeout;
     let mut pfds = [
-        libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 },
+        libc::pollfd { fd, events: libc::POLLIN | POLL_RDHUP, revents: 0 },
         libc::pollfd { fd: stop_wake.as_raw_fd(), events: libc::POLLIN, revents: 0 },
     ];
     loop {
@@ -722,7 +732,7 @@ fn wait_next_request(reader: &BufReader<Connection>, stop_wake: &WakeFd, stopped
         if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             return false;
         }
-        if pfds[0].revents & (libc::POLLIN | libc::POLLRDHUP) != 0 {
+        if pfds[0].revents & (libc::POLLIN | POLL_RDHUP) != 0 {
             let mut byte = [0u8; 1];
             // SAFETY: peeking one byte without consuming it to distinguish a new request from clean EOF.
             let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
@@ -900,7 +910,7 @@ impl ClientResponse {
     }
 
     /// Change how long a read of the body may wait; None waits for ever.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.body.reader.get_ref().set_read_timeout(timeout)
     }
@@ -1036,13 +1046,13 @@ fn pooled_conn_alive(reader: &BufReader<Connection>) -> bool {
         return false;
     }
     let fd = reader.get_ref().socket().as_raw_fd();
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | libc::POLLRDHUP, revents: 0 };
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN | POLL_RDHUP, revents: 0 };
     // SAFETY: `fd` is owned by `reader` for the duration of this non-blocking check.
     let ready = unsafe { libc::poll(&raw mut pfd, 1, 0) };
     if ready == 0 {
         return true;
     }
-    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | libc::POLLRDHUP) != 0 {
+    if ready < 0 || pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL | POLL_RDHUP) != 0 {
         return false;
     }
     if pfd.revents & libc::POLLIN != 0 {
@@ -1503,7 +1513,8 @@ mod tests {
     /// one test and trusted nowhere else: `/events` streams one event and stays open until `release` is aborted,
     /// anything else answers JSON saying what `host` it was asked as. Returns its address and that certificate.
     ///
-    /// Tests alone link system `libssl` (guaranteed alongside `libcurl`); shipped binaries never link it.
+    /// Tests alone link system `libssl` (guaranteed alongside `libcurl` on Linux); shipped binaries never link it.
+    #[cfg(target_os = "linux")]
     fn tls_server(release: Abort) -> (SocketAddr, String) {
         use std::ffi::{CString, c_char, c_int, c_uchar, c_uint, c_void};
         use std::os::unix::io::AsRawFd;
@@ -1713,6 +1724,7 @@ mod tests {
 
     // The path to a ghost on another machine, with a certificate only this test trusts: verified against the
     // trust store and the name, a JSON round-trip, and a stream that an abort ends mid-read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn tls_verifies_the_certificate_and_its_name_and_carries_json_and_an_aborted_stream() {
         let release = Abort::new();

@@ -28,7 +28,7 @@ pub const GWSCLI_OAUTH_URL: &str = "https://console.cloud.google.com/auth/overvi
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How an optional companion app is installed on Omarchy.
+/// How an optional companion app is installed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallKind {
     /// `messages/install.sh | sudo bash -s -- <pkg...>`
@@ -41,11 +41,13 @@ pub enum InstallKind {
     OmarchyPkg(&'static str),
     /// Google Workspace CLI installer + telemetry off + skill install (no sudo).
     Gwscli,
+    /// macOS Homebrew formula (`brew install <formula>`, no sudo).
+    Homebrew(&'static str),
 }
 
 impl InstallKind {
     pub fn needs_sudo(self) -> bool {
-        !matches!(self, Self::Gwscli)
+        !matches!(self, Self::Gwscli | Self::Homebrew(_))
     }
 }
 
@@ -64,6 +66,7 @@ pub struct AppSpec {
     pub oauth_url: Option<&'static str>,
     pub event_names: &'static [&'static str],
     pub source_names: &'static [&'static str],
+    pub macos_only: bool,
 }
 
 pub const APPS: &[AppSpec] = &[
@@ -80,6 +83,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["whatsapp"],
         source_names: &[],
+        macos_only: false,
     },
     AppSpec {
         id: "telegram",
@@ -94,6 +98,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["telegram"],
         source_names: &[],
+        macos_only: false,
     },
     AppSpec {
         id: "signal",
@@ -108,6 +113,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["signal"],
         source_names: &[],
+        macos_only: false,
     },
     AppSpec {
         id: "icloud",
@@ -122,6 +128,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["icloud-mail", "icloud-calendar", "icloud-reminders"],
         source_names: &["icloud-mail", "icloud-cal"],
+        macos_only: false,
     },
     AppSpec {
         id: "gmail",
@@ -136,6 +143,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: Some(GWSCLI_OAUTH_URL),
         event_names: &[],
         source_names: &["gmail", "gcal"],
+        macos_only: false,
     },
     AppSpec {
         id: "hey",
@@ -150,6 +158,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["hey"],
         source_names: &["hey"],
+        macos_only: false,
     },
     AppSpec {
         id: "cloudmail",
@@ -164,6 +173,7 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &["cloudmail"],
         source_names: &["cloudmail"],
+        macos_only: false,
     },
     AppSpec {
         id: "github",
@@ -178,6 +188,67 @@ pub const APPS: &[AppSpec] = &[
         oauth_url: None,
         event_names: &[],
         source_names: &["github", "github-prs"],
+        macos_only: false,
+    },
+    AppSpec {
+        id: "imessage",
+        group: "chats",
+        label: "iMessage & SMS (Apple Messages)",
+        cli: "imsg",
+        aliases: &["imsg", "messages", "sms"],
+        sync_service: None,
+        install: InstallKind::Homebrew("steipete/tap/imsg"),
+        auth_hint: "imsg chats --limit 1 --json",
+        auth_argv: &[],
+        oauth_url: None,
+        event_names: &["imessage"],
+        source_names: &["imessage"],
+        macos_only: true,
+    },
+    AppSpec {
+        id: "apple-mail",
+        group: "mail",
+        label: "Apple Mail (macOS)",
+        cli: "ghost-apple",
+        aliases: &["mail-app", "applemail"],
+        sync_service: None,
+        install: InstallKind::Homebrew("ferdousbhai/tap/ghost-apple"),
+        auth_hint: "ghost-apple mail list --unread --limit 1 --json",
+        auth_argv: &[],
+        oauth_url: None,
+        event_names: &[],
+        source_names: &["apple-mail"],
+        macos_only: true,
+    },
+    AppSpec {
+        id: "apple-reminders",
+        group: "tasks",
+        label: "Apple Reminders (macOS)",
+        cli: "remindctl",
+        aliases: &["remindctl", "apple-tasks"],
+        sync_service: None,
+        install: InstallKind::Homebrew("steipete/tap/remindctl"),
+        auth_hint: "remindctl authorize",
+        auth_argv: &["remindctl", "authorize"],
+        oauth_url: None,
+        event_names: &[],
+        source_names: &["apple-reminders"],
+        macos_only: true,
+    },
+    AppSpec {
+        id: "apple-calendar",
+        group: "calendar",
+        label: "Apple Calendar (macOS)",
+        cli: "ghost-apple",
+        aliases: &["cal-app", "applecal", "ical"],
+        sync_service: None,
+        install: InstallKind::Homebrew("ferdousbhai/tap/ghost-apple"),
+        auth_hint: "ghost-apple calendar list --range today --json",
+        auth_argv: &[],
+        oauth_url: None,
+        event_names: &[],
+        source_names: &["apple-calendar"],
+        macos_only: true,
     },
 ];
 
@@ -235,6 +306,7 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
             v(&["hey", "watch", "--json", "--box", "imbox", "--events", "new,updated,deleted,resync", "--since", "{since}"]),
         )]),
         "cloudmail" => BTreeMap::from([("cloudmail".into(), v(&["cloudmail", "watch"]))]),
+        "imessage" => BTreeMap::from([("imessage".into(), v(&["imsg", "watch", "--json"]))]),
         _ => BTreeMap::new(),
     }
 }
@@ -343,6 +415,51 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                 }),
             ),
         ]),
+        "imessage" => BTreeMap::from([(
+            "imessage".into(),
+            json!({
+                "command": ["imsg", "chats", "--limit", "20", "--json"],
+                "every": "5m",
+                "on": "imessage"
+            }),
+        )]),
+        "apple-mail" => BTreeMap::from([(
+            "apple-mail".into(),
+            json!({
+                "command": ["ghost-apple", "mail", "list", "--unread", "--json"],
+                "every": "5m",
+                "actions": {
+                    "archive": ["ghost-apple", "mail", "archive", "{id}"],
+                    "undo_archive": ["ghost-apple", "mail", "unarchive", "{id}"],
+                    "trash": ["ghost-apple", "mail", "trash", "{id}"],
+                    "undo_trash": ["ghost-apple", "mail", "untrash", "{id}"]
+                },
+                "auto": { "archive": 0.90 },
+                "dryRun": true
+            }),
+        )]),
+        "apple-reminders" => BTreeMap::from([(
+            "apple-reminders".into(),
+            json!({
+                "command": ["remindctl", "open", "--json"],
+                "every": "5m",
+                "openUrl": "x-apple-reminderkit://REMCDReminder/{id}",
+                "actions": {
+                    "archive": ["remindctl", "complete", "{id}"],
+                    "undo_archive": ["remindctl", "edit", "{id}", "--incomplete"],
+                    "trash": ["remindctl", "delete", "{id}", "--force"]
+                },
+                "dryRun": true
+            }),
+        )]),
+        "apple-calendar" => BTreeMap::from([(
+            "apple-calendar".into(),
+            json!({
+                "command": ["ghost-apple", "calendar", "list", "--range", "today", "--json"],
+                "every": "15m",
+                "openUrl": "ical://ekevent/{id}"
+            }),
+        )]),
         _ => BTreeMap::new(),
     }
 }
@@ -358,6 +475,7 @@ pub struct InstallPlan {
 pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
     let mut messages_pkgs: Vec<&str> = Vec::new();
     let mut omarchy_pkgs: Vec<&str> = Vec::new();
+    let mut brew_pkgs: Vec<&str> = Vec::new();
     let mut want_icloud = false;
     let mut want_cloudmail = false;
     let mut want_gwscli = false;
@@ -379,6 +497,11 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
                 }
             }
             InstallKind::Gwscli => want_gwscli = true,
+            InstallKind::Homebrew(formula) => {
+                if !brew_pkgs.contains(&formula) {
+                    brew_pkgs.push(formula);
+                }
+            }
         }
     }
 
@@ -409,6 +532,9 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
             r#"tmp=$(mktemp -d) && curl -fsSL -o "$tmp/install.sh" https://dl.google.com/workspace-cli/install.sh && bash "$tmp/install.sh" && rm -rf "$tmp" && gwscli logging off && gwscli skills install --dir ~/.agents/skills"#
                 .to_string(),
         );
+    }
+    if !brew_pkgs.is_empty() {
+        parts.push(format!("brew install {}", brew_pkgs.join(" ")));
     }
 
     let command = if parts.is_empty() { None } else { Some(parts.join(" && ")) };
@@ -442,6 +568,12 @@ pub fn wrap_terminal_command(command: &str, env: &Env) -> String {
 
 /// Best-effort open a URL in the user's browser (interactive human wizard helper only).
 pub fn open_url_in_browser(url: &str, env: &Env) -> bool {
+    #[cfg(target_os = "macos")]
+    let launcher = which("open", env).or_else(|| {
+        let fallback = PathBuf::from("/usr/bin/open");
+        fallback.is_file().then_some(fallback)
+    });
+    #[cfg(not(target_os = "macos"))]
     let launcher = which("omarchy-launch-browser", env).or_else(|| which("xdg-open", env));
     let Some(bin) = launcher else { return false };
     Command::new(bin).arg(url).env_clear().envs(env.iter()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
@@ -636,19 +768,61 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
             }
             _ => (false, None, "not signed in".to_string()),
         },
+        "imessage" => match run_quick(&["imsg", "chats", "--limit", "1", "--json"], env) {
+            Some((0, _, _)) => (true, None, "Messages database readable".to_string()),
+            Some(_) => (false, None, "needs Full Disk Access".to_string()),
+            None => (false, None, "check timed out".to_string()),
+        },
+        "apple-mail" => match run_quick(&["ghost-apple", "mail", "list", "--unread", "--limit", "1", "--json"], env) {
+            Some((0, _, _)) => (true, None, "Apple Mail ready".to_string()),
+            Some(_) => (false, None, "needs Mail access".to_string()),
+            None => (false, None, "check timed out".to_string()),
+        },
+        "apple-reminders" => match run_quick(&["remindctl", "status"], env) {
+            Some((0, stdout, stderr)) => {
+                let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+                let denied = lower.contains("denied")
+                    || lower.contains("restricted")
+                    || lower.contains("not determined")
+                    || lower.contains("not authorized")
+                    || lower.contains("\"authorized\":false")
+                    || lower.contains("\"authorized\": false");
+                if denied { (false, None, "needs Reminders permission".to_string()) } else { (true, None, "Reminders authorized".to_string()) }
+            }
+            Some(_) => (false, None, "needs Reminders permission".to_string()),
+            None => (false, None, "check timed out".to_string()),
+        },
+        "apple-calendar" => match run_quick(&["ghost-apple", "calendar", "list", "--range", "today", "--json"], env) {
+            Some((0, _, _)) => (true, None, "Apple Calendar ready".to_string()),
+            Some(_) => (false, None, "needs Calendar access".to_string()),
+            None => (false, None, "check timed out".to_string()),
+        },
         _ => (false, None, "unknown".to_string()),
     };
 
     AppStatus { spec, installed: true, authenticated, sync_running, configured, detail }
 }
 
-/// Probe all 8 companion apps in parallel (<400 ms typical).
+/// Probe relevant companion apps in parallel (<400 ms typical).
+/// macOS-only native Apple adapters are always shown on macOS, and are also probed on non-macOS
+/// hosts when their CLI is explicitly on `PATH` or already wired in `config.json`.
 pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
     let cfg_path = config::config_path(env, home);
     let configured_events: BTreeSet<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
     let configured_sources: BTreeSet<String> = config::read_sources(&cfg_path).unwrap_or_default().into_keys().collect();
+    let active_specs: Vec<&'static AppSpec> = APPS
+        .iter()
+        .filter(|spec| {
+            !spec.macos_only
+                || cfg!(target_os = "macos")
+                || which(spec.cli, env).is_some()
+                || spec.event_names.iter().any(|n| configured_events.contains(*n))
+                || spec.source_names.iter().any(|n| configured_sources.contains(*n))
+        })
+        .collect();
     std::thread::scope(|scope| {
-        let handles: Vec<_> = APPS.iter().map(|spec| scope.spawn(|| probe_one_app(spec, env, &configured_events, &configured_sources))).collect();
+        let handles: Vec<_> =
+            active_specs.into_iter().map(|spec| scope.spawn(|| probe_one_app(spec, env, &configured_events, &configured_sources))).collect();
         handles.into_iter().map(|h| h.join().expect("app probe thread")).collect()
     })
 }
@@ -758,7 +932,17 @@ impl DecisionProbe {
 }
 
 pub fn systemd_unit_active(unit: &str, env: &Env) -> bool {
-    run_quick(&["systemctl", "--user", "is-active", "--quiet", unit], env).is_some_and(|(code, _, _)| code == 0)
+    #[cfg(target_os = "macos")]
+    {
+        if unit == "for-youd.service" {
+            return run_quick(&["launchctl", "list", "com.ferdousbhai.for-youd"], env).is_some_and(|(code, _, _)| code == 0);
+        }
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_quick(&["systemctl", "--user", "is-active", "--quiet", unit], env).is_some_and(|(code, _, _)| code == 0)
+    }
 }
 
 pub fn probe_decision(env: &Env, home: &Path) -> DecisionProbe {
@@ -949,20 +1133,41 @@ pub fn save_gemini_api_key(env: &Env, home: &Path, raw_key: &str) -> Result<Path
     Ok(path)
 }
 
-/// Ensure `for-youd.service` is running if installed via systemd. Returns true if started or already active.
+/// Ensure `for-youd` is running via systemd (Linux) or launchd (macOS). Returns true if started or already active.
 pub fn ensure_for_youd_running(env: &Env) -> bool {
     if systemd_unit_active("for-youd.service", env) {
         return true;
     }
-    let Some(systemctl) = which("systemctl", env) else { return false };
-    Command::new(systemctl)
-        .args(["--user", "enable", "--now", "for-youd.service"])
-        .env_clear()
-        .envs(env.iter())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    #[cfg(target_os = "macos")]
+    {
+        let Some(launchctl) = which("launchctl", env) else { return false };
+        let home = crate::env::home(env);
+        let plist = home.join("Library/LaunchAgents/com.ferdousbhai.for-youd.plist");
+        if !plist.is_file() {
+            return false;
+        }
+        let uid = unsafe { libc::getuid() };
+        Command::new(launchctl)
+            .args(["bootstrap", &format!("gui/{uid}"), &plist.to_string_lossy()])
+            .env_clear()
+            .envs(env.iter())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Some(systemctl) = which("systemctl", env) else { return false };
+        Command::new(systemctl)
+            .args(["--user", "enable", "--now", "for-youd.service"])
+            .env_clear()
+            .envs(env.iter())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
 }
 
 #[cfg(test)]
@@ -1158,5 +1363,69 @@ esac
         assert_eq!(calls, vec!["use ghost-decision-0.8b", "update ghost-decision-0.8b", "start ghost-decision-0.8b", "remove ghost-decision-0.8b",]);
 
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn macos_adapters_probe_install_plan_config_and_launchd_plist() {
+        // 1. Selection & batched Homebrew install plan (zero sudo, deduplicated ghost-apple formula).
+        let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &[]).unwrap();
+        assert_eq!(picked.iter().map(|a| a.id).collect::<Vec<_>>(), ["imessage", "apple-mail", "apple-reminders", "apple-calendar"]);
+        assert_eq!(find_app("imsg").map(|a| a.id), Some("imessage"));
+        assert_eq!(find_app("remindctl").map(|a| a.id), Some("apple-reminders"));
+        assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));
+        assert_eq!(find_app("mail-app").map(|a| a.id), Some("apple-mail"));
+
+        let plan = build_install_plan(&picked);
+        assert!(!plan.needs_sudo);
+        assert_eq!(plan.command.as_deref(), Some("brew install steipete/tap/imsg ferdousbhai/tap/ghost-apple steipete/tap/remindctl"));
+
+        // 2. Probing fake stub CLIs on a scratch PATH reports ready vs denied accurately without touching live services.
+        let dir = std::env::temp_dir().join(format!("for-you-macos-probe-{}", crate::random::uuid()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let write_stub = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        write_stub("imsg", "printf '[]\\n'");
+        write_stub("ghost-apple", "printf '[]\\n'");
+        write_stub("remindctl", "printf 'Status: authorized\\n'");
+
+        let env = Env::from([
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("XDG_CONFIG_HOME".into(), dir.join("cfg").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+        ]);
+        let statuses = probe_apps(&env, &dir);
+        for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+            let st = statuses.iter().find(|s| s.spec.id == id).unwrap_or_else(|| panic!("missing {id}"));
+            assert!(st.installed && st.authenticated, "expected {id} ready, got {st:?}");
+        }
+
+        // Denied permissions report installed=true, authenticated=false cleanly.
+        write_stub("imsg", "exit 1");
+        write_stub("remindctl", "printf 'Status: denied\\n'");
+        let denied = probe_apps(&env, &dir);
+        let imsg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
+        assert!(imsg_st.installed && !imsg_st.authenticated);
+        let rem_st = denied.iter().find(|s| s.spec.id == "apple-reminders").unwrap();
+        assert!(rem_st.installed && !rem_st.authenticated);
+
+        // 3. Validate contrib/launchd/com.ferdousbhai.for-youd.plist contains required LaunchAgent keys.
+        let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/launchd/com.ferdousbhai.for-youd.plist");
+        let plist = std::fs::read_to_string(&plist_path).expect("launchd plist exists");
+        for needle in [
+            "<string>com.ferdousbhai.for-youd</string>",
+            "for-youd",
+            "<string>7719</string>",
+            "<key>RunAtLoad</key>",
+            "<key>KeepAlive</key>",
+            "<key>Umask</key>",
+        ] {
+            assert!(plist.contains(needle), "launchd plist missing {needle}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

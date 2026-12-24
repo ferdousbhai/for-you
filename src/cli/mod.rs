@@ -626,4 +626,136 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn for_you_open_invokes_system_opener_for_native_apple_urls_https_and_documents_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("for-you-open-cli-{}", crate::random::uuid()));
+        let docs = dir.join("Documents");
+        let rem_dir = docs.join("Reminders");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&rem_dir).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let today = crate::clock::now_iso()[..10].to_string();
+        let rem_file = rem_dir.join("Work.md");
+        std::fs::write(&rem_file, format!("- [ ] Ship macOS port 📅 {today}\n")).unwrap();
+
+        let opened_log = dir.join("opened.log");
+        for opener in ["open", "xdg-open"] {
+            let stub = bin.join(opener);
+            std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s %s\\n' '{opener}' \"$1\" >> '{}'\n", opened_log.display())).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned()),
+            ("XDG_DOCUMENTS_DIR".into(), docs.to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+        ]);
+
+        let host = crate::host::ForYouHost::new(crate::host::ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: dir.join("config/for-you/config.json"),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            decision_model: None,
+        });
+        let listening = crate::server::start_server(crate::server::ServerOptions {
+            host: host.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            port: 0,
+            env: env.clone(),
+            home: dir.clone(),
+        })
+        .unwrap();
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
+
+        let urls = [
+            ("native:mail:1", "message://%3Cabc%40example.com%3E"),
+            ("native:imsg:2", "messages://open?chat=%2B14155551212"),
+            ("native:rem:3", "x-apple-reminderkit://REMCDReminder/REM-101"),
+            ("native:cal:4", "ical://ekevent/EVT-202"),
+            ("native:note:5", "mobilenotes://showNote?identifier=NOTE-303"),
+            ("native:web:6", "https://github.com/ferdousbhai/for-you"),
+        ];
+        for (id, url) in urls {
+            host.post_for_you(crate::for_you::PostedItem {
+                id: id.into(),
+                kind: "source".into(),
+                source: "macos".into(),
+                title: format!("Item {id}"),
+                from: "tester".into(),
+                snippet: String::new(),
+                at: crate::clock::now_ms(),
+                url: Some(url.into()),
+            });
+        }
+
+        let run_cli = |args: &[&str]| -> (i32, String, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env: &env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+        };
+
+        // Find the local Markdown reminder id from `for-you --json`.
+        let (list_code, list_out, list_err) = run_cli(&["--json"]);
+        assert_eq!(list_code, EXIT_SUCCESS, "stderr: {list_err}");
+        let feed: Value = serde_json::from_str(&list_out).unwrap();
+        let rem_id = feed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "reminder")
+            .and_then(|i| i["id"].as_str())
+            .expect("reminder item present")
+            .to_string();
+
+        for (id, _) in urls {
+            let (code, _, err) = run_cli(&["open", id, "--json"]);
+            assert_eq!(code, EXIT_SUCCESS, "open {id} failed: {err}");
+        }
+        let (rem_code, _, rem_err) = run_cli(&["open", &rem_id, "--json"]);
+        assert_eq!(rem_code, EXIT_SUCCESS, "open {rem_id} failed: {rem_err}");
+
+        // Wait briefly for spawned stub scripts to flush their log lines.
+        let expected_count = urls.len() + 1;
+        let ready = (0..40).any(|_| {
+            std::fs::read_to_string(&opened_log).map(|s| s.lines().count() >= expected_count).unwrap_or(false)
+                || (std::thread::sleep(Duration::from_millis(25)), false).1
+        });
+        assert!(ready, "opener stub log did not collect all {expected_count} entries");
+
+        let logged = std::fs::read_to_string(&opened_log).unwrap();
+        let expected_bin = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        for (_, url) in urls {
+            assert!(logged.lines().any(|l| l == format!("{expected_bin} {url}")), "missing {expected_bin} {url} in:\n{logged}");
+        }
+        let canonical_rem = std::fs::canonicalize(&rem_file).unwrap();
+        assert!(logged.lines().any(|l| l == format!("{expected_bin} {}", canonical_rem.display())), "missing file open in:\n{logged}");
+
+        listening.close();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

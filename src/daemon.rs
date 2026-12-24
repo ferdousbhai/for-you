@@ -92,8 +92,14 @@ impl ShutdownSignal {
     fn install() -> Self {
         let mut ends = [0 as libc::c_int; 2];
         unsafe {
-            if libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+            if libc::pipe(ends.as_mut_ptr()) != 0 {
                 return Self { pipe: None };
+            }
+            for fd in ends {
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
             }
             let flags = libc::fcntl(ends[1], libc::F_GETFL);
             if flags >= 0 {

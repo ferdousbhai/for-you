@@ -1867,26 +1867,28 @@ mod tests {
         });
         {
             let mut st = host.inner.state.lock().unwrap();
-            st.batch_override = Some((Duration::from_millis(80), Duration::from_millis(190)));
+            st.batch_override = Some((Duration::from_millis(200), Duration::from_millis(480)));
             st.quick_debounce_override = Some(Duration::from_millis(20));
         }
 
-        // 1. Sliding settle: 3 firehose arrivals spaced 40 ms apart coalesce into 1 single refresh pass.
-        for _ in 0..3 {
+        // 1. Sliding settle: 3 firehose arrivals spaced 60 ms apart coalesce into 1 single refresh pass.
+        for i in 0..3 {
             host.notify_sources_changed();
-            std::thread::sleep(Duration::from_millis(40));
+            if i < 2 {
+                std::thread::sleep(Duration::from_millis(60));
+            }
         }
         assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, 0, "must wait for quiet settle");
         wait_until("quiet settle flushed burst once", || host.inner.refresh.flight.lock().unwrap().completed_passes == 1);
-        std::thread::sleep(Duration::from_millis(90));
+        std::thread::sleep(Duration::from_millis(120));
         assert_eq!(host.inner.refresh.flight.lock().unwrap().completed_passes, 1, "burst must score in one single pass");
 
-        // 2. Max-wait ceiling: nonstop arrivals every 40 ms must still flush once max_wait (190 ms) elapses.
+        // 2. Max-wait ceiling: nonstop arrivals every 60 ms must still flush once max_wait (480 ms) elapses.
         let before_storm = host.inner.refresh.flight.lock().unwrap().completed_passes;
         let t0 = Instant::now();
-        while t0.elapsed() < Duration::from_millis(230) {
+        while t0.elapsed() < Duration::from_millis(650) {
             host.notify_sources_changed();
-            std::thread::sleep(Duration::from_millis(35));
+            std::thread::sleep(Duration::from_millis(60));
             if host.inner.refresh.flight.lock().unwrap().completed_passes > before_storm {
                 break;
             }

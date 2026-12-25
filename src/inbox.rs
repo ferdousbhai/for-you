@@ -178,17 +178,17 @@ fn field<'a>(line: &'a Value, names: &[&str]) -> Option<&'a Value> {
 }
 
 fn line_at_ms(line: &Value) -> Option<i64> {
-    field(line, &["at", "last_at", "created_at", "date", "sentAtMs", "lastMessageAtMs"])
+    field(line, &["at", "last_at", "created_at", "date"])
         .and_then(|at| at.as_i64().or_else(|| crate::clock::parse_rfc3339(at.as_str()?)))
         .filter(|at| *at > 0)
 }
 
 fn is_from_me(line: &Value) -> bool {
-    field(line, &["from_me", "is_from_me", "isFromMe", "lastMessageFromMe"]) == Some(&json!(true))
+    field(line, &["from_me", "is_from_me"]) == Some(&json!(true))
 }
 
 fn line_id(line: &Value) -> Option<String> {
-    match field(line, &["posting_id", "recording_id", "id", "rowID"]) {
+    match field(line, &["posting_id", "recording_id", "id"]) {
         Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
         Some(Value::Number(id)) => Some(id.to_string()),
         _ => None,
@@ -219,9 +219,8 @@ fn remove_waiting(state: &mut State, source: &str, id: &str) -> bool {
 fn remove_waiting_for_chat(state: &mut State, source: &str, line: &Value, up_to_at: Option<i64>) -> bool {
     let account = field(line, &["account"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let thread = field(line, &["thread"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let chat = field(line, &["chat", "chat_name", "display_name", "displayName"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let chat_identifier =
-        field(line, &["chat_identifier", "chatIdentifier", "identifier"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat = field(line, &["chat", "chat_name", "display_name"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let chat_identifier = field(line, &["chat_identifier", "identifier"]).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let deep_link = crate::for_you::extract_native_open_url(line);
     let messages_url = chat_identifier.map(|id| format!("messages://open?chat={}", crate::for_you::percent_encode_uri_component(id)));
     let id_thread = line_id(line).and_then(|raw| raw.contains('/').then(|| raw.split('#').next().unwrap_or(&raw).to_string()));
@@ -308,9 +307,7 @@ fn resolve_outbound_media(line: &Value) -> Option<PathBuf> {
 
 fn extract_outbound_activity(source: &str, line: &Value, at: i64) -> Option<OutboundActivity> {
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
-    let chat = words(&["chat", "chat_name", "display_name", "displayName", "chat_identifier", "chatIdentifier", "identifier"])
-        .map(|c| one_line(c, MAX_FROM))
-        .unwrap_or_default();
+    let chat = words(&["chat", "chat_name", "display_name", "chat_identifier", "identifier"]).map(|c| one_line(c, MAX_FROM)).unwrap_or_default();
     let text = words(&["text", "subject", "caption", "snippet"]).map(|t| one_line(t, MAX_OUTBOUND_TEXT)).unwrap_or_default();
     let media_path = resolve_outbound_media(line);
     if text.is_empty() && media_path.is_none() {
@@ -337,7 +334,7 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     }
     let words = |names: &[&str]| field(line, names).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
     // A sender is a name, or an object with one (mail's `{ name, address }`).
-    let from = match field(line, &["from", "sender", "creator", "chat_identifier", "chatIdentifier", "identifier"]) {
+    let from = match field(line, &["from", "sender", "creator", "chat_identifier", "identifier"]) {
         Some(Value::String(name)) => name.trim().to_string(),
         Some(sender) => ["name", "address", "email", "email_address"]
             .iter()
@@ -347,7 +344,7 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
         None => String::new(),
     };
     // A chat's name says more than its sender alone where the two differ.
-    let from = match words(&["chat", "chat_name", "display_name", "displayName"]) {
+    let from = match words(&["chat", "chat_name", "display_name"]) {
         Some(chat) if !from.is_empty() && chat != from => format!("{from} ({chat})"),
         Some(chat) if from.is_empty() => chat.to_string(),
         _ => from,
@@ -357,10 +354,17 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     let raw_id = line_id(line);
     let id = raw_id.clone().unwrap_or_else(crate::random::uuid);
     let at = line_at_ms(line).unwrap_or(now_ms);
-    let open_id = app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)));
-    let url = crate::for_you::extract_native_open_url(line)
-        .or_else(|| app.and_then(|a| crate::for_you::derive_native_open_url(a, subcommand, raw_id.as_deref(), line)))
-        .or_else(|| crate::for_you::extract_open_url(line));
+    let native_url = crate::for_you::extract_native_open_url(line).or_else(|| {
+        crate::for_you::prefers_native_open_url(source, app, subcommand)
+            .then(|| app.and_then(|a| crate::for_you::derive_native_open_url(a, subcommand, raw_id.as_deref(), line)))
+            .flatten()
+    });
+    let open_id = if native_url.is_some() {
+        None
+    } else {
+        app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)))
+    };
+    let url = native_url.or_else(|| crate::for_you::extract_open_url(line));
     let app = open_id.as_ref().and(app).map(str::to_string);
     let folder = words(&["folder"]).map(|f| f.to_ascii_lowercase());
     Some(Item {
@@ -1833,55 +1837,52 @@ mod tests {
     }
 
     #[test]
-    fn ghost_apple_messages_ingests_inbound_with_messages_url_and_clears_on_outbound_is_from_me() {
+    fn icloud_messages_ingests_inbound_with_messages_url_and_clears_on_outbound_from_me() {
         let scratch = Scratch::new();
         let inbox = Inbox::open(path(&scratch.0));
         let inbound = json!({
-            "rowID": 901,
-            "chatRowID": 42,
-            "chatGUID": "iMessage;-;+14155551212",
-            "chatIdentifier": "+14155551212",
-            "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
-            "guid": "p:0/IN901",
+            "id": "901",
+            "chat_id": "42",
+            "chat_identifier": "+14155551212",
             "sender": "+14155551212",
+            "from_me": false,
+            "unread": true,
+            "at": 1_766_564_100_000i64,
+            "service": "iMessage",
             "text": "Can you pick up coffee?",
-            "isFromMe": false,
-            "isRead": false,
-            "sentAtMs": 1_766_564_100_000i64,
-            "serviceName": "iMessage"
+            "deep_link": "messages://open?chat=iMessage;-;%2B14155551212"
         })
         .to_string();
-        let res = inbox.take_in_from("imessage", &inbound, Some("ghost-apple"), Some("messages"));
+        let res = inbox.take_in_from("imessage", &inbound, Some("icloud"), Some("messages"));
         assert!(res.inbox_changed);
         let (waiting, _) = inbox.waiting();
         assert_eq!(waiting.len(), 1);
         assert_eq!(waiting[0].from, "+14155551212");
         assert_eq!(waiting[0].line, "Can you pick up coffee?");
         assert_eq!(waiting[0].url.as_deref(), Some("messages://open?chat=iMessage;-;%2B14155551212"));
+        assert_eq!(waiting[0].open_id, None, "native messages:// deep link takes precedence over app open_id");
 
         // Reloading from disk preserves the native `messages://` deep link.
         let reloaded = Inbox::open(path(&scratch.0));
         assert_eq!(reloaded.waiting().0[0].url.as_deref(), Some("messages://open?chat=iMessage;-;%2B14155551212"));
 
-        // An outbound reply from Mac/iPhone (`isFromMe: true`) clears the waiting inbound chat and surfaces outbound evidence.
+        // An outbound reply from Mac/iPhone (`from_me: true`) clears the waiting inbound chat and surfaces outbound evidence.
         let outbound = json!({
-            "rowID": 902,
-            "chatRowID": 42,
-            "chatGUID": "iMessage;-;+14155551212",
-            "chatIdentifier": "+14155551212",
-            "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
-            "guid": "p:0/OUT902",
+            "id": "902",
+            "chat_id": "42",
+            "chat_identifier": "+14155551212",
             "sender": "+14155551212",
+            "from_me": true,
+            "unread": false,
+            "at": 1_766_564_160_000i64,
+            "service": "iMessage",
             "text": "Picked it up!",
-            "isFromMe": true,
-            "isRead": true,
-            "sentAtMs": 1_766_564_160_000i64,
-            "serviceName": "iMessage"
+            "deep_link": "messages://open?chat=iMessage;-;%2B14155551212"
         })
         .to_string();
-        let out = reloaded.take_in_from("imessage", &outbound, Some("ghost-apple"), Some("messages"));
+        let out = reloaded.take_in_from("imessage", &outbound, Some("icloud"), Some("messages"));
         assert!(out.inbox_changed);
-        assert!(reloaded.waiting().0.is_empty(), "outbound isFromMe reply must clear waiting inbound iMessage");
+        assert!(reloaded.waiting().0.is_empty(), "outbound from_me reply must clear waiting inbound iMessage");
         let evidence = out.outbound.expect("outbound activity captured");
         assert_eq!((evidence.source.as_str(), evidence.chat.as_str(), evidence.text.as_str()), ("imessage", "+14155551212", "Picked it up!"));
     }

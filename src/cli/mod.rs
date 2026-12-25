@@ -152,16 +152,14 @@ fn command(
 
 fn commands() -> Vec<Command> {
     let none: &[&str] = &[];
-    let fy_bool: &[&str] = &["refresh", "undo"];
-    let fy_val: &[&str] = &["hours", "source", "from", "snippet", "kind", "id", "url"];
     vec![
         command(
             "list",
-            "list [--refresh] [--json] [-q]",
-            "List curated For you items (default when called with no verb).",
-            "for-you --refresh",
-            fy_bool,
-            fy_val,
+            "list [--refresh] [--limit <n>] [--json] [-q]",
+            "List curated For you items (default when called with no verb; cap 20 in text).",
+            "for-you --refresh --limit 20",
+            &["refresh"],
+            &["limit"],
             for_you::list_command,
         ),
         command(
@@ -169,8 +167,8 @@ fn commands() -> Vec<Command> {
             "add <title> [--source <name>] [--from <who>] [--snippet <text>] [--url <https://...>] [--kind <kind>] [--id <id>]",
             "Post an item into For you.",
             "for-you add \"CI green\" --source ci",
-            fy_bool,
-            fy_val,
+            none,
+            &["source", "from", "snippet", "kind", "id", "url"],
             for_you::add_command,
         ),
         command(
@@ -178,8 +176,8 @@ fn commands() -> Vec<Command> {
             "open <id>",
             "Open a For you item in its local app, browser, or editor.",
             "for-you open reminder:Work:1234",
-            fy_bool,
-            fy_val,
+            none,
+            none,
             for_you::open_command,
         ),
         command(
@@ -187,8 +185,8 @@ fn commands() -> Vec<Command> {
             "done <id> [--undo] [--json] [-q]",
             "Mark a For you item handled (ticks Reminders or clears by fingerprint).",
             "for-you done reminder:Work:1234",
-            fy_bool,
-            fy_val,
+            &["undo"],
+            none,
             for_you::done_command,
         ),
         command(
@@ -196,8 +194,8 @@ fn commands() -> Vec<Command> {
             "act <id> <archive|spam|trash|block> [--json] [-q]",
             "Execute a configured source action on an item.",
             "for-you act source:mail:42 archive",
-            fy_bool,
-            fy_val,
+            none,
+            none,
             for_you::act_command,
         ),
         command(
@@ -205,18 +203,26 @@ fn commands() -> Vec<Command> {
             "undo <action-id> [--json] [-q]",
             "Undo a logged action and protect the sender on source actions.",
             "for-you undo act-12345678",
-            fy_bool,
-            fy_val,
+            none,
+            none,
             for_you::undo_command,
         ),
-        command("log", "log [--json] [-q]", "Show the recent reversible action ledger.", "for-you log", fy_bool, fy_val, for_you::log_command),
+        command(
+            "log",
+            "log [--limit <n>] [--json] [-q]",
+            "Show the recent reversible action ledger (cap 20 in text).",
+            "for-you log --limit 20",
+            none,
+            &["limit"],
+            for_you::log_command,
+        ),
         command(
             "dismiss",
             "dismiss <id> [--undo] [--json] [-q]",
             "Hide an item until its content changes.",
             "for-you dismiss source:mail:42",
-            fy_bool,
-            fy_val,
+            &["undo"],
+            none,
             for_you::dismiss_command,
         ),
         command(
@@ -224,11 +230,19 @@ fn commands() -> Vec<Command> {
             "snooze <id> [--hours <n>] [--undo] [--json] [-q]",
             "Snooze an item for 1–720 hours (default 24).",
             "for-you snooze source:mail:42 --hours 48",
-            fy_bool,
-            fy_val,
+            &["undo"],
+            &["hours"],
             for_you::snooze_command,
         ),
-        command("inbox", "inbox [--json] [-q]", "List raw waiting event-watcher arrivals.", "for-you inbox", none, none, inbox_command),
+        command(
+            "inbox",
+            "inbox [--limit <n>] [--json] [-q]",
+            "List raw waiting event-watcher arrivals (cap 20 in text).",
+            "for-you inbox --limit 20",
+            none,
+            &["limit"],
+            inbox_command,
+        ),
         command(
             "context",
             "context <prompt...> [--mark-reviewed] [--json] [-q]",
@@ -300,21 +314,37 @@ fn commands() -> Vec<Command> {
 }
 
 fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let body = ctx.request("GET", "/api/inbox", None)?;
-    let items = body["items"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let watching = body["watching"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if !ctx.parsed.positionals.is_empty() {
+        return Err(CliError::usage("for-you inbox takes no positional arguments. Try: for-you inbox --limit 20"));
+    }
+    let explicit_limit = for_you::parse_limit(ctx, "inbox")?;
+    let mut body = ctx.request("GET", "/api/inbox", None)?;
+    let all_items = body["items"].as_array().cloned().unwrap_or_default();
+    let total = all_items.len();
+    let has_watchers = body["watching"].as_array().is_some_and(|w| !w.is_empty());
     let dropped = body["dropped"].as_u64().unwrap_or(0);
+    let display_limit = explicit_limit.unwrap_or(for_you::DEFAULT_LIST_LIMIT);
+    let shown = total.min(display_limit);
+    if let Some(lim) = explicit_limit
+        && ctx.parsed.boolean("json")
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("items".to_string(), Value::Array(all_items.iter().take(lim).cloned().collect()));
+        obj.insert("total".to_string(), json!(total));
+        obj.insert("truncated".to_string(), json!(total > lim));
+    }
     ctx.emit(&body, || {
-        if items.is_empty() {
-            let human = if watching.is_empty() {
-                "Nothing waiting in inbox (no event watchers configured; run `for-you setup`).\n".to_string()
+        if total == 0 {
+            let human = if !has_watchers {
+                "Nothing waiting in inbox (0; no event watchers configured). Try: for-you setup --status\n".to_string()
             } else {
-                "Nothing waiting in inbox.\n".to_string()
+                "Nothing waiting in inbox (0).\n".to_string()
             };
             return Rendered::Both { human, quiet: String::new() };
         }
-        let mut lines: Vec<String> = items
+        let mut lines: Vec<String> = all_items
             .iter()
+            .take(display_limit)
             .map(|item| {
                 let src = item["source"].as_str().unwrap_or("");
                 let from = item["from"].as_str().unwrap_or("");
@@ -323,6 +353,9 @@ fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
             })
             .collect();
         let quiet = format!("{}\n", lines.join("\n"));
+        if shown < total {
+            lines.push(format!("showing {shown} of {total} (pass --limit {total} for all)"));
+        }
         if dropped > 0 {
             lines.push(format!("({dropped} older items dropped)"));
         }
@@ -335,8 +368,15 @@ fn context_command(ctx: &mut Context) -> Result<i32, CliError> {
     let prompt = ctx.parsed.positionals.join(" ");
     let mark_reviewed = ctx.parsed.boolean("mark-reviewed");
     let body = ctx.request("POST", "/api/context", Some(&json!({ "prompt": prompt, "markReviewed": mark_reviewed })))?;
-    let text = body["block"].as_str().map(|s| format!("{s}\n")).unwrap_or_default();
-    ctx.emit(&body, || Rendered::Both { human: text.clone(), quiet: text });
+    let block = body["block"].as_str().unwrap_or("").trim();
+    ctx.emit(&body, || {
+        if block.is_empty() {
+            Rendered::Both { human: "Nothing in For you context (0 items).\n".to_string(), quiet: String::new() }
+        } else {
+            let text = format!("{block}\n");
+            Rendered::Both { human: text.clone(), quiet: text }
+        }
+    });
     Ok(EXIT_SUCCESS)
 }
 
@@ -405,7 +445,7 @@ fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
             });
             Ok(EXIT_SUCCESS)
         }
-        Some(other) => Err(CliError::usage(format!("for-you skill does not know \"{other}\"; use `for-you skill install`."))),
+        Some(other) => Err(CliError::usage(format!("for-you skill does not know \"{other}\". Try: for-you skill install"))),
     }
 }
 
@@ -429,13 +469,52 @@ fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
+fn suggest_command(word: &str, cmds: &[Command]) -> String {
+    let lower = word.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "show" | "ls" | "items" | "feed" | "unread" | "check" | "triage" => Some("for-you list --json"),
+        "refresh" | "sync" | "poll" | "update" => Some("for-you --refresh --json"),
+        "complete" | "finish" | "resolve" | "close" | "clear" | "mark" => Some("for-you done <id>"),
+        "archive" => Some("for-you act <id> archive"),
+        "trash" | "delete" | "rm" | "remove" => Some("for-you act <id> trash"),
+        "spam" => Some("for-you act <id> spam"),
+        "block" => Some("for-you act <id> block"),
+        "history" | "actions" | "ledger" => Some("for-you log"),
+        "audit" => Some("for-you decide audit"),
+        "model" | "models" => Some("for-you decide model list"),
+        "hide" | "ignore" | "mute" => Some("for-you dismiss <id>"),
+        "post" | "create" | "new" | "push" => Some("for-you add \"<title>\""),
+        "config" | "connect" | "install" | "init" | "apps" => Some("for-you setup --status --json"),
+        "doctor" | "health" | "ping" => Some("for-you status --json"),
+        "skills" => Some("for-you skill install"),
+        _ => None,
+    };
+    if let Some(cmd) = mapped {
+        return cmd.to_string();
+    }
+    if let Some((_, best)) = cmds
+        .iter()
+        .filter_map(|c| {
+            let d = args::edit_distance(&lower, c.doc.verb);
+            (d <= 2).then_some((d, c.doc.verb))
+        })
+        .min_by_key(|(d, _)| *d)
+    {
+        return format!("for-you {best}");
+    }
+    "for-you help".to_string()
+}
+
 fn help_command(ctx: &mut Context) -> Result<i32, CliError> {
     let cmds = commands();
     let text = match ctx.parsed.positionals.first().map(String::as_str) {
         None => render_usage(&cmds.iter().map(|c| &c.doc).collect::<Vec<_>>()),
         Some("exit-codes") => render_exit_codes(EXIT_CODES),
         Some(topic) => {
-            let cmd = cmds.iter().find(|c| c.doc.verb == topic).ok_or_else(|| CliError::usage(format!("Unknown command: {topic}")))?;
+            let cmd = cmds
+                .iter()
+                .find(|c| c.doc.verb == topic)
+                .ok_or_else(|| CliError::usage(format!("Unknown command '{topic}'. Try: {}", suggest_command(topic, &cmds))))?;
             render_command_help(&cmd.doc)
         }
     };
@@ -463,16 +542,25 @@ pub fn main(args: &[String], runtime: &mut Runtime<'_>) -> i32 {
         Some(word) => match cmds.iter().find(|c| c.doc.verb == word) {
             Some(found) => (found, &args[1..]),
             None => {
-                let _ = writeln!(runtime.stderr, "Unknown command '{word}'. Run `for-you help` for commands.");
+                let msg = format!("Unknown command '{word}'. Try: {}", suggest_command(word, &cmds));
+                if args.iter().any(|a| a == "--json") {
+                    let _ = writeln!(runtime.stdout, "{}", json!({ "error": { "message": msg } }));
+                } else {
+                    let _ = writeln!(runtime.stderr, "{msg}");
+                }
                 return EXIT_USAGE;
             }
         },
     };
 
-    let parsed = match parse_args(rest, cmd.boolean, cmd.value) {
+    let parsed = match parse_args(rest, cmd.doc.verb, cmd.boolean, cmd.value) {
         Ok(p) => p,
         Err(err) => {
-            let _ = writeln!(runtime.stderr, "{}", err.message);
+            if rest.iter().any(|a| a == "--json") {
+                let _ = writeln!(runtime.stdout, "{}", json!({ "error": { "message": err.message } }));
+            } else {
+                let _ = writeln!(runtime.stderr, "{}", err.message);
+            }
             return err.exit_code;
         }
     };
@@ -753,6 +841,245 @@ mod tests {
         }
         let canonical_rem = std::fs::canonicalize(&rem_file).unwrap();
         assert!(logged.lines().any(|l| l == format!("{expected_bin} {}", canonical_rem.display())), "missing file open in:\n{logged}");
+
+        listening.close();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_empathy_self_healing_errors_bounded_limits_empty_states_and_dry_run_safety() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("for-you-empathy-cli-{}", crate::random::uuid()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cfg_dir = dir.join("config/for-you");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+
+        // Bind then immediately drop a loopback TCP listener to get a guaranteed-closed port (no live daemon touched).
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned()),
+            ("XDG_DOCUMENTS_DIR".into(), dir.join("Documents").to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("FOR_YOU_PORT".into(), closed_port.to_string()),
+        ]);
+
+        let run_cli = |env: &Env, args: &[&str]| -> (i32, String, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+        };
+
+        // 1. Service-down self-healing error: never raw "Connection refused", always actionable `Try: ...`.
+        let (code, _, err) = run_cli(&env, &["status"]);
+        assert_eq!(code, EXIT_UNREACHABLE);
+        assert!(err.contains("for-youd is not running") && err.contains("Try:"), "stderr: {err}");
+        assert!(!err.contains("Connection refused"), "must not expose raw OS error: {err}");
+        let (code_j, out_j, _) = run_cli(&env, &["status", "--json"]);
+        assert_eq!(code_j, EXIT_UNREACHABLE);
+        let parsed_j: Value = serde_json::from_str(&out_j).unwrap();
+        assert!(parsed_j["error"]["message"].as_str().unwrap().contains("Try:"));
+
+        // 2. Self-healing unknown commands & flags (including `--json` mode).
+        for (bad, want) in [
+            ("show", "for-you list --json"),
+            ("archive", "for-you act <id> archive"),
+            ("complete", "for-you done <id>"),
+            ("doctor", "for-you status --json"),
+            ("stauts", "for-you status"),
+        ] {
+            let (c, _, e) = run_cli(&env, &[bad]);
+            assert_eq!(c, EXIT_USAGE);
+            assert!(e.contains("Try:") && e.contains(want), "for {bad}: {e}");
+        }
+        let (cj, oj, _) = run_cli(&env, &["show", "--json"]);
+        assert_eq!(cj, EXIT_USAGE);
+        assert!(serde_json::from_str::<Value>(&oj).unwrap()["error"]["message"].as_str().unwrap().contains("Try:"));
+
+        let (cf, _, ef) = run_cli(&env, &["list", "--refesh"]);
+        assert_eq!(cf, EXIT_USAGE);
+        assert!(ef.contains("--refresh") && ef.contains("Try: for-you help list"), "{ef}");
+
+        let (cd, _, ed) = run_cli(&env, &["setup", "--dry-run"]);
+        assert_eq!(cd, EXIT_USAGE);
+        assert!(ed.contains("--plan") && ed.contains("Try: for-you help setup"), "{ed}");
+
+        let (cz, _, ez) = run_cli(&env, &["list", "--limit", "0"]);
+        assert_eq!(cz, EXIT_USAGE);
+        assert!(ez.contains("--limit must be at least 1") && ez.contains("Try:"), "{ez}");
+
+        // 3. Spin up an isolated scratch daemon to verify explicit empty states, bounded `--limit`, and dry-run/undo clarity.
+        let stub = bin.join("icloud");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg_path = cfg_dir.join("config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false },
+                "sources": {
+                    "dry-mail": {
+                        "command": ["icloud", "mail", "list", "--unread", "--quiet"],
+                        "every": "1h",
+                        "actions": {
+                            "archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "archive"],
+                            "undo_archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "inbox"]
+                        },
+                        "dryRun": true
+                    },
+                    "live-mail": {
+                        "command": ["icloud", "mail", "list", "--unread", "--quiet"],
+                        "every": "1h",
+                        "actions": {
+                            "archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "archive"],
+                            "undo_archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "inbox"]
+                        },
+                        "dryRun": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let host = crate::host::ForYouHost::new(crate::host::ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            decision_model: None,
+        });
+        let listening = crate::server::start_server(crate::server::ServerOptions {
+            host: host.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            port: 0,
+            env: env.clone(),
+            home: dir.clone(),
+        })
+        .unwrap();
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
+
+        // Explicit empty states (zero silent empty stdout, zero ANSI escapes).
+        for (args, expected) in [(&[][..], "(0)"), (&["log"][..], "(0)"), (&["inbox"][..], "(0"), (&["context", "hello"][..], "(0 items)")] {
+            let (c, out, err) = run_cli(&env, args);
+            assert_eq!(c, EXIT_SUCCESS, "args={args:?} stderr={err}");
+            assert!(out.contains(expected), "args={args:?} stdout={out:?}");
+            assert!(!out.contains('\x1b'), "must not emit ANSI escapes: {out:?}");
+        }
+
+        // Bounded default `--limit` (20) + explicit `-n 5` + JSON truncation only when `--limit` passed.
+        for i in 0..25 {
+            host.post_for_you(crate::for_you::PostedItem {
+                id: format!("worker:item-{i:02}"),
+                kind: "worker".into(),
+                source: "ci".into(),
+                title: format!("Build #{i:02}"),
+                from: "ci".into(),
+                snippet: String::new(),
+                at: crate::clock::now_ms() - i as i64 * 1_000,
+                url: None,
+            });
+        }
+        let (c_def, out_def, _) = run_cli(&env, &[]);
+        assert_eq!(c_def, EXIT_SUCCESS);
+        assert!(out_def.contains("showing 20 of 25 (pass --limit 25 for all)"), "{out_def}");
+        assert!(!out_def.contains('\x1b'));
+
+        let (c_n5, out_n5, _) = run_cli(&env, &["-n", "5"]);
+        assert_eq!(c_n5, EXIT_SUCCESS);
+        assert!(out_n5.contains("showing 5 of 25 (pass --limit 25 for all)"), "{out_n5}");
+
+        let (c_j5, out_j5, _) = run_cli(&env, &["--limit", "5", "--json"]);
+        assert_eq!(c_j5, EXIT_SUCCESS);
+        let j5: Value = serde_json::from_str(&out_j5).unwrap();
+        assert_eq!(j5["items"].as_array().unwrap().len(), 5);
+        assert_eq!(j5["total"], 25);
+        assert_eq!(j5["truncated"], Value::Bool(true));
+
+        let (c_jall, out_jall, _) = run_cli(&env, &["--json"]);
+        assert_eq!(c_jall, EXIT_SUCCESS);
+        let jall: Value = serde_json::from_str(&out_jall).unwrap();
+        assert_eq!(jall["items"].as_array().unwrap().len(), 25);
+
+        // Crystal-clear `for-you act` Undo guidance, invalid-action recovery, and bounded `for-you log --limit`.
+        host.for_you_store().replace_source(
+            "live-mail",
+            vec![
+                crate::for_you::Candidate {
+                    id: "source:live-mail:1".into(),
+                    kind: "source".into(),
+                    source: "live-mail".into(),
+                    title: "Invoice 1".into(),
+                    from: "Alice <a@example.com>".into(),
+                    from_address: Some("a@example.com".into()),
+                    raw_id: Some("1".into()),
+                    snippet: String::new(),
+                    due: None,
+                    at: crate::clock::now_ms(),
+                    fingerprint: "fp-live-1".into(),
+                    open: None,
+                },
+                crate::for_you::Candidate {
+                    id: "source:live-mail:2".into(),
+                    kind: "source".into(),
+                    source: "live-mail".into(),
+                    title: "Invoice 2".into(),
+                    from: "Bob <b@example.com>".into(),
+                    from_address: Some("b@example.com".into()),
+                    raw_id: Some("2".into()),
+                    snippet: String::new(),
+                    due: None,
+                    at: crate::clock::now_ms(),
+                    fingerprint: "fp-live-2".into(),
+                    open: None,
+                },
+            ],
+        );
+        let _ = host.refresh_for_you(&crate::abort::Abort::new());
+
+        let (c_bad_act, _, e_bad_act) = run_cli(&env, &["act", "source:live-mail:1", "remove"]);
+        assert_eq!(c_bad_act, EXIT_USAGE);
+        assert!(
+            e_bad_act.contains("Allowed: archive, spam, trash, block") && e_bad_act.contains("Try: for-you act source:live-mail:1 archive"),
+            "{e_bad_act}"
+        );
+
+        let (c_live1, out_live1, err_live1) = run_cli(&env, &["act", "source:live-mail:1", "archive"]);
+        assert_eq!(c_live1, EXIT_SUCCESS, "stderr: {err_live1}");
+        assert!(out_live1.contains("Ran archive on source:live-mail:1") && out_live1.contains("Undo: for-you undo "), "{out_live1}");
+
+        let (c_live2, out_live2, err_live2) = run_cli(&env, &["act", "source:live-mail:2", "archive"]);
+        assert_eq!(c_live2, EXIT_SUCCESS, "stderr: {err_live2}");
+        assert!(out_live2.contains("Ran archive on source:live-mail:2") && out_live2.contains("Undo: for-you undo "), "{out_live2}");
+
+        let (c_log1, out_log1, err_log1) = run_cli(&env, &["log", "--limit", "1"]);
+        assert_eq!(c_log1, EXIT_SUCCESS, "stderr: {err_log1}");
+        assert!(out_log1.contains("showing 1 of 2 (pass --limit 2 for all)"), "{out_log1}");
 
         listening.close();
         host.shutdown();

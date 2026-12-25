@@ -157,9 +157,15 @@ pub(crate) fn extract_open_url(value: &Value) -> Option<String> {
     extract_url_matching(value, valid_open_url)
 }
 
-/// Derive a native Apple deep-link URL for macOS CLI adapters (`ghost-apple messages`,
-/// `ghost-apple mail`, `ghost-apple calendar`, `ghost-apple reminders`) when the payload
-/// does not already specify one.
+/// True when an `icloud` source should prefer native macOS Apple deep-link URLs
+/// (`messages://`, `message://`, `x-apple-reminderkit://`, `ical://`) over `icloud open <subcommand>:<id>`.
+pub(crate) fn prefers_native_open_url(source: &str, app: Option<&str>, subcommand: Option<&str>) -> bool {
+    app == Some("icloud") && (subcommand == Some("messages") || source == "imessage" || source.starts_with("apple-"))
+}
+
+/// Derive a native Apple deep-link URL for macOS `icloud` adapters (`icloud messages`,
+/// `icloud mail`, `icloud calendar`, `icloud reminders`) when the payload does not
+/// already specify one.
 pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id: Option<&str>, object: &Value) -> Option<String> {
     let field_str = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|k| match object.get(*k) {
@@ -169,12 +175,12 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
         })
     };
     let url = match (app, subcommand) {
-        ("ghost-apple", Some("messages")) => {
-            let chat = field_str(&["chatGUID", "chatIdentifier", "chat_identifier", "identifier", "guid", "sender", "chat_id"])
+        ("icloud", Some("messages")) => {
+            let chat = field_str(&["chat_identifier", "identifier", "guid", "sender", "chat_id"])
                 .or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("messages://open?chat={}", percent_encode_uri_component(&chat))
         }
-        ("ghost-apple", Some("mail")) => {
+        ("icloud", Some("mail")) => {
             let msg_id = field_str(&["message_id", "messageId"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             let bare = msg_id.trim().trim_start_matches('<').trim_end_matches('>').trim();
             if bare.is_empty() {
@@ -182,12 +188,12 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
             }
             format!("message://{}", percent_encode_uri_component(&format!("<{bare}>")))
         }
-        ("ghost-apple", Some("calendar")) => {
+        ("icloud", Some("calendar")) => {
             let ev_id =
-                field_str(&["eventIdentifier", "event_id", "id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+                field_str(&["event_id", "eventIdentifier", "id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("ical://ekevent/{}", percent_encode_uri_component(&ev_id))
         }
-        ("ghost-apple", Some("reminders")) => {
+        ("icloud", Some("reminders")) => {
             let rem_id = field_str(&["id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("x-apple-reminderkit://REMCDReminder/{}", percent_encode_uri_component(&rem_id))
         }
@@ -1576,6 +1582,9 @@ fn format_grouped_chat_snippet(group: &[&InboxItem]) -> String {
 }
 
 fn inbox_open_target(item: &InboxItem) -> Option<OpenTarget> {
+    if let Some(url) = item.url.as_ref().filter(|u| valid_native_open_url(u)) {
+        return Some(OpenTarget::Url(url.clone()));
+    }
     match (&item.app, &item.open_id) {
         (Some(app), Some(open_id)) if OPEN_APPS.contains(&app.as_str()) && valid_open_arg(open_id) => {
             Some(OpenTarget::App { app: app.clone(), id: open_id.clone() })
@@ -7785,13 +7794,13 @@ mod tests {
             assert!(!valid_open_url(bad), "expected valid_open_url to reject {bad}");
         }
 
-        // 2. Reversible actions (`archive`, `trash`, `undo`, `done`, `snooze`, `dismiss`) via single `ghost-apple` stub.
+        // 2. Reversible actions (`archive`, `trash`, `undo`, `done`, `snooze`, `dismiss`) via unified `icloud` stub.
         let scratch = Scratch::new();
         let bin = scratch.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let log_file = scratch.0.join("actions.log");
-        let stub = bin.join("ghost-apple");
-        std::fs::write(&stub, format!("#!/bin/sh\nprintf 'ghost-apple %s\\n' \"$*\" >> '{}'\n", log_file.display())).unwrap();
+        let stub = bin.join("icloud");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf 'icloud %s\\n' \"$*\" >> '{}'\n", log_file.display())).unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = Env::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()))]);
 
@@ -7898,18 +7907,16 @@ mod tests {
         );
 
         let abort = Abort::new();
-        // Apple Mail archive + undo, and trash + undo.
+        // Apple Mail archive + undo, and trash (`icloud mail delete --yes` moves to Mail Trash).
         let mail_arch = store.act("source:apple-mail:101", "archive", &sources, &env, &scratch.0, &abort).unwrap();
         assert!(mail_arch.can_undo);
         let mail_arch_undone = store.undo(&mail_arch.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
         assert!(mail_arch_undone.undone);
 
         let mail_trash = store.act("source:apple-mail:102", "trash", &sources, &env, &scratch.0, &abort).unwrap();
-        assert!(mail_trash.can_undo);
-        let mail_trash_undone = store.undo(&mail_trash.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
-        assert!(mail_trash_undone.undone);
+        assert!(!mail_trash.can_undo);
 
-        // Apple Reminders complete (`archive`) + undo (`uncomplete`).
+        // Apple Reminders complete (`--done`) + undo (`--undone`).
         let rem_comp = store.act("source:apple-reminders:REM-101", "archive", &sources, &env, &scratch.0, &abort).unwrap();
         assert!(rem_comp.can_undo);
         let rem_undone = store.undo(&rem_comp.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
@@ -7929,12 +7936,11 @@ mod tests {
         assert_eq!(
             cmds,
             vec![
-                "ghost-apple mail archive 101",
-                "ghost-apple mail unarchive 101",
-                "ghost-apple mail trash 102",
-                "ghost-apple mail untrash 102",
-                "ghost-apple reminders complete REM-101",
-                "ghost-apple reminders uncomplete REM-101",
+                "icloud mail edit 101 --mailbox archive",
+                "icloud mail edit 101 --mailbox inbox",
+                "icloud mail delete 102 --yes",
+                "icloud reminders edit REM-101 --done",
+                "icloud reminders edit REM-101 --undone",
             ]
         );
     }

@@ -26,9 +26,9 @@ pub enum ClientError {
 impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreachable(why) => write!(f, "cannot reach for-youd: {why}"),
+            Self::Unreachable(why) => f.write_str(why),
             Self::Unauthorized { token_path } => {
-                write!(f, "unauthorized; run `for-youd api-token` as the machine owner (token file: {})", token_path.display())
+                write!(f, "for-youd rejected the API token ({}). Try: for-youd api-token", token_path.display())
             }
             Self::Status { message, .. } | Self::Configuration(message) | Self::Protocol(message) => f.write_str(message),
         }
@@ -72,11 +72,23 @@ impl Client {
     }
 
     fn unreachable(&self, error: &io::Error) -> ClientError {
-        let why = match error.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => "the request timed out".to_string(),
-            _ => error.to_string(),
+        #[cfg(target_os = "macos")]
+        const START_CMD: &str = "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist";
+        #[cfg(not(target_os = "macos"))]
+        const START_CMD: &str = "systemctl --user enable --now for-youd.service";
+
+        let msg = match error.kind() {
+            io::ErrorKind::ConnectionRefused => {
+                format!("for-youd is not running on {}. Try: {START_CMD}", self.address)
+            }
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                format!("for-youd timed out on {}. Try: for-you status (or start it: {START_CMD})", self.address)
+            }
+            _ => {
+                format!("cannot reach for-youd on {} ({error}). Try: {START_CMD}", self.address)
+            }
         };
-        ClientError::Unreachable(why)
+        ClientError::Unreachable(msg)
     }
 
     fn parse_body(text: String) -> Result<Value, ClientError> {

@@ -6,7 +6,7 @@
 class ForYou < Formula
   desc "Local-first decision-model triage hub (for-youd + for-you CLI)"
   homepage "https://github.com/ferdousbhai/for-you"
-  version "0.3.1"
+  version "0.3.2"
   license "Apache-2.0"
 
   on_macos do

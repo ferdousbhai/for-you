@@ -123,8 +123,8 @@ pub const APPS: &[AppSpec] = &[
         aliases: &["apple", "notes"],
         sync_service: None,
         install: InstallKind::IcloudCore,
-        auth_hint: "icloud auth login",
-        auth_argv: &["icloud", "auth", "login"],
+        auth_hint: "icloud auth sign-in",
+        auth_argv: &["icloud", "auth", "sign-in"],
         oauth_url: None,
         event_names: &["icloud-mail", "icloud-calendar", "icloud-reminders"],
         source_names: &["icloud-mail", "icloud-cal"],
@@ -194,11 +194,11 @@ pub const APPS: &[AppSpec] = &[
         id: "imessage",
         group: "chats",
         label: "iMessage & SMS (Apple Messages)",
-        cli: "ghost-apple",
+        cli: "icloud",
         aliases: &["messages", "sms", "apple-messages"],
         sync_service: None,
         install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
-        auth_hint: "ghost-apple messages chats --limit 1 --json",
+        auth_hint: "icloud messages chats --limit 1 --quiet",
         auth_argv: &[],
         oauth_url: None,
         event_names: &[],
@@ -209,11 +209,11 @@ pub const APPS: &[AppSpec] = &[
         id: "apple-mail",
         group: "mail",
         label: "Apple Mail (macOS)",
-        cli: "ghost-apple",
+        cli: "icloud",
         aliases: &["mail-app", "applemail"],
         sync_service: None,
         install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
-        auth_hint: "ghost-apple mail list --unread --limit 1 --json",
+        auth_hint: "icloud mail list --unread --limit 1 --quiet",
         auth_argv: &[],
         oauth_url: None,
         event_names: &[],
@@ -224,11 +224,11 @@ pub const APPS: &[AppSpec] = &[
         id: "apple-reminders",
         group: "tasks",
         label: "Apple Reminders (macOS)",
-        cli: "ghost-apple",
+        cli: "icloud",
         aliases: &["apple-tasks", "reminders-app"],
         sync_service: None,
         install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
-        auth_hint: "ghost-apple reminders list --json",
+        auth_hint: "icloud reminders list --quiet",
         auth_argv: &[],
         oauth_url: None,
         event_names: &[],
@@ -239,11 +239,11 @@ pub const APPS: &[AppSpec] = &[
         id: "apple-calendar",
         group: "calendar",
         label: "Apple Calendar (macOS)",
-        cli: "ghost-apple",
+        cli: "icloud",
         aliases: &["cal-app", "applecal", "ical"],
         sync_service: None,
         install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
-        auth_hint: "ghost-apple calendar list --range today --json",
+        auth_hint: "icloud calendar list --range today --quiet",
         auth_argv: &[],
         oauth_url: None,
         event_names: &[],
@@ -310,6 +310,14 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
     }
 }
 
+fn icloud_mail_actions() -> Value {
+    json!({
+        "archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "archive"],
+        "undo_archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "inbox"],
+        "trash": ["icloud", "mail", "delete", "{id}", "--yes"]
+    })
+}
+
 /// Default `sources` entries Ghost adds when connecting `app_id`.
 /// Every source with destructive actions starts in `"dryRun": true` shadow mode.
 pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
@@ -321,10 +329,7 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                     "command": ["icloud", "mail", "list", "--unread", "--quiet"],
                     "every": "5m",
                     "on": "icloud-mail",
-                    "actions": {
-                        "archive": ["icloud", "mail", "edit", "{id}", "--mailbox", "archive"],
-                        "trash": ["icloud", "mail", "delete", "{id}"]
-                    },
+                    "actions": icloud_mail_actions(),
                     "auto": { "archive": 0.90 },
                     "dryRun": true
                 }),
@@ -417,21 +422,16 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "imessage" => BTreeMap::from([(
             "imessage".into(),
             json!({
-                "command": ["ghost-apple", "messages", "chats", "--limit", "20", "--json"],
+                "command": ["icloud", "messages", "chats", "--limit", "20", "--quiet"],
                 "every": "2m"
             }),
         )]),
         "apple-mail" => BTreeMap::from([(
             "apple-mail".into(),
             json!({
-                "command": ["ghost-apple", "mail", "list", "--unread", "--json"],
+                "command": ["icloud", "mail", "list", "--unread", "--quiet"],
                 "every": "5m",
-                "actions": {
-                    "archive": ["ghost-apple", "mail", "archive", "{id}"],
-                    "undo_archive": ["ghost-apple", "mail", "unarchive", "{id}"],
-                    "trash": ["ghost-apple", "mail", "trash", "{id}"],
-                    "undo_trash": ["ghost-apple", "mail", "untrash", "{id}"]
-                },
+                "actions": icloud_mail_actions(),
                 "auto": { "archive": 0.90 },
                 "dryRun": true
             }),
@@ -439,12 +439,12 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "apple-reminders" => BTreeMap::from([(
             "apple-reminders".into(),
             json!({
-                "command": ["ghost-apple", "reminders", "list", "--json"],
+                "command": ["icloud", "reminders", "list", "--quiet"],
                 "every": "5m",
                 "openUrl": "x-apple-reminderkit://REMCDReminder/{id}",
                 "actions": {
-                    "archive": ["ghost-apple", "reminders", "complete", "{id}"],
-                    "undo_archive": ["ghost-apple", "reminders", "uncomplete", "{id}"]
+                    "archive": ["icloud", "reminders", "edit", "{id}", "--done"],
+                    "undo_archive": ["icloud", "reminders", "edit", "{id}", "--undone"]
                 },
                 "dryRun": true
             }),
@@ -452,7 +452,7 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "apple-calendar" => BTreeMap::from([(
             "apple-calendar".into(),
             json!({
-                "command": ["ghost-apple", "calendar", "list", "--range", "today", "--json"],
+                "command": ["icloud", "calendar", "list", "--range", "today", "--quiet"],
                 "every": "15m",
                 "openUrl": "ical://ekevent/{id}"
             }),
@@ -712,6 +712,7 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
         "whatsapp" | "telegram" | "signal" => probe_messages_doctor(spec.cli, env),
         "icloud" => match run_quick(&["icloud", "auth", "status", "--json"], env) {
             Some((_, stdout, _)) => match serde_json::from_str::<Value>(&stdout) {
+                Ok(v) if v["data"]["mode"].as_str() == Some("macos_local") => (false, None, "macOS uses native Apple adapters".to_string()),
                 Ok(v) if v["data"]["signed_in"] == Value::Bool(true) => {
                     let who = v["data"]["apple_id"].as_str().unwrap_or("signed in").to_string();
                     (true, None, who)
@@ -765,22 +766,22 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
             }
             _ => (false, None, "not signed in".to_string()),
         },
-        "imessage" => match run_quick(&["ghost-apple", "messages", "chats", "--limit", "1", "--json"], env) {
+        "imessage" => match run_quick(&["icloud", "messages", "chats", "--limit", "1", "--quiet"], env) {
             Some((0, _, _)) => (true, None, "Messages database readable".to_string()),
             Some(_) => (false, None, "needs Full Disk Access".to_string()),
             None => (false, None, "check timed out".to_string()),
         },
-        "apple-mail" => match run_quick(&["ghost-apple", "mail", "list", "--unread", "--limit", "1", "--json"], env) {
+        "apple-mail" => match run_quick(&["icloud", "mail", "list", "--unread", "--limit", "1", "--quiet"], env) {
             Some((0, _, _)) => (true, None, "Apple Mail ready".to_string()),
             Some(_) => (false, None, "needs Mail access".to_string()),
             None => (false, None, "check timed out".to_string()),
         },
-        "apple-reminders" => match run_quick(&["ghost-apple", "reminders", "list", "--json"], env) {
+        "apple-reminders" => match run_quick(&["icloud", "reminders", "list", "--quiet"], env) {
             Some((0, _, _)) => (true, None, "Reminders ready".to_string()),
             Some(_) => (false, None, "needs Reminders permission".to_string()),
             None => (false, None, "check timed out".to_string()),
         },
-        "apple-calendar" => match run_quick(&["ghost-apple", "calendar", "list", "--range", "today", "--json"], env) {
+        "apple-calendar" => match run_quick(&["icloud", "calendar", "list", "--range", "today", "--quiet"], env) {
             Some((0, _, _)) => (true, None, "Apple Calendar ready".to_string()),
             Some(_) => (false, None, "needs Calendar access".to_string()),
             None => (false, None, "check timed out".to_string()),
@@ -791,21 +792,34 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
     AppStatus { spec, installed: true, authenticated, sync_running, configured, detail }
 }
 
+/// True when `icloud` on `PATH` is the macOS local helper (`mode == "macos_local"`),
+/// avoiding false-positive macOS adapter rows when Linux `icloud-for-omarchy` is installed.
+fn has_macos_icloud_cli(env: &Env) -> bool {
+    if which("icloud", env).is_none() {
+        return false;
+    }
+    run_quick(&["icloud", "auth", "status", "--json"], env)
+        .and_then(|(_, stdout, _)| serde_json::from_str::<Value>(&stdout).ok())
+        .is_some_and(|v| v["data"]["mode"].as_str() == Some("macos_local"))
+}
+
 /// Probe relevant companion apps in parallel (<400 ms typical).
 /// macOS-only native Apple adapters are always shown on macOS, and are also probed on non-macOS
-/// hosts when their CLI is explicitly on `PATH` or already wired in `config.json`.
+/// hosts when the macOS `icloud` helper (`mode: "macos_local"`) is on `PATH` or already wired in `config.json`.
 pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
     let cfg_path = config::config_path(env, home);
     let configured_events: BTreeSet<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
     let configured_sources: BTreeSet<String> = config::read_sources(&cfg_path).unwrap_or_default().into_keys().collect();
+    let macos_icloud = cfg!(target_os = "macos") || has_macos_icloud_cli(env);
     let active_specs: Vec<&'static AppSpec> = APPS
         .iter()
         .filter(|spec| {
-            !spec.macos_only
-                || cfg!(target_os = "macos")
-                || which(spec.cli, env).is_some()
-                || spec.event_names.iter().any(|n| configured_events.contains(*n))
-                || spec.source_names.iter().any(|n| configured_sources.contains(*n))
+            let configured =
+                spec.event_names.iter().any(|n| configured_events.contains(*n)) || spec.source_names.iter().any(|n| configured_sources.contains(*n));
+            if spec.id == "icloud" && macos_icloud {
+                return configured;
+            }
+            !spec.macos_only || macos_icloud || configured
         })
         .collect();
     std::thread::scope(|scope| {
@@ -1355,34 +1369,43 @@ esac
 
     #[test]
     fn macos_adapters_probe_install_plan_config_and_launchd_plist() {
-        // 1. Selection & batched Homebrew install plan (zero sudo, single deduplicated Ghost cask, zero 3rd-party Mac wrappers).
+        // 1. Selection & batched Homebrew install plan (zero sudo, single deduplicated Ghost cask, unified `icloud` CLI).
         let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &[]).unwrap();
         assert_eq!(picked.iter().map(|a| a.id).collect::<Vec<_>>(), ["imessage", "apple-mail", "apple-reminders", "apple-calendar"]);
-        assert!(picked.iter().all(|a| a.cli == "ghost-apple"));
+        assert!(picked.iter().all(|a| a.cli == "icloud"));
+        assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
         assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
         assert_eq!(find_app("sms").map(|a| a.id), Some("imessage"));
         assert_eq!(find_app("apple-tasks").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("reminders-app").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));
         assert_eq!(find_app("mail-app").map(|a| a.id), Some("apple-mail"));
-        for removed in ["imsg", "remindctl", "memo", "intents-mcp"] {
-            assert!(find_app(removed).is_none(), "removed 3rd-party Mac CLI {removed} must not resolve");
+        for removed in ["ghost-apple", "imsg", "remindctl", "memo", "intents-mcp"] {
+            assert!(find_app(removed).is_none(), "removed CLI {removed} must not resolve");
             assert!(APPS.iter().all(|a| a.cli != removed), "APPS must not depend on {removed}");
         }
-        assert!(default_events_for("imessage").is_empty(), "ghost-apple messages is snapshot-polled only");
+        assert!(default_events_for("imessage").is_empty(), "icloud messages is snapshot-polled only");
         let msg_src = default_sources_for("imessage");
-        assert_eq!(msg_src["imessage"]["command"], json!(["ghost-apple", "messages", "chats", "--limit", "20", "--json"]));
+        assert_eq!(msg_src["imessage"]["command"], json!(["icloud", "messages", "chats", "--limit", "20", "--quiet"]));
+        let mail_src = default_sources_for("apple-mail");
+        assert_eq!(mail_src["apple-mail"]["command"], json!(["icloud", "mail", "list", "--unread", "--quiet"]));
+        assert_eq!(mail_src["apple-mail"]["actions"]["archive"], json!(["icloud", "mail", "edit", "{id}", "--mailbox", "archive"]));
+        assert_eq!(mail_src["apple-mail"]["actions"]["undo_archive"], json!(["icloud", "mail", "edit", "{id}", "--mailbox", "inbox"]));
+        assert_eq!(mail_src["apple-mail"]["actions"]["trash"], json!(["icloud", "mail", "delete", "{id}", "--yes"]));
+        assert_eq!(default_sources_for("icloud")["icloud-mail"]["actions"], mail_src["apple-mail"]["actions"]);
         let rem_src = default_sources_for("apple-reminders");
-        assert_eq!(rem_src["apple-reminders"]["command"], json!(["ghost-apple", "reminders", "list", "--json"]));
-        assert_eq!(rem_src["apple-reminders"]["actions"]["archive"], json!(["ghost-apple", "reminders", "complete", "{id}"]));
-        assert_eq!(rem_src["apple-reminders"]["actions"]["undo_archive"], json!(["ghost-apple", "reminders", "uncomplete", "{id}"]));
+        assert_eq!(rem_src["apple-reminders"]["command"], json!(["icloud", "reminders", "list", "--quiet"]));
+        assert_eq!(rem_src["apple-reminders"]["actions"]["archive"], json!(["icloud", "reminders", "edit", "{id}", "--done"]));
+        assert_eq!(rem_src["apple-reminders"]["actions"]["undo_archive"], json!(["icloud", "reminders", "edit", "{id}", "--undone"]));
         assert!(rem_src["apple-reminders"]["actions"].get("trash").is_none());
+        let cal_src = default_sources_for("apple-calendar");
+        assert_eq!(cal_src["apple-calendar"]["command"], json!(["icloud", "calendar", "list", "--range", "today", "--quiet"]));
 
         let plan = build_install_plan(&picked);
         assert!(!plan.needs_sudo);
         assert_eq!(plan.command.as_deref(), Some("brew install --cask ferdousbhai/tap/ghost"));
 
-        // 2. Probing a single stub `ghost-apple` on a scratch PATH reports ready vs TCC-denied accurately without touching live services.
+        // 2. Probing a single unified `icloud` stub (`mode: "macos_local"`) on a scratch PATH reports ready vs TCC-denied accurately.
         let dir = std::env::temp_dir().join(format!("for-you-macos-probe-{}", crate::random::uuid()));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1391,7 +1414,10 @@ esac
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        write_stub("ghost-apple", "printf '[]\\n'");
+        write_stub(
+            "icloud",
+            "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  *) printf '[]\\n' ;;\nesac",
+        );
 
         let env = Env::from([
             ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
@@ -1399,15 +1425,18 @@ esac
             ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
         ]);
         let statuses = probe_apps(&env, &dir);
+        assert!(statuses.iter().all(|s| s.spec.id != "icloud"), "macOS icloud must not surface Linux icloud adapter: {statuses:?}");
         for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
             let st = statuses.iter().find(|s| s.spec.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(st.installed && st.authenticated, "expected {id} ready, got {st:?}");
         }
+        assert_eq!(find_app("icloud").map(|a| a.auth_hint), Some("icloud auth sign-in"));
+        assert_eq!(find_app("icloud").map(|a| a.auth_argv), Some(&["icloud", "auth", "sign-in"][..]));
 
         // Denied FDA/TCC exits status 1 with JSON error on stderr and empty stdout.
         write_stub(
-            "ghost-apple",
-            "case \"$1\" in\n  messages|reminders) printf '{\"error\":\"permission denied\"}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
+            "icloud",
+            "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  messages|reminders) printf '{\"ok\":false,\"error\":{\"code\":\"tcc_denied\",\"message\":\"permission denied\"}}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
         );
         let denied = probe_apps(&env, &dir);
         let msg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
@@ -1418,6 +1447,20 @@ esac
         assert!(mail_st.installed && mail_st.authenticated);
         let cal_st = denied.iter().find(|s| s.spec.id == "apple-calendar").unwrap();
         assert!(cal_st.installed && cal_st.authenticated);
+
+        // On Linux, a Linux `icloud` CLI (no `mode: "macos_local"`) must NOT surface macOS-only adapters.
+        #[cfg(not(target_os = "macos"))]
+        {
+            write_stub(
+                "icloud",
+                "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"apple_id\":\"owner@example.com\"}}\\n' ;;\n  *) printf '[]\\n' ;;\nesac",
+            );
+            let linux_statuses = probe_apps(&env, &dir);
+            assert!(linux_statuses.iter().any(|s| s.spec.id == "icloud" && s.authenticated));
+            for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+                assert!(linux_statuses.iter().all(|s| s.spec.id != id), "Linux icloud must not show macOS-only {id}");
+            }
+        }
 
         // 3. Validate contrib/launchd/com.ferdousbhai.for-youd.plist contains required LaunchAgent keys.
         let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/launchd/com.ferdousbhai.for-youd.plist");

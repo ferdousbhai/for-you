@@ -10,8 +10,8 @@ use crate::config::{ConfigStore, SourceConfig};
 use crate::env::Env;
 use crate::for_you::{
     Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id,
-    derive_native_open_url, extract_email_addr, extract_native_open_url, extract_open_url, fnv1a_hex, percent_encode_uri_component, valid_open_arg,
-    valid_open_url,
+    derive_native_open_url, extract_email_addr, extract_native_open_url, extract_open_url, fnv1a_hex, percent_encode_uri_component,
+    prefers_native_open_url, valid_open_arg, valid_open_url,
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
@@ -40,16 +40,13 @@ const ID_KEYS: &[&str] = &[
     "message_id",
     "messageId",
     "chat_id",
-    "rowID",
-    "chatRowID",
     "guid",
     "resourceName",
     "number",
 ];
 const CONTAINER_ARRAY_KEYS: &[&str] =
     &["postings", "threads", "items", "events", "notifications", "entries", "results", "records", "topics", "emails", "reminders", "chats"];
-const TITLE_KEYS: &[&str] =
-    &["subject", "title", "name", "summary", "displayName", "text", "snippet", "last_message", "lastMessage", "lastMessageText"];
+const TITLE_KEYS: &[&str] = &["subject", "title", "name", "summary", "displayName", "text", "snippet", "last_message", "lastMessage"];
 const FROM_KEYS: &[&str] = &[
     "from",
     "sender",
@@ -63,31 +60,16 @@ const FROM_KEYS: &[&str] = &[
     "chat",
     "identifier",
     "chat_identifier",
-    "chatIdentifier",
     "list",
     "listName",
     "list_name",
 ];
-const SNIPPET_KEYS: &[&str] = &[
-    "snippet",
-    "preview",
-    "text",
-    "last_message",
-    "lastMessage",
-    "lastMessageText",
-    "reason",
-    "notes",
-    "location",
-    "body",
-    "description",
-    "summary",
-];
+const SNIPPET_KEYS: &[&str] =
+    &["snippet", "preview", "text", "last_message", "lastMessage", "reason", "notes", "location", "body", "description", "summary"];
 const AT_KEYS: &[&str] = &[
     "at",
     "last_at",
     "last_message_at",
-    "lastMessageAtMs",
-    "sentAtMs",
     "received_at",
     "receivedAt",
     "updated_at",
@@ -97,10 +79,9 @@ const AT_KEYS: &[&str] = &[
     "start",
     "starts_at",
     "startDate",
+    "due_at",
     "dueDate",
     "due_date",
-    "dueAtMs",
-    "dueISO",
     "active_at",
     "created_at",
     "createdAt",
@@ -280,10 +261,7 @@ fn latest_message_from_me(object: &Value) -> bool {
     let Some(msg) = object.get("messages").and_then(Value::as_array).and_then(|arr| arr.last()) else {
         return false;
     };
-    if msg.get("from_me") == Some(&Value::Bool(true))
-        || msg.get("is_from_me") == Some(&Value::Bool(true))
-        || msg.get("isFromMe") == Some(&Value::Bool(true))
-    {
+    if msg.get("from_me") == Some(&Value::Bool(true)) || msg.get("is_from_me") == Some(&Value::Bool(true)) {
         return true;
     }
     // Gmail threads matching `is:unread in:inbox` stay unread if the owner or another agent
@@ -331,8 +309,6 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
     if map.get("event").is_some_and(|v| v == "error")
         || map.get("from_me") == Some(&Value::Bool(true))
         || map.get("is_from_me") == Some(&Value::Bool(true))
-        || map.get("isFromMe") == Some(&Value::Bool(true))
-        || map.get("lastMessageFromMe") == Some(&Value::Bool(true))
         || map.get("done") == Some(&Value::Bool(true))
         || map.get("isCompleted") == Some(&Value::Bool(true))
         || map.get("completed") == Some(&Value::Bool(true))
@@ -376,7 +352,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .map(|s| clean_line(&s, MAX_SNIPPET))
         .find(|s| !s.is_empty() && *s != title)
         .unwrap_or_default();
-    let due = ["due", "dueDate", "due_date", "dueISO", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
+    let due = ["due", "dueDate", "due_date", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
     let at = AT_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(when_ms))
@@ -397,19 +373,24 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .unwrap_or_else(|| fnv1a_hex(&[ctx.source, &title, &from])[..12].to_string());
     let clean_key = clean_line(&item_key, 120);
     let id = format!("source:{}:{clean_key}", ctx.source);
-    let open = ctx
-        .app
-        .and_then(|a| {
-            raw_id
-                .as_deref()
-                .and_then(|rid| derive_app_open_id(a, ctx.subcommand, rid, object))
-                .map(|oid| OpenTarget::App { app: a.to_string(), id: oid })
+    let open = native_url
+        .map(OpenTarget::Url)
+        .or_else(|| ctx.open_url.and_then(|tpl| expand_open_url(tpl, raw_id.as_deref())).map(OpenTarget::Url))
+        .or_else(|| {
+            prefers_native_open_url(ctx.source, ctx.app, ctx.subcommand)
+                .then(|| ctx.app.and_then(|a| derive_native_open_url(a, ctx.subcommand, raw_id.as_deref(), object)))
+                .flatten()
+                .map(OpenTarget::Url)
         })
-        .or_else(|| native_url.map(OpenTarget::Url))
-        .or_else(|| match ctx.open_url {
-            Some(tpl) => expand_open_url(tpl, raw_id.as_deref()).map(OpenTarget::Url),
-            None => ctx.app.and_then(|a| derive_native_open_url(a, ctx.subcommand, raw_id.as_deref(), object)).or(url).map(OpenTarget::Url),
-        });
+        .or_else(|| {
+            ctx.app.and_then(|a| {
+                raw_id
+                    .as_deref()
+                    .and_then(|rid| derive_app_open_id(a, ctx.subcommand, rid, object))
+                    .map(|oid| OpenTarget::App { app: a.to_string(), id: oid })
+            })
+        })
+        .or_else(|| url.map(OpenTarget::Url));
     let due_str = due.as_deref().unwrap_or("");
     let fp = fnv1a_hex(&["source", ctx.source, &clean_key, &title, &from, &snippet, due_str]);
     let cand = Candidate {
@@ -2511,49 +2492,46 @@ mod tests {
     fn extracts_macos_imessage_apple_mail_reminders_and_calendar_adapters() {
         use std::os::unix::fs::PermissionsExt;
 
-        // 1. iMessage (`ghost-apple messages chats --limit 20 --json`): honors explicit `deepLink`, derives fallback `messages://open?chat=...`, and skips `lastMessageFromMe: true`.
-        let msg_cmd: Vec<String> = ["ghost-apple", "messages", "chats", "--limit", "20", "--json"].map(str::to_string).to_vec();
+        // 1. iMessage (`icloud messages chats --limit 20 --quiet`): honors explicit `deep_link`, derives fallback `messages://open?chat=...`, and skips `from_me: true`.
+        let msg_cmd: Vec<String> = ["icloud", "messages", "chats", "--limit", "20", "--quiet"].map(str::to_string).to_vec();
         let msg_out = json!([
             {
-                "chatIdentifier": "+14155551212",
-                "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
-                "displayName": "Alice",
-                "guid": "iMessage;-;+14155551212",
-                "isGroup": false,
-                "lastMessageAtMs": 1_766_563_200_000i64,
-                "lastMessageFromMe": false,
-                "lastMessageText": "Dinner at 7?",
+                "id": "42",
+                "chat_identifier": "+14155551212",
+                "name": "Alice",
+                "service": "iMessage",
+                "is_group": false,
                 "participants": ["+14155551212"],
-                "rowID": 42,
-                "serviceName": "iMessage",
-                "unreadCount": 2
+                "last_message": "Dinner at 7?",
+                "last_at": 1_766_563_200_000i64,
+                "from_me": false,
+                "unread_count": 2,
+                "deep_link": "messages://open?chat=iMessage;-;%2B14155551212"
             },
             {
-                "chatIdentifier": "+14155553333",
-                "displayName": "Clara",
-                "guid": "iMessage;-;+14155553333",
-                "isGroup": false,
-                "lastMessageAtMs": 1_766_563_300_000i64,
-                "lastMessageFromMe": false,
-                "lastMessageText": "See you soon",
+                "id": "44",
+                "chat_identifier": "+14155553333",
+                "name": "Clara",
+                "service": "iMessage",
+                "is_group": false,
                 "participants": ["+14155553333"],
-                "rowID": 44,
-                "serviceName": "iMessage",
-                "unreadCount": 1
+                "last_message": "See you soon",
+                "last_at": 1_766_563_300_000i64,
+                "from_me": false,
+                "unread_count": 1
             },
             {
-                "chatIdentifier": "+14155559999",
-                "deepLink": "messages://open?chat=iMessage;-;%2B14155559999",
-                "displayName": "Bob",
-                "guid": "iMessage;-;+14155559999",
-                "isGroup": false,
-                "lastMessageAtMs": 1_766_563_500_000i64,
-                "lastMessageFromMe": true,
-                "lastMessageText": "Sounds good!",
+                "id": "43",
+                "chat_identifier": "+14155559999",
+                "name": "Bob",
+                "service": "iMessage",
+                "is_group": false,
                 "participants": ["+14155559999"],
-                "rowID": 43,
-                "serviceName": "iMessage",
-                "unreadCount": 0
+                "last_message": "Sounds good!",
+                "last_at": 1_766_563_500_000i64,
+                "from_me": true,
+                "unread_count": 0,
+                "deep_link": "messages://open?chat=iMessage;-;%2B14155559999"
             }
         ])
         .to_string();
@@ -2568,34 +2546,30 @@ mod tests {
         assert_eq!(msg_items[1].raw_id.as_deref(), Some("44"));
         assert_eq!(msg_items[1].open, Some(OpenTarget::Url("messages://open?chat=%2B14155553333".into())));
 
-        // 1b. iMessage history (`ghost-apple messages history --chat 42 --json`) skips `isFromMe: true` and uses `sentAtMs`.
-        let hist_cmd: Vec<String> = ["ghost-apple", "messages", "history", "--chat", "42", "--json"].map(str::to_string).to_vec();
+        // 1b. iMessage history (`icloud messages history --chat 42 --quiet`) skips `from_me: true` and uses `at`.
+        let hist_cmd: Vec<String> = ["icloud", "messages", "history", "--chat", "42", "--quiet"].map(str::to_string).to_vec();
         let hist_out = json!([
             {
-                "chatGUID": "iMessage;-;+14155551212",
-                "chatIdentifier": "+14155551212",
-                "chatRowID": 42,
-                "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
-                "guid": "p:0/ABCD",
-                "isFromMe": false,
-                "isRead": false,
-                "rowID": 101,
+                "id": "101",
+                "chat_id": "42",
+                "chat_identifier": "+14155551212",
                 "sender": "+14155551212",
-                "sentAtMs": 1_766_563_200_000i64,
-                "serviceName": "iMessage",
-                "text": "On my way"
+                "from_me": false,
+                "unread": true,
+                "at": 1_766_563_200_000i64,
+                "service": "iMessage",
+                "text": "On my way",
+                "deep_link": "messages://open?chat=iMessage;-;%2B14155551212"
             },
             {
-                "chatGUID": "iMessage;-;+14155551212",
-                "chatIdentifier": "+14155551212",
-                "chatRowID": 42,
-                "guid": "p:0/EFGH",
-                "isFromMe": true,
-                "isRead": true,
-                "rowID": 102,
+                "id": "102",
+                "chat_id": "42",
+                "chat_identifier": "+14155551212",
                 "sender": "+14155551212",
-                "sentAtMs": 1_766_563_260_000i64,
-                "serviceName": "iMessage",
+                "from_me": true,
+                "unread": false,
+                "at": 1_766_563_260_000i64,
+                "service": "iMessage",
                 "text": "Great!"
             }
         ])
@@ -2608,57 +2582,71 @@ mod tests {
         assert_eq!(hist_items[0].at, 1_766_563_200_000);
         assert_eq!(hist_items[0].open, Some(OpenTarget::Url("messages://open?chat=iMessage;-;%2B14155551212".into())));
 
-        // 2. Apple Mail (`ghost-apple mail list --unread --json`): derives `message://%3C...%3E` and honors explicit `open_url`.
-        let mail_cmd: Vec<String> = ["ghost-apple", "mail", "list", "--unread", "--json"].map(str::to_string).to_vec();
+        // 2. Apple Mail (`icloud mail list --unread --quiet`): shared Linux/macOS schema; macOS derives `message://%3C...%3E` and honors `deep_link`.
+        let mail_cmd: Vec<String> = ["icloud", "mail", "list", "--unread", "--quiet"].map(str::to_string).to_vec();
         let mail_out = json!([
             {
-                "id": "101",
-                "message_id": "<invoice-42@acme.example>",
+                "id": "invoice-42@acme.example",
                 "subject": "December invoice",
-                "from": "Billing <billing@acme.example>",
+                "folder": "inbox",
                 "snippet": "Please confirm wire details",
-                "received_at": "2026-12-24T07:30:00Z"
+                "from": { "name": "Billing", "email": "billing@acme.example" },
+                "message_count": 1,
+                "unread": true,
+                "flagged": false,
+                "last_at": 1_766_561_400_000i64
             },
             {
-                "id": "102",
+                "id": "flight-102@air.example",
                 "subject": "Flight itinerary",
-                "from": "Airline <noreply@air.example>",
+                "folder": "inbox",
                 "snippet": "Gate B12 boarding at 09:40",
-                "date": "2026-12-24T07:45:00Z",
-                "open_url": "message://%3Cflight-102%40air.example%3E"
+                "from": { "name": "Airline", "email": "noreply@air.example" },
+                "message_count": 1,
+                "unread": true,
+                "flagged": false,
+                "last_at": 1_766_562_300_000i64,
+                "deep_link": "message://%3Cflight-102%40air.example%3E"
             }
         ])
         .to_string();
         let mail_items = extract_polled_items("apple-mail", &mail_cmd, None, None, &mail_out);
         assert_eq!(mail_items.len(), 2);
+        assert_eq!(mail_items[0].from, "Billing");
         assert_eq!(mail_items[0].from_address.as_deref(), Some("billing@acme.example"));
+        assert_eq!(mail_items[0].at, 1_766_561_400_000);
         assert_eq!(mail_items[0].open, Some(OpenTarget::Url("message://%3Cinvoice-42%40acme.example%3E".into())));
         assert_eq!(mail_items[1].open, Some(OpenTarget::Url("message://%3Cflight-102%40air.example%3E".into())));
 
-        // 3. Apple Reminders (`ghost-apple reminders list --json` / `today --json`): skips `isCompleted: true`, extracts `dueISO`/`dueAtMs` + `list`, opens `x-apple-reminderkit://`.
-        let rem_cmd: Vec<String> = ["ghost-apple", "reminders", "list", "--json"].map(str::to_string).to_vec();
+        // Same payload on Linux `icloud-mail` (without `deep_link`) opens via `icloud open mail:<id>`.
+        let linux_mail_items = extract_polled_items("icloud-mail", &mail_cmd, None, None, &mail_out);
+        assert_eq!(linux_mail_items[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:invoice-42@acme.example".into() }));
+
+        // 3. Apple Reminders (`icloud reminders list --quiet`): shared Linux/macOS schema; skips `done: true`, extracts `due`/`due_at` + `list`, opens `x-apple-reminderkit://`.
+        let rem_cmd: Vec<String> = ["icloud", "reminders", "list", "--quiet"].map(str::to_string).to_vec();
         let rem_out = json!([
             {
-                "deepLink": "x-apple-reminderkit://REMCDReminder/REM-UUID-101",
-                "dueAtMs": 1_766_653_200_000i64,
-                "dueISO": "2026-12-25T09:00:00Z",
                 "id": "REM-UUID-101",
-                "isCompleted": false,
+                "title": "Renew passport",
                 "list": "Personal",
+                "due": "2026-12-25 09:00",
+                "due_at": 1_766_653_200_000i64,
+                "all_day": false,
+                "priority": "high",
                 "notes": "Bring two photos",
-                "priority": 1,
-                "title": "Renew passport"
+                "done": false,
+                "deep_link": "x-apple-reminderkit://REMCDReminder/REM-UUID-101"
             },
             {
-                "completedAtMs": 1_766_566_800_000i64,
-                "deepLink": "x-apple-reminderkit://REMCDReminder/REM-UUID-102",
-                "dueAtMs": 1_766_566_800_000i64,
-                "dueISO": "2026-12-24T09:00:00Z",
                 "id": "REM-UUID-102",
-                "isCompleted": true,
+                "title": "Already finished",
                 "list": "Personal",
-                "priority": 0,
-                "title": "Already finished"
+                "due": "2026-12-24 09:00",
+                "due_at": 1_766_566_800_000i64,
+                "all_day": false,
+                "priority": null,
+                "done": true,
+                "deep_link": "x-apple-reminderkit://REMCDReminder/REM-UUID-102"
             }
         ])
         .to_string();
@@ -2671,53 +2659,63 @@ mod tests {
         assert_eq!(rem_items[0].at, 1_766_653_200_000);
         assert_eq!(rem_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-101".into())));
 
-        // Fallback derivation when `deepLink` and `openUrl` template are both omitted (`reminders today --json`).
-        let rem_today_cmd: Vec<String> = ["ghost-apple", "reminders", "today", "--json"].map(str::to_string).to_vec();
-        let rem_today_out = json!([{
-            "dueISO": "2026-12-25T15:00:00Z",
+        // Fallback derivation when `deep_link` and `openUrl` template are both omitted (macOS vs Linux `icloud reminders list --quiet`).
+        let rem_bare_out = json!([{
             "id": "REM-UUID-103",
-            "isCompleted": false,
+            "title": "Check in",
             "list": "Reminders",
-            "priority": 0,
-            "title": "Check in"
+            "due": "2026-12-25 15:00",
+            "due_at": 1_766_674_800_000i64,
+            "all_day": false,
+            "priority": null,
+            "done": false
         }])
         .to_string();
-        let rem_today_items = extract_polled_items("apple-reminders", &rem_today_cmd, None, None, &rem_today_out);
-        assert_eq!(rem_today_items.len(), 1);
-        assert_eq!(rem_today_items[0].due.as_deref(), Some("2026-12-25"));
-        assert_eq!(rem_today_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-103".into())));
+        let rem_mac_items = extract_polled_items("apple-reminders", &rem_cmd, None, None, &rem_bare_out);
+        assert_eq!(rem_mac_items.len(), 1);
+        assert_eq!(rem_mac_items[0].due.as_deref(), Some("2026-12-25"));
+        assert_eq!(rem_mac_items[0].at, 1_766_674_800_000);
+        assert_eq!(rem_mac_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-103".into())));
+        let rem_linux_items = extract_polled_items("icloud-reminders", &rem_cmd, None, None, &rem_bare_out);
+        assert_eq!(rem_linux_items[0].at, 1_766_674_800_000);
+        assert_eq!(rem_linux_items[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "reminders:REM-UUID-103".into() }));
 
-        // 4. Apple Calendar (`ghost-apple calendar list --range today --json`): skips ended/cancelled events and opens `ical://ekevent/...`.
-        let cal_cmd: Vec<String> = ["ghost-apple", "calendar", "list", "--range", "today", "--json"].map(str::to_string).to_vec();
+        // 4. Apple Calendar (`icloud calendar list --range today --quiet`): shared Linux/macOS schema; skips ended/cancelled events and opens `ical://ekevent/...`.
+        let cal_cmd: Vec<String> = ["icloud", "calendar", "list", "--range", "today", "--quiet"].map(str::to_string).to_vec();
         let future_start = crate::clock::iso(crate::clock::now_ms() + 1_800_000);
         let future_end = crate::clock::iso(crate::clock::now_ms() + 5_400_000);
         let past_end = crate::clock::iso(crate::clock::now_ms() - 1_800_000);
-        let cal_out = json!({
-            "events": [
-                {
-                    "id": "EVT-202",
-                    "title": "Design review",
-                    "calendarName": "Work",
-                    "location": "Studio B",
-                    "startDate": future_start,
-                    "endDate": future_end
-                },
-                {
-                    "id": "EVT-203",
-                    "title": "Earlier standup",
-                    "calendarName": "Work",
-                    "startDate": past_end,
-                    "endDate": past_end
-                },
-                {
-                    "id": "EVT-204",
-                    "title": "Cancelled sync",
-                    "status": "cancelled",
-                    "startDate": future_start,
-                    "endDate": future_end
-                }
-            ]
-        })
+        let cal_out = json!([
+            {
+                "id": "EVT-202",
+                "calendar_id": "cal-work",
+                "calendar": "Work",
+                "title": "Design review",
+                "start": future_start,
+                "end": future_end,
+                "all_day": false,
+                "location": "Studio B",
+                "recurring": false,
+                "deep_link": "ical://ekevent/EVT-202"
+            },
+            {
+                "id": "EVT-203",
+                "calendar_id": "cal-work",
+                "calendar": "Work",
+                "title": "Earlier standup",
+                "start": past_end,
+                "end": past_end,
+                "all_day": false,
+                "recurring": false
+            },
+            {
+                "id": "EVT-204",
+                "title": "Cancelled sync",
+                "status": "cancelled",
+                "start": future_start,
+                "end": future_end
+            }
+        ])
         .to_string();
         let cal_items = extract_polled_items("apple-calendar", &cal_cmd, None, Some("ical://ekevent/{id}"), &cal_out);
         assert_eq!(cal_items.len(), 1);
@@ -2726,7 +2724,7 @@ mod tests {
         assert_eq!(cal_items[0].snippet, "Studio B");
         assert_eq!(cal_items[0].open, Some(OpenTarget::Url("ical://ekevent/EVT-202".into())));
 
-        // 5. End-to-end poller integration with a single `ghost-apple` stub on a scratch PATH (never touching live services).
+        // 5. End-to-end poller integration with a single unified `icloud` stub on a scratch PATH (never touching live services).
         let scratch = Scratch::new();
         let bin = scratch.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -2736,7 +2734,7 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
         write_stub(
-            "ghost-apple",
+            "icloud",
             &format!(
                 "case \"$1\" in\n  messages) printf '%s\\n' '{}' ;;\n  mail) printf '%s\\n' '{}' ;;\n  reminders) printf '%s\\n' '{}' ;;\n  calendar) printf '%s\\n' '{}' ;;\nesac",
                 msg_out.replace('\'', "'\"'\"'"),

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and attach to (e.g. v0.3.1)"
+        description: "Release tag to build and attach to (e.g. v0.3.2)"
         required: true
 
 permissions:

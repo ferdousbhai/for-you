@@ -13,7 +13,7 @@ One ranked inbox for what needs your attention across mail, chats, calendar, Git
 ```sh
 (
   f=$(mktemp) && trap 'rm -f "$f"' EXIT &&
-    curl -fsSLo "$f" https://github.com/ferdousbhai/for-you/releases/download/v0.3.1/install.sh &&
+    curl -fsSLo "$f" https://github.com/ferdousbhai/for-you/releases/download/v0.3.2/install.sh &&
     echo "fa239b2976060a3265857d4a109329a643067d71b24e21ddb4f4762a6860d579  $f" | sha256sum -c &&
     bash "$f"
 )
@@ -28,14 +28,14 @@ Download the prebuilt archive + `SHA256SUMS`, verify, install `for-you` / `for-y
   set -eu
   d=$(mktemp -d)
   trap 'rm -rf "$d"' EXIT
-  curl -fsSLo "$d/for-you-0.3.1-aarch64-apple-darwin.tar.gz" https://github.com/ferdousbhai/for-you/releases/download/v0.3.1/for-you-0.3.1-aarch64-apple-darwin.tar.gz
-  curl -fsSLo "$d/SHA256SUMS" https://github.com/ferdousbhai/for-you/releases/download/v0.3.1/SHA256SUMS
-  (cd "$d" && grep '  for-you-0\.3\.1-aarch64-apple-darwin\.tar\.gz$' SHA256SUMS | shasum -a 256 -c)
-  tar -C "$d" -xzf "$d/for-you-0.3.1-aarch64-apple-darwin.tar.gz"
+  curl -fsSLo "$d/for-you-0.3.2-aarch64-apple-darwin.tar.gz" https://github.com/ferdousbhai/for-you/releases/download/v0.3.2/for-you-0.3.2-aarch64-apple-darwin.tar.gz
+  curl -fsSLo "$d/SHA256SUMS" https://github.com/ferdousbhai/for-you/releases/download/v0.3.2/SHA256SUMS
+  (cd "$d" && grep '  for-you-0\.3\.2-aarch64-apple-darwin\.tar\.gz$' SHA256SUMS | shasum -a 256 -c)
+  tar -C "$d" -xzf "$d/for-you-0.3.2-aarch64-apple-darwin.tar.gz"
   mkdir -p /opt/homebrew/bin ~/Library/LaunchAgents
-  install -m755 "$d/for-you-0.3.1-aarch64-apple-darwin/for-you" /opt/homebrew/bin/for-you
-  install -m755 "$d/for-you-0.3.1-aarch64-apple-darwin/for-youd" /opt/homebrew/bin/for-youd
-  install -m644 "$d/for-you-0.3.1-aarch64-apple-darwin/com.ferdousbhai.for-youd.plist" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist
+  install -m755 "$d/for-you-0.3.2-aarch64-apple-darwin/for-you" /opt/homebrew/bin/for-you
+  install -m755 "$d/for-you-0.3.2-aarch64-apple-darwin/for-youd" /opt/homebrew/bin/for-youd
+  install -m644 "$d/for-you-0.3.2-aarch64-apple-darwin/com.ferdousbhai.for-youd.plist" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist
   launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist 2>/dev/null || true
   launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist
 )
@@ -45,7 +45,7 @@ for-you setup
 
 For Homebrew users, each release also publishes a rendered `for-you.rb` formula (template at [`contrib/homebrew/for-you.rb`](contrib/homebrew/for-you.rb)) with exact `SHA256SUMS` digests ready for a tap (e.g. `brew tap-new "$USER/local"`, copy the verified `for-you.rb` into `"$(brew --repository "$USER/local")/Formula/for-you.rb"`, then `brew install "$USER/local/for-you" && brew services start for-you`).
 
-Standalone prebuilt archives with `for-you`, `for-youd`, service/LaunchAgent unit (`com.ferdousbhai.for-youd.plist` on macOS, `for-youd.service` + `plugin/` on Linux), `SKILL.md`, and `SHA256SUMS` are published on every [GitHub Release](https://github.com/ferdousbhai/for-you/releases/tag/v0.3.1) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`.
+Standalone prebuilt archives with `for-you`, `for-youd`, service/LaunchAgent unit (`com.ferdousbhai.for-youd.plist` on macOS, `for-youd.service` + `plugin/` on Linux), `SKILL.md`, and `SHA256SUMS` are published on every [GitHub Release](https://github.com/ferdousbhai/for-you/releases/tag/v0.3.2) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`.
 
 Or build from a local clone (Linux and macOS):
 
@@ -78,7 +78,7 @@ for-you setup --decision local --apps ready --yes --json
 
 ## What it does
 
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), native macOS apps via `ghost-apple` (iMessage via `ghost-apple messages`, Apple Mail via `ghost-apple mail`, Apple Reminders via `ghost-apple reminders`, Apple Calendar via `ghost-apple calendar`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS, plus iMessage via `icloud messages` on macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
 - Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
 - Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
   - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
@@ -91,7 +91,7 @@ for-you setup --decision local --apps ready --yes --json
 ## Common CLI commands
 
 ```sh
-for-you                          # list curated For you items (--refresh, --json)
+for-you                          # list curated For you items (--refresh, --limit N, --json)
 for-you open <id>                # open item in its native app, browser, or editor
 for-you done <id> [--undo]       # mark handled (ticks Reminders checkbox or clears by fingerprint)
 for-you snooze <id> [--hours 24] # hide for 1-720 h (--undo reverses)

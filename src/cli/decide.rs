@@ -197,7 +197,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "for-you decide model does not know \"{other}\"; use local, a model as `for-you decide model list` names it (<provider>/<model>), or list."
+                "for-you decide model does not know \"{other}\". Try: for-you decide model list (or `for-you decide model local` / `google/gemini-decision-2`)"
             )));
         }
     };
@@ -650,7 +650,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
 
     ctx.emit(&payload, || {
         if entries.is_empty() {
-            return Rendered::Both { human: "No local decision-audit entries recorded yet.\n".to_string(), quiet: "0\n".to_string() };
+            return Rendered::Both { human: "No local decision-audit entries recorded yet (0).\n".to_string(), quiet: "0\n".to_string() };
         }
         let mut out = format!(
             "Decision audit: {} scored ({} kept, {} filtered, {} auto-acted, {} undone, {} dismissed, {} done, {} manual, {} borderline)\n",
@@ -881,7 +881,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "for-you decide does not take positional \"{}\"; use `for-you decide model ...`, `for-you decide audit ...`, `--question ...`, `--spec <file>`, or pipe JSON on stdin.",
+            "for-you decide does not take positional \"{}\". Try: for-you decide model list, for-you decide audit, or for-you decide --question \"...\" --bool --state '{{\"title\":\"...\"}}'",
             ctx.parsed.positionals[0]
         )));
     }
@@ -944,7 +944,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         // Raw JSON request on stdin: `{ state|items, questions, images? }`.
         let raw = read_stdin(ctx)?.ok_or_else(|| {
             CliError::usage(
-                "Provide --question with --choice/--bool/--score, --spec <file>, a raw JSON request on stdin, or `for-you decide model ...`.",
+                "Missing input for `for-you decide`. Try: for-you decide --question \"...\" --bool --state '{\"title\":\"...\"}' (or `for-you decide model list` / `for-you decide audit`).",
             )
         })?;
         let parsed: Value = serde_json::from_str(&raw)

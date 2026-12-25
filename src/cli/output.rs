@@ -44,9 +44,14 @@ pub struct CommandDoc {
 }
 
 pub fn render_usage(commands: &[&CommandDoc]) -> String {
-    let widest = commands.iter().map(|command| width(command.usage)).max().unwrap_or(0);
-    let rows: Vec<String> =
-        commands.iter().map(|command| format!("  {}{}  {}", command.usage, " ".repeat(widest - width(command.usage)), command.summary)).collect();
+    let widest = commands.iter().map(|command| width(command.usage)).filter(|&w| w <= 48).max().unwrap_or(0);
+    let rows: Vec<String> = commands
+        .iter()
+        .map(|command| {
+            let pad = widest.saturating_sub(width(command.usage));
+            format!("  {}{}  {}", command.usage, " ".repeat(pad), command.summary)
+        })
+        .collect();
     format!(
         "for-you — local-first decision-model triage hub
 

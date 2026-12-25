@@ -40,12 +40,16 @@ const ID_KEYS: &[&str] = &[
     "message_id",
     "messageId",
     "chat_id",
+    "rowID",
+    "chatRowID",
+    "guid",
     "resourceName",
     "number",
 ];
 const CONTAINER_ARRAY_KEYS: &[&str] =
     &["postings", "threads", "items", "events", "notifications", "entries", "results", "records", "topics", "emails", "reminders", "chats"];
-const TITLE_KEYS: &[&str] = &["subject", "title", "name", "summary", "displayName", "text", "snippet", "last_message", "lastMessage"];
+const TITLE_KEYS: &[&str] =
+    &["subject", "title", "name", "summary", "displayName", "text", "snippet", "last_message", "lastMessage", "lastMessageText"];
 const FROM_KEYS: &[&str] = &[
     "from",
     "sender",
@@ -59,16 +63,31 @@ const FROM_KEYS: &[&str] = &[
     "chat",
     "identifier",
     "chat_identifier",
+    "chatIdentifier",
     "list",
     "listName",
     "list_name",
 ];
-const SNIPPET_KEYS: &[&str] =
-    &["snippet", "preview", "text", "last_message", "lastMessage", "reason", "notes", "location", "body", "description", "summary"];
+const SNIPPET_KEYS: &[&str] = &[
+    "snippet",
+    "preview",
+    "text",
+    "last_message",
+    "lastMessage",
+    "lastMessageText",
+    "reason",
+    "notes",
+    "location",
+    "body",
+    "description",
+    "summary",
+];
 const AT_KEYS: &[&str] = &[
     "at",
     "last_at",
     "last_message_at",
+    "lastMessageAtMs",
+    "sentAtMs",
     "received_at",
     "receivedAt",
     "updated_at",
@@ -80,6 +99,8 @@ const AT_KEYS: &[&str] = &[
     "startDate",
     "dueDate",
     "due_date",
+    "dueAtMs",
+    "dueISO",
     "active_at",
     "created_at",
     "createdAt",
@@ -259,7 +280,10 @@ fn latest_message_from_me(object: &Value) -> bool {
     let Some(msg) = object.get("messages").and_then(Value::as_array).and_then(|arr| arr.last()) else {
         return false;
     };
-    if msg.get("from_me") == Some(&Value::Bool(true)) || msg.get("is_from_me") == Some(&Value::Bool(true)) {
+    if msg.get("from_me") == Some(&Value::Bool(true))
+        || msg.get("is_from_me") == Some(&Value::Bool(true))
+        || msg.get("isFromMe") == Some(&Value::Bool(true))
+    {
         return true;
     }
     // Gmail threads matching `is:unread in:inbox` stay unread if the owner or another agent
@@ -307,6 +331,8 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
     if map.get("event").is_some_and(|v| v == "error")
         || map.get("from_me") == Some(&Value::Bool(true))
         || map.get("is_from_me") == Some(&Value::Bool(true))
+        || map.get("isFromMe") == Some(&Value::Bool(true))
+        || map.get("lastMessageFromMe") == Some(&Value::Bool(true))
         || map.get("done") == Some(&Value::Bool(true))
         || map.get("isCompleted") == Some(&Value::Bool(true))
         || map.get("completed") == Some(&Value::Bool(true))
@@ -350,7 +376,7 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .map(|s| clean_line(&s, MAX_SNIPPET))
         .find(|s| !s.is_empty() && *s != title)
         .unwrap_or_default();
-    let due = ["due", "dueDate", "due_date", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
+    let due = ["due", "dueDate", "due_date", "dueISO", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
     let at = AT_KEYS
         .iter()
         .find_map(|k| object.get(*k).and_then(when_ms))
@@ -2485,36 +2511,102 @@ mod tests {
     fn extracts_macos_imessage_apple_mail_reminders_and_calendar_adapters() {
         use std::os::unix::fs::PermissionsExt;
 
-        // 1. iMessage (`imsg chats --limit 20 --json`): derives `messages://open?chat=...` and skips `is_from_me: true`.
-        let imsg_cmd: Vec<String> = ["imsg", "chats", "--limit", "20", "--json"].map(str::to_string).to_vec();
-        let imsg_out = [
-            json!({
-                "id": 42,
-                "identifier": "+14155551212",
-                "name": "Alice",
-                "last_message": "Dinner at 7?",
-                "last_message_at": "2026-12-24T08:00:00Z",
-                "is_from_me": false
-            })
-            .to_string(),
-            json!({
-                "id": 43,
-                "identifier": "+14155559999",
-                "name": "Bob",
-                "last_message": "Sounds good!",
-                "last_message_at": "2026-12-24T08:05:00Z",
-                "is_from_me": true
-            })
-            .to_string(),
-        ]
-        .join("\n");
-        let imsg_items = extract_polled_items("imessage", &imsg_cmd, None, None, &imsg_out);
-        assert_eq!(imsg_items.len(), 1);
-        assert_eq!(imsg_items[0].raw_id.as_deref(), Some("42"));
-        assert_eq!(imsg_items[0].title, "Alice");
-        assert_eq!(imsg_items[0].from, "+14155551212");
-        assert_eq!(imsg_items[0].snippet, "Dinner at 7?");
-        assert_eq!(imsg_items[0].open, Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())));
+        // 1. iMessage (`ghost-apple messages chats --limit 20 --json`): honors explicit `deepLink`, derives fallback `messages://open?chat=...`, and skips `lastMessageFromMe: true`.
+        let msg_cmd: Vec<String> = ["ghost-apple", "messages", "chats", "--limit", "20", "--json"].map(str::to_string).to_vec();
+        let msg_out = json!([
+            {
+                "chatIdentifier": "+14155551212",
+                "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
+                "displayName": "Alice",
+                "guid": "iMessage;-;+14155551212",
+                "isGroup": false,
+                "lastMessageAtMs": 1_766_563_200_000i64,
+                "lastMessageFromMe": false,
+                "lastMessageText": "Dinner at 7?",
+                "participants": ["+14155551212"],
+                "rowID": 42,
+                "serviceName": "iMessage",
+                "unreadCount": 2
+            },
+            {
+                "chatIdentifier": "+14155553333",
+                "displayName": "Clara",
+                "guid": "iMessage;-;+14155553333",
+                "isGroup": false,
+                "lastMessageAtMs": 1_766_563_300_000i64,
+                "lastMessageFromMe": false,
+                "lastMessageText": "See you soon",
+                "participants": ["+14155553333"],
+                "rowID": 44,
+                "serviceName": "iMessage",
+                "unreadCount": 1
+            },
+            {
+                "chatIdentifier": "+14155559999",
+                "deepLink": "messages://open?chat=iMessage;-;%2B14155559999",
+                "displayName": "Bob",
+                "guid": "iMessage;-;+14155559999",
+                "isGroup": false,
+                "lastMessageAtMs": 1_766_563_500_000i64,
+                "lastMessageFromMe": true,
+                "lastMessageText": "Sounds good!",
+                "participants": ["+14155559999"],
+                "rowID": 43,
+                "serviceName": "iMessage",
+                "unreadCount": 0
+            }
+        ])
+        .to_string();
+        let msg_items = extract_polled_items("imessage", &msg_cmd, None, None, &msg_out);
+        assert_eq!(msg_items.len(), 2);
+        assert_eq!(msg_items[0].raw_id.as_deref(), Some("42"));
+        assert_eq!(msg_items[0].title, "Alice");
+        assert_eq!(msg_items[0].from, "+14155551212");
+        assert_eq!(msg_items[0].snippet, "Dinner at 7?");
+        assert_eq!(msg_items[0].at, 1_766_563_200_000);
+        assert_eq!(msg_items[0].open, Some(OpenTarget::Url("messages://open?chat=iMessage;-;%2B14155551212".into())));
+        assert_eq!(msg_items[1].raw_id.as_deref(), Some("44"));
+        assert_eq!(msg_items[1].open, Some(OpenTarget::Url("messages://open?chat=%2B14155553333".into())));
+
+        // 1b. iMessage history (`ghost-apple messages history --chat 42 --json`) skips `isFromMe: true` and uses `sentAtMs`.
+        let hist_cmd: Vec<String> = ["ghost-apple", "messages", "history", "--chat", "42", "--json"].map(str::to_string).to_vec();
+        let hist_out = json!([
+            {
+                "chatGUID": "iMessage;-;+14155551212",
+                "chatIdentifier": "+14155551212",
+                "chatRowID": 42,
+                "deepLink": "messages://open?chat=iMessage;-;%2B14155551212",
+                "guid": "p:0/ABCD",
+                "isFromMe": false,
+                "isRead": false,
+                "rowID": 101,
+                "sender": "+14155551212",
+                "sentAtMs": 1_766_563_200_000i64,
+                "serviceName": "iMessage",
+                "text": "On my way"
+            },
+            {
+                "chatGUID": "iMessage;-;+14155551212",
+                "chatIdentifier": "+14155551212",
+                "chatRowID": 42,
+                "guid": "p:0/EFGH",
+                "isFromMe": true,
+                "isRead": true,
+                "rowID": 102,
+                "sender": "+14155551212",
+                "sentAtMs": 1_766_563_260_000i64,
+                "serviceName": "iMessage",
+                "text": "Great!"
+            }
+        ])
+        .to_string();
+        let hist_items = extract_polled_items("imessage", &hist_cmd, None, None, &hist_out);
+        assert_eq!(hist_items.len(), 1);
+        assert_eq!(hist_items[0].raw_id.as_deref(), Some("101"));
+        assert_eq!(hist_items[0].title, "On my way");
+        assert_eq!(hist_items[0].from, "+14155551212");
+        assert_eq!(hist_items[0].at, 1_766_563_200_000);
+        assert_eq!(hist_items[0].open, Some(OpenTarget::Url("messages://open?chat=iMessage;-;%2B14155551212".into())));
 
         // 2. Apple Mail (`ghost-apple mail list --unread --json`): derives `message://%3C...%3E` and honors explicit `open_url`.
         let mail_cmd: Vec<String> = ["ghost-apple", "mail", "list", "--unread", "--json"].map(str::to_string).to_vec();
@@ -2543,23 +2635,30 @@ mod tests {
         assert_eq!(mail_items[0].open, Some(OpenTarget::Url("message://%3Cinvoice-42%40acme.example%3E".into())));
         assert_eq!(mail_items[1].open, Some(OpenTarget::Url("message://%3Cflight-102%40air.example%3E".into())));
 
-        // 3. Apple Reminders (`remindctl open --json`): skips `isCompleted: true`, extracts `dueDate` + `listName`, opens `x-apple-reminderkit://`.
-        let rem_cmd: Vec<String> = ["remindctl", "open", "--json"].map(str::to_string).to_vec();
+        // 3. Apple Reminders (`ghost-apple reminders list --json` / `today --json`): skips `isCompleted: true`, extracts `dueISO`/`dueAtMs` + `list`, opens `x-apple-reminderkit://`.
+        let rem_cmd: Vec<String> = ["ghost-apple", "reminders", "list", "--json"].map(str::to_string).to_vec();
         let rem_out = json!([
             {
+                "deepLink": "x-apple-reminderkit://REMCDReminder/REM-UUID-101",
+                "dueAtMs": 1_766_653_200_000i64,
+                "dueISO": "2026-12-25T09:00:00Z",
                 "id": "REM-UUID-101",
-                "title": "Renew passport",
+                "isCompleted": false,
+                "list": "Personal",
                 "notes": "Bring two photos",
-                "listName": "Personal",
-                "dueDate": "2026-12-25T09:00:00Z",
-                "isCompleted": false
+                "priority": 1,
+                "title": "Renew passport"
             },
             {
+                "completedAtMs": 1_766_566_800_000i64,
+                "deepLink": "x-apple-reminderkit://REMCDReminder/REM-UUID-102",
+                "dueAtMs": 1_766_566_800_000i64,
+                "dueISO": "2026-12-24T09:00:00Z",
                 "id": "REM-UUID-102",
-                "title": "Already finished",
-                "listName": "Personal",
-                "dueDate": "2026-12-24T09:00:00Z",
-                "isCompleted": true
+                "isCompleted": true,
+                "list": "Personal",
+                "priority": 0,
+                "title": "Already finished"
             }
         ])
         .to_string();
@@ -2569,7 +2668,24 @@ mod tests {
         assert_eq!(rem_items[0].from, "Personal");
         assert_eq!(rem_items[0].snippet, "Bring two photos");
         assert_eq!(rem_items[0].due.as_deref(), Some("2026-12-25"));
+        assert_eq!(rem_items[0].at, 1_766_653_200_000);
         assert_eq!(rem_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-101".into())));
+
+        // Fallback derivation when `deepLink` and `openUrl` template are both omitted (`reminders today --json`).
+        let rem_today_cmd: Vec<String> = ["ghost-apple", "reminders", "today", "--json"].map(str::to_string).to_vec();
+        let rem_today_out = json!([{
+            "dueISO": "2026-12-25T15:00:00Z",
+            "id": "REM-UUID-103",
+            "isCompleted": false,
+            "list": "Reminders",
+            "priority": 0,
+            "title": "Check in"
+        }])
+        .to_string();
+        let rem_today_items = extract_polled_items("apple-reminders", &rem_today_cmd, None, None, &rem_today_out);
+        assert_eq!(rem_today_items.len(), 1);
+        assert_eq!(rem_today_items[0].due.as_deref(), Some("2026-12-25"));
+        assert_eq!(rem_today_items[0].open, Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/REM-UUID-103".into())));
 
         // 4. Apple Calendar (`ghost-apple calendar list --range today --json`): skips ended/cancelled events and opens `ical://ekevent/...`.
         let cal_cmd: Vec<String> = ["ghost-apple", "calendar", "list", "--range", "today", "--json"].map(str::to_string).to_vec();
@@ -2610,7 +2726,7 @@ mod tests {
         assert_eq!(cal_items[0].snippet, "Studio B");
         assert_eq!(cal_items[0].open, Some(OpenTarget::Url("ical://ekevent/EVT-202".into())));
 
-        // 5. End-to-end poller integration with fake stub CLIs on a scratch PATH (never touching live services).
+        // 5. End-to-end poller integration with a single `ghost-apple` stub on a scratch PATH (never touching live services).
         let scratch = Scratch::new();
         let bin = scratch.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -2619,13 +2735,13 @@ mod tests {
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        write_stub("imsg", &format!("printf '%s\\n' '{}'", imsg_out.replace('\'', "'\"'\"'")));
-        write_stub("remindctl", &format!("printf '%s\\n' '{}'", rem_out.replace('\'', "'\"'\"'")));
         write_stub(
             "ghost-apple",
             &format!(
-                "case \"$1\" in\n  mail) printf '%s\\n' '{}' ;;\n  calendar) printf '%s\\n' '{}' ;;\nesac",
+                "case \"$1\" in\n  messages) printf '%s\\n' '{}' ;;\n  mail) printf '%s\\n' '{}' ;;\n  reminders) printf '%s\\n' '{}' ;;\n  calendar) printf '%s\\n' '{}' ;;\nesac",
+                msg_out.replace('\'', "'\"'\"'"),
                 mail_out.replace('\'', "'\"'\"'"),
+                rem_out.replace('\'', "'\"'\"'"),
                 cal_out.replace('\'', "'\"'\"'")
             ),
         );
@@ -2651,9 +2767,15 @@ mod tests {
         };
         let control = watch(pollers, cfg_path, stop.clone());
         let until = |pred: &dyn Fn() -> bool| (0..80).any(|_| pred() || (std::thread::sleep(Duration::from_millis(50)), false).1);
-        assert!(until(&|| for_you.polled().len() == 5), "polled: {:?}", for_you.polled());
+        assert!(until(&|| for_you.polled().len() == 6), "polled: {:?}", for_you.polled());
         assert!(
-            for_you.polled().iter().any(|c| c.source == "imessage" && c.open == Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())))
+            for_you
+                .polled()
+                .iter()
+                .any(|c| c.source == "imessage" && c.open == Some(OpenTarget::Url("messages://open?chat=iMessage;-;%2B14155551212".into())))
+        );
+        assert!(
+            for_you.polled().iter().any(|c| c.source == "imessage" && c.open == Some(OpenTarget::Url("messages://open?chat=%2B14155553333".into())))
         );
         assert!(
             for_you

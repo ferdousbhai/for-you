@@ -157,8 +157,9 @@ pub(crate) fn extract_open_url(value: &Value) -> Option<String> {
     extract_url_matching(value, valid_open_url)
 }
 
-/// Derive a native Apple deep-link URL for macOS CLI adapters (`imsg`, `ghost-apple mail`,
-/// `ghost-apple calendar`, `remindctl`) when the payload does not already specify one.
+/// Derive a native Apple deep-link URL for macOS CLI adapters (`ghost-apple messages`,
+/// `ghost-apple mail`, `ghost-apple calendar`, `ghost-apple reminders`) when the payload
+/// does not already specify one.
 pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id: Option<&str>, object: &Value) -> Option<String> {
     let field_str = |keys: &[&str]| -> Option<String> {
         keys.iter().find_map(|k| match object.get(*k) {
@@ -168,8 +169,8 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
         })
     };
     let url = match (app, subcommand) {
-        ("imsg", _) => {
-            let chat = field_str(&["chat_identifier", "identifier", "sender", "chat_id"])
+        ("ghost-apple", Some("messages")) => {
+            let chat = field_str(&["chatGUID", "chatIdentifier", "chat_identifier", "identifier", "guid", "sender", "chat_id"])
                 .or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("messages://open?chat={}", percent_encode_uri_component(&chat))
         }
@@ -186,7 +187,7 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
                 field_str(&["eventIdentifier", "event_id", "id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("ical://ekevent/{}", percent_encode_uri_component(&ev_id))
         }
-        ("remindctl", _) => {
+        ("ghost-apple", Some("reminders")) => {
             let rem_id = field_str(&["id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("x-apple-reminderkit://REMCDReminder/{}", percent_encode_uri_component(&rem_id))
         }
@@ -7784,16 +7785,14 @@ mod tests {
             assert!(!valid_open_url(bad), "expected valid_open_url to reject {bad}");
         }
 
-        // 2. Reversible actions (`archive`, `trash`, `undo`, `done`, `snooze`, `dismiss`) via scratch stub CLIs.
+        // 2. Reversible actions (`archive`, `trash`, `undo`, `done`, `snooze`, `dismiss`) via single `ghost-apple` stub.
         let scratch = Scratch::new();
         let bin = scratch.0.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let log_file = scratch.0.join("actions.log");
-        for cli in ["ghost-apple", "remindctl"] {
-            let stub = bin.join(cli);
-            std::fs::write(&stub, format!("#!/bin/sh\nprintf '%s %s\\n' '{cli}' \"$*\" >> '{}'\n", log_file.display())).unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let stub = bin.join("ghost-apple");
+        std::fs::write(&stub, format!("#!/bin/sh\nprintf 'ghost-apple %s\\n' \"$*\" >> '{}'\n", log_file.display())).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let env = Env::from([("PATH".to_string(), format!("{}:/usr/bin:/bin", bin.display()))]);
 
         let cfg_path = scratch.0.join("config.json");
@@ -7876,8 +7875,8 @@ mod tests {
                 snippet: "Dinner at 7?".into(),
                 due: None,
                 at: now,
-                fingerprint: "fp-imsg-42".into(),
-                open: Some(OpenTarget::Url("messages://open?chat=%2B14155551212".into())),
+                fingerprint: "fp-imessage-42".into(),
+                open: Some(OpenTarget::Url("messages://open?chat=iMessage;-;%2B14155551212".into())),
             }],
         );
         store.replace_source(
@@ -7910,16 +7909,16 @@ mod tests {
         let mail_trash_undone = store.undo(&mail_trash.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
         assert!(mail_trash_undone.undone);
 
-        // Apple Reminders complete (`archive`) + undo (`edit --incomplete`).
+        // Apple Reminders complete (`archive`) + undo (`uncomplete`).
         let rem_comp = store.act("source:apple-reminders:REM-101", "archive", &sources, &env, &scratch.0, &abort).unwrap();
         assert!(rem_comp.can_undo);
         let rem_undone = store.undo(&rem_comp.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap();
         assert!(rem_undone.undone);
 
         // iMessage & Apple Calendar reversible done/undo, snooze/unsnooze, and dismiss/undismiss.
-        let imsg_done = store.complete("source:imessage:42", &scratch.docs()).unwrap();
-        assert!(imsg_done.can_undo);
-        assert!(store.undo(&imsg_done.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap().undone);
+        let imessage_done = store.complete("source:imessage:42", &scratch.docs()).unwrap();
+        assert!(imessage_done.can_undo);
+        assert!(store.undo(&imessage_done.id, &scratch.docs(), &sources, &env, &scratch.0, &abort).unwrap().undone);
         assert!(store.snooze("source:imessage:42", Some(now + 3_600_000)));
         assert!(store.snooze("source:imessage:42", None));
         assert!(store.dismiss("source:apple-calendar:EVT-202", false));
@@ -7934,8 +7933,8 @@ mod tests {
                 "ghost-apple mail unarchive 101",
                 "ghost-apple mail trash 102",
                 "ghost-apple mail untrash 102",
-                "remindctl complete REM-101",
-                "remindctl edit REM-101 --incomplete",
+                "ghost-apple reminders complete REM-101",
+                "ghost-apple reminders uncomplete REM-101",
             ]
         );
     }

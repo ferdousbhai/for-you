@@ -41,13 +41,13 @@ pub enum InstallKind {
     OmarchyPkg(&'static str),
     /// Google Workspace CLI installer + telemetry off + skill install (no sudo).
     Gwscli,
-    /// macOS Homebrew formula (`brew install <formula>`, no sudo).
-    Homebrew(&'static str),
+    /// macOS Homebrew cask (`brew install --cask <cask>`, no sudo).
+    HomebrewCask(&'static str),
 }
 
 impl InstallKind {
     pub fn needs_sudo(self) -> bool {
-        !matches!(self, Self::Gwscli | Self::Homebrew(_))
+        !matches!(self, Self::Gwscli | Self::HomebrewCask(_))
     }
 }
 
@@ -194,14 +194,14 @@ pub const APPS: &[AppSpec] = &[
         id: "imessage",
         group: "chats",
         label: "iMessage & SMS (Apple Messages)",
-        cli: "imsg",
-        aliases: &["imsg", "messages", "sms"],
+        cli: "ghost-apple",
+        aliases: &["messages", "sms", "apple-messages"],
         sync_service: None,
-        install: InstallKind::Homebrew("steipete/tap/imsg"),
-        auth_hint: "imsg chats --limit 1 --json",
+        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        auth_hint: "ghost-apple messages chats --limit 1 --json",
         auth_argv: &[],
         oauth_url: None,
-        event_names: &["imessage"],
+        event_names: &[],
         source_names: &["imessage"],
         macos_only: true,
     },
@@ -212,7 +212,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "ghost-apple",
         aliases: &["mail-app", "applemail"],
         sync_service: None,
-        install: InstallKind::Homebrew("ferdousbhai/tap/ghost-apple"),
+        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
         auth_hint: "ghost-apple mail list --unread --limit 1 --json",
         auth_argv: &[],
         oauth_url: None,
@@ -224,12 +224,12 @@ pub const APPS: &[AppSpec] = &[
         id: "apple-reminders",
         group: "tasks",
         label: "Apple Reminders (macOS)",
-        cli: "remindctl",
-        aliases: &["remindctl", "apple-tasks"],
+        cli: "ghost-apple",
+        aliases: &["apple-tasks", "reminders-app"],
         sync_service: None,
-        install: InstallKind::Homebrew("steipete/tap/remindctl"),
-        auth_hint: "remindctl authorize",
-        auth_argv: &["remindctl", "authorize"],
+        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        auth_hint: "ghost-apple reminders list --json",
+        auth_argv: &[],
         oauth_url: None,
         event_names: &[],
         source_names: &["apple-reminders"],
@@ -242,7 +242,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "ghost-apple",
         aliases: &["cal-app", "applecal", "ical"],
         sync_service: None,
-        install: InstallKind::Homebrew("ferdousbhai/tap/ghost-apple"),
+        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
         auth_hint: "ghost-apple calendar list --range today --json",
         auth_argv: &[],
         oauth_url: None,
@@ -306,7 +306,6 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
             v(&["hey", "watch", "--json", "--box", "imbox", "--events", "new,updated,deleted,resync", "--since", "{since}"]),
         )]),
         "cloudmail" => BTreeMap::from([("cloudmail".into(), v(&["cloudmail", "watch"]))]),
-        "imessage" => BTreeMap::from([("imessage".into(), v(&["imsg", "watch", "--json"]))]),
         _ => BTreeMap::new(),
     }
 }
@@ -418,9 +417,8 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "imessage" => BTreeMap::from([(
             "imessage".into(),
             json!({
-                "command": ["imsg", "chats", "--limit", "20", "--json"],
-                "every": "5m",
-                "on": "imessage"
+                "command": ["ghost-apple", "messages", "chats", "--limit", "20", "--json"],
+                "every": "2m"
             }),
         )]),
         "apple-mail" => BTreeMap::from([(
@@ -441,13 +439,12 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "apple-reminders" => BTreeMap::from([(
             "apple-reminders".into(),
             json!({
-                "command": ["remindctl", "open", "--json"],
+                "command": ["ghost-apple", "reminders", "list", "--json"],
                 "every": "5m",
                 "openUrl": "x-apple-reminderkit://REMCDReminder/{id}",
                 "actions": {
-                    "archive": ["remindctl", "complete", "{id}"],
-                    "undo_archive": ["remindctl", "edit", "{id}", "--incomplete"],
-                    "trash": ["remindctl", "delete", "{id}", "--force"]
+                    "archive": ["ghost-apple", "reminders", "complete", "{id}"],
+                    "undo_archive": ["ghost-apple", "reminders", "uncomplete", "{id}"]
                 },
                 "dryRun": true
             }),
@@ -475,7 +472,7 @@ pub struct InstallPlan {
 pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
     let mut messages_pkgs: Vec<&str> = Vec::new();
     let mut omarchy_pkgs: Vec<&str> = Vec::new();
-    let mut brew_pkgs: Vec<&str> = Vec::new();
+    let mut brew_casks: Vec<&str> = Vec::new();
     let mut want_icloud = false;
     let mut want_cloudmail = false;
     let mut want_gwscli = false;
@@ -497,9 +494,9 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
                 }
             }
             InstallKind::Gwscli => want_gwscli = true,
-            InstallKind::Homebrew(formula) => {
-                if !brew_pkgs.contains(&formula) {
-                    brew_pkgs.push(formula);
+            InstallKind::HomebrewCask(cask) => {
+                if !brew_casks.contains(&cask) {
+                    brew_casks.push(cask);
                 }
             }
         }
@@ -533,8 +530,8 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
                 .to_string(),
         );
     }
-    if !brew_pkgs.is_empty() {
-        parts.push(format!("brew install {}", brew_pkgs.join(" ")));
+    if !brew_casks.is_empty() {
+        parts.push(format!("brew install --cask {}", brew_casks.join(" ")));
     }
 
     let command = if parts.is_empty() { None } else { Some(parts.join(" && ")) };
@@ -768,7 +765,7 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
             }
             _ => (false, None, "not signed in".to_string()),
         },
-        "imessage" => match run_quick(&["imsg", "chats", "--limit", "1", "--json"], env) {
+        "imessage" => match run_quick(&["ghost-apple", "messages", "chats", "--limit", "1", "--json"], env) {
             Some((0, _, _)) => (true, None, "Messages database readable".to_string()),
             Some(_) => (false, None, "needs Full Disk Access".to_string()),
             None => (false, None, "check timed out".to_string()),
@@ -778,17 +775,8 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
             Some(_) => (false, None, "needs Mail access".to_string()),
             None => (false, None, "check timed out".to_string()),
         },
-        "apple-reminders" => match run_quick(&["remindctl", "status"], env) {
-            Some((0, stdout, stderr)) => {
-                let lower = format!("{stdout}\n{stderr}").to_ascii_lowercase();
-                let denied = lower.contains("denied")
-                    || lower.contains("restricted")
-                    || lower.contains("not determined")
-                    || lower.contains("not authorized")
-                    || lower.contains("\"authorized\":false")
-                    || lower.contains("\"authorized\": false");
-                if denied { (false, None, "needs Reminders permission".to_string()) } else { (true, None, "Reminders authorized".to_string()) }
-            }
+        "apple-reminders" => match run_quick(&["ghost-apple", "reminders", "list", "--json"], env) {
+            Some((0, _, _)) => (true, None, "Reminders ready".to_string()),
             Some(_) => (false, None, "needs Reminders permission".to_string()),
             None => (false, None, "check timed out".to_string()),
         },
@@ -1367,19 +1355,34 @@ esac
 
     #[test]
     fn macos_adapters_probe_install_plan_config_and_launchd_plist() {
-        // 1. Selection & batched Homebrew install plan (zero sudo, deduplicated ghost-apple formula).
+        // 1. Selection & batched Homebrew install plan (zero sudo, single deduplicated Ghost cask, zero 3rd-party Mac wrappers).
         let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &[]).unwrap();
         assert_eq!(picked.iter().map(|a| a.id).collect::<Vec<_>>(), ["imessage", "apple-mail", "apple-reminders", "apple-calendar"]);
-        assert_eq!(find_app("imsg").map(|a| a.id), Some("imessage"));
-        assert_eq!(find_app("remindctl").map(|a| a.id), Some("apple-reminders"));
+        assert!(picked.iter().all(|a| a.cli == "ghost-apple"));
+        assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
+        assert_eq!(find_app("sms").map(|a| a.id), Some("imessage"));
+        assert_eq!(find_app("apple-tasks").map(|a| a.id), Some("apple-reminders"));
+        assert_eq!(find_app("reminders-app").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));
         assert_eq!(find_app("mail-app").map(|a| a.id), Some("apple-mail"));
+        for removed in ["imsg", "remindctl", "memo", "intents-mcp"] {
+            assert!(find_app(removed).is_none(), "removed 3rd-party Mac CLI {removed} must not resolve");
+            assert!(APPS.iter().all(|a| a.cli != removed), "APPS must not depend on {removed}");
+        }
+        assert!(default_events_for("imessage").is_empty(), "ghost-apple messages is snapshot-polled only");
+        let msg_src = default_sources_for("imessage");
+        assert_eq!(msg_src["imessage"]["command"], json!(["ghost-apple", "messages", "chats", "--limit", "20", "--json"]));
+        let rem_src = default_sources_for("apple-reminders");
+        assert_eq!(rem_src["apple-reminders"]["command"], json!(["ghost-apple", "reminders", "list", "--json"]));
+        assert_eq!(rem_src["apple-reminders"]["actions"]["archive"], json!(["ghost-apple", "reminders", "complete", "{id}"]));
+        assert_eq!(rem_src["apple-reminders"]["actions"]["undo_archive"], json!(["ghost-apple", "reminders", "uncomplete", "{id}"]));
+        assert!(rem_src["apple-reminders"]["actions"].get("trash").is_none());
 
         let plan = build_install_plan(&picked);
         assert!(!plan.needs_sudo);
-        assert_eq!(plan.command.as_deref(), Some("brew install steipete/tap/imsg ferdousbhai/tap/ghost-apple steipete/tap/remindctl"));
+        assert_eq!(plan.command.as_deref(), Some("brew install --cask ferdousbhai/tap/ghost"));
 
-        // 2. Probing fake stub CLIs on a scratch PATH reports ready vs denied accurately without touching live services.
+        // 2. Probing a single stub `ghost-apple` on a scratch PATH reports ready vs TCC-denied accurately without touching live services.
         let dir = std::env::temp_dir().join(format!("for-you-macos-probe-{}", crate::random::uuid()));
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -1388,9 +1391,7 @@ esac
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        write_stub("imsg", "printf '[]\\n'");
         write_stub("ghost-apple", "printf '[]\\n'");
-        write_stub("remindctl", "printf 'Status: authorized\\n'");
 
         let env = Env::from([
             ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
@@ -1403,14 +1404,20 @@ esac
             assert!(st.installed && st.authenticated, "expected {id} ready, got {st:?}");
         }
 
-        // Denied permissions report installed=true, authenticated=false cleanly.
-        write_stub("imsg", "exit 1");
-        write_stub("remindctl", "printf 'Status: denied\\n'");
+        // Denied FDA/TCC exits status 1 with JSON error on stderr and empty stdout.
+        write_stub(
+            "ghost-apple",
+            "case \"$1\" in\n  messages|reminders) printf '{\"error\":\"permission denied\"}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
+        );
         let denied = probe_apps(&env, &dir);
-        let imsg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
-        assert!(imsg_st.installed && !imsg_st.authenticated);
+        let msg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
+        assert!(msg_st.installed && !msg_st.authenticated);
         let rem_st = denied.iter().find(|s| s.spec.id == "apple-reminders").unwrap();
         assert!(rem_st.installed && !rem_st.authenticated);
+        let mail_st = denied.iter().find(|s| s.spec.id == "apple-mail").unwrap();
+        assert!(mail_st.installed && mail_st.authenticated);
+        let cal_st = denied.iter().find(|s| s.spec.id == "apple-calendar").unwrap();
+        assert!(cal_st.installed && cal_st.authenticated);
 
         // 3. Validate contrib/launchd/com.ferdousbhai.for-youd.plist contains required LaunchAgent keys.
         let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("contrib/launchd/com.ferdousbhai.for-youd.plist");

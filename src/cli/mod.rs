@@ -680,7 +680,7 @@ mod tests {
 
         let urls = [
             ("native:mail:1", "message://%3Cabc%40example.com%3E"),
-            ("native:imsg:2", "messages://open?chat=%2B14155551212"),
+            ("native:messages:2", "messages://open?chat=%2B14155551212"),
             ("native:rem:3", "x-apple-reminderkit://REMCDReminder/REM-101"),
             ("native:cal:4", "ical://ekevent/EVT-202"),
             ("native:note:5", "mobilenotes://showNote?identifier=NOTE-303"),

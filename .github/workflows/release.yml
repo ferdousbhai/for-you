@@ -1,0 +1,216 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach to (e.g. v0.3.0)"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-24.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libcurl dev (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev
+
+      - name: Verify tag matches package version and deps budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" != v* ]]; then
+            echo "Release tag must start with 'v' (got: $TAG)" >&2
+            exit 1
+          fi
+          ver="${TAG#v}"
+          pkg_ver="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [[ "$ver" != "$pkg_ver" ]]; then
+            echo "Tag version ($ver) does not match Cargo.toml ($pkg_ver)" >&2
+            exit 1
+          fi
+          bin/check-deps
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          bin_dir="target/${{ matrix.target }}/release"
+          for bin in for-you for-youd; do
+            got="$("$bin_dir/$bin" --version)"
+            if [[ "$got" != "$ver" ]]; then
+              echo "$bin --version returned '$got', expected '$ver'" >&2
+              exit 1
+            fi
+          done
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            for bin in for-you for-youd; do
+              file "$bin_dir/$bin"
+              file "$bin_dir/$bin" | grep -q "arm64"
+              otool -L "$bin_dir/$bin"
+              if otool -L "$bin_dir/$bin" | grep -Eq '(/opt/homebrew|/usr/local)'; then
+                echo "$bin links non-system dylibs" >&2
+                exit 1
+              fi
+            done
+            plutil -lint contrib/launchd/com.ferdousbhai.for-youd.plist
+            ruby -c contrib/homebrew/for-you.rb
+          fi
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          name="for-you-${ver}-${{ matrix.target }}"
+          stage="dist/$name"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/for-you" "$stage/for-you"
+          cp "target/${{ matrix.target }}/release/for-youd" "$stage/for-youd"
+          chmod 0755 "$stage/for-you" "$stage/for-youd"
+          cp LICENSE README.md "$stage/"
+          cp skills/for-you/SKILL.md "$stage/SKILL.md"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            cp contrib/launchd/com.ferdousbhai.for-youd.plist "$stage/com.ferdousbhai.for-youd.plist"
+          else
+            cp contrib/for-youd.service "$stage/for-youd.service"
+            cp -R plugin "$stage/plugin"
+          fi
+          (
+            cd "$stage"
+            if command -v sha256sum >/dev/null 2>&1; then
+              hash_cmd=(sha256sum)
+              check_cmd=(sha256sum -c)
+            else
+              hash_cmd=(shasum -a 256)
+              check_cmd=(shasum -a 256 -c)
+            fi
+            : > SHA256SUMS
+            while IFS= read -r rel; do
+              "${hash_cmd[@]}" "$rel" >> SHA256SUMS
+            done < <(find . -type f ! -name SHA256SUMS | sed 's|^\./||' | LC_ALL=C sort)
+            cat SHA256SUMS
+            "${check_cmd[@]}" SHA256SUMS
+          )
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+          tar -tzf "dist/${name}.tar.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Stage installer, render Homebrew formula, and compute SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          cp install.sh dist/install.sh
+          chmod 0755 dist/install.sh
+
+          mac_sha="$(sha256sum "dist/for-you-${ver}-aarch64-apple-darwin.tar.gz" | awk '{print $1}')"
+          linux_arm_sha="$(sha256sum "dist/for-you-${ver}-aarch64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+          linux_x64_sha="$(sha256sum "dist/for-you-${ver}-x86_64-unknown-linux-gnu.tar.gz" | awk '{print $1}')"
+
+          sed \
+            -e "s|__SHA256_AARCH64_APPLE_DARWIN__|${mac_sha}|g" \
+            -e "s|__SHA256_AARCH64_UNKNOWN_LINUX_GNU__|${linux_arm_sha}|g" \
+            -e "s|__SHA256_X86_64_UNKNOWN_LINUX_GNU__|${linux_x64_sha}|g" \
+            contrib/homebrew/for-you.rb > dist/for-you.rb
+
+          if grep -q '__SHA256_' dist/for-you.rb; then
+            echo "Unreplaced SHA256 placeholder in dist/for-you.rb" >&2
+            exit 1
+          fi
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist/for-you.rb
+          fi
+
+          (
+            cd dist
+            sha256sum \
+              "for-you-${ver}-aarch64-apple-darwin.tar.gz" \
+              "for-you-${ver}-aarch64-unknown-linux-gnu.tar.gz" \
+              "for-you-${ver}-x86_64-unknown-linux-gnu.tar.gz" \
+              for-you.rb \
+              install.sh > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Attach assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/*.tar.gz \
+              dist/for-you.rb \
+              dist/install.sh \
+              dist/SHA256SUMS \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" \
+              dist/*.tar.gz \
+              dist/for-you.rb \
+              dist/install.sh \
+              dist/SHA256SUMS \
+              --title "For you $TAG" \
+              --generate-notes \
+              --repo "$GITHUB_REPOSITORY"
+          fi

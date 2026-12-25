@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Install `for-you` + `for-youd`, enable the user daemon, install the Omarchy bar
-# plugin and agent skill, and walk through optional decision-model + app setup.
+# Install `for-you` + `for-youd`, enable the user daemon (systemd on Linux,
+# LaunchAgent on macOS), install the Omarchy bar plugin (on Linux/Omarchy) and
+# agent skill, and walk through optional decision-model + app setup.
 #
 # Works for both humans (interactive wizard) and AI agents (non-interactive JSON):
-#   curl -fsSL https://raw.githubusercontent.com/ferdousbhai/for-you/main/install.sh | bash
+#   bash install.sh
 #   bash install.sh --non-interactive --status --json
 #   bash install.sh --non-interactive --decision google --apps gmail,github --yes --json
 #   bash install.sh --non-interactive --decision local --apps ready --yes --json
@@ -13,6 +14,7 @@ REPO_URL="${FOR_YOU_REPO_URL:-https://github.com/ferdousbhai/for-you.git}"
 BIN_DIR="${FOR_YOU_BIN_DIR:-$HOME/.local/bin}"
 SRC_DIR="${FOR_YOU_SRC_DIR:-$HOME/.local/src/for-you}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+OS="$(uname -s)"
 
 NON_INTERACTIVE=0
 SKIP_SETUP=0
@@ -30,9 +32,9 @@ Installer flags:
   --bin-dir <dir>      Install binaries into <dir> (default: ~/.local/bin)
   --non-interactive    Never prompt; pass setup flags or print setup status
   --no-setup           Install binaries/service/plugin/skill without running `for-you setup`
-  --no-plugin          Skip installing the Omarchy bar plugin
+  --no-plugin          Skip installing the Omarchy bar plugin (Linux/Omarchy only)
   --no-skill           Skip installing ~/.agents/skills/for-you/SKILL.md
-  --no-service         Skip enabling/starting systemd user service `for-youd.service`
+  --no-service         Skip enabling/starting for-youd (systemd on Linux, LaunchAgent on macOS)
   -h, --help           Show this help
 
 All other flags (e.g. --status, --plan, --decision local|google|none,
@@ -98,7 +100,7 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 fi
 
-if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && -f "$SCRIPT_DIR/contrib/for-youd.service" ]]; then
+if [[ -n "$SCRIPT_DIR" && -f "$SCRIPT_DIR/Cargo.toml" && ( -f "$SCRIPT_DIR/contrib/for-youd.service" || -f "$SCRIPT_DIR/contrib/launchd/com.ferdousbhai.for-youd.plist" ) ]]; then
   BUILD_DIR="$SCRIPT_DIR"
 else
   command -v git >/dev/null || { echo "install.sh: git is required" >&2; exit 1; }
@@ -116,7 +118,11 @@ fi
 # Ensure cargo is available (checking ~/.cargo/bin too).
 command -v cargo >/dev/null || PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v cargo >/dev/null; then
-  echo "install.sh: Rust toolchain (cargo) is required. On Omarchy install it with: omarchy pkg add rust" >&2
+  if [[ "$OS" == "Darwin" ]]; then
+    echo "install.sh: Rust toolchain (cargo) is required to build from source. Install via \`brew install rust\`, or use the prebuilt aarch64-apple-darwin release archive / Homebrew formula." >&2
+  else
+    echo "install.sh: Rust toolchain (cargo) is required. On Omarchy install it with: omarchy pkg add rust" >&2
+  fi
   exit 1
 fi
 
@@ -124,30 +130,54 @@ log "Building for-you and for-youd (release)..."
 (cd -- "$BUILD_DIR" && cargo build --release --locked >&2)
 
 log "Installing binaries to $BIN_DIR..."
-install -Dm755 "$BUILD_DIR/target/release/for-you" "$BIN_DIR/for-you"
-install -Dm755 "$BUILD_DIR/target/release/for-youd" "$BIN_DIR/for-youd"
+mkdir -p "$BIN_DIR"
+install -m755 "$BUILD_DIR/target/release/for-you" "$BIN_DIR/for-you"
+install -m755 "$BUILD_DIR/target/release/for-youd" "$BIN_DIR/for-youd"
 export PATH="$BIN_DIR:$PATH"
 
-if (( ! SKIP_SERVICE )) && [[ -f "$BUILD_DIR/contrib/for-youd.service" ]]; then
-  UNIT_DIR="$CONFIG_HOME/systemd/user"
-  mkdir -p "$UNIT_DIR"
-  sed "s|^ExecStart=.*|ExecStart=$BIN_DIR/for-youd|" "$BUILD_DIR/contrib/for-youd.service" > "$UNIT_DIR/for-youd.service"
-  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
-    log "Enabling and starting for-youd.service..."
-    systemctl --user daemon-reload >&2 || true
-    systemctl --user enable --now for-youd.service >&2 || true
-  else
-    log "Installed $UNIT_DIR/for-youd.service (start with: systemctl --user enable --now for-youd.service)."
+if (( ! SKIP_SERVICE )); then
+  if [[ "$OS" == "Darwin" ]] && [[ -f "$BUILD_DIR/contrib/launchd/com.ferdousbhai.for-youd.plist" ]]; then
+    AGENTS_DIR="$HOME/Library/LaunchAgents"
+    PLIST_DST="$AGENTS_DIR/com.ferdousbhai.for-youd.plist"
+    mkdir -p "$AGENTS_DIR"
+    PLIST_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    case ":$PLIST_PATH:" in
+      *":$BIN_DIR:"*) ;;
+      *) PLIST_PATH="$BIN_DIR:$PLIST_PATH" ;;
+    esac
+    sed \
+      -e "s|<string>/opt/homebrew/bin/for-youd</string>|<string>$BIN_DIR/for-youd</string>|" \
+      -e "s|<string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>|<string>$PLIST_PATH</string>|" \
+      "$BUILD_DIR/contrib/launchd/com.ferdousbhai.for-youd.plist" > "$PLIST_DST"
+    chmod 644 "$PLIST_DST"
+    if command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+      log "Loading LaunchAgent com.ferdousbhai.for-youd..."
+      launchctl bootout "gui/$(id -u)" "$PLIST_DST" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "$PLIST_DST" >&2 || true
+    else
+      log "Installed $PLIST_DST (start with: launchctl bootstrap gui/\$(id -u) $PLIST_DST)."
+    fi
+  elif [[ "$OS" != "Darwin" ]] && [[ -f "$BUILD_DIR/contrib/for-youd.service" ]]; then
+    UNIT_DIR="$CONFIG_HOME/systemd/user"
+    mkdir -p "$UNIT_DIR"
+    sed "s|^ExecStart=.*|ExecStart=$BIN_DIR/for-youd|" "$BUILD_DIR/contrib/for-youd.service" > "$UNIT_DIR/for-youd.service"
+    if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+      log "Enabling and starting for-youd.service..."
+      systemctl --user daemon-reload >&2 || true
+      systemctl --user enable --now for-youd.service >&2 || true
+    else
+      log "Installed $UNIT_DIR/for-youd.service (start with: systemctl --user enable --now for-youd.service)."
+    fi
   fi
 fi
 
-if (( ! SKIP_PLUGIN )) && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/omarchy" || -n "$(command -v omarchy 2>/dev/null || true)" ]]; then
+if (( ! SKIP_PLUGIN )) && [[ "$OS" != "Darwin" ]] && [[ -d "$BUILD_DIR/plugin" ]] && [[ -d "$CONFIG_HOME/omarchy" || -n "$(command -v omarchy 2>/dev/null || true)" ]]; then
   PLUGIN_DST="$CONFIG_HOME/omarchy/plugins/ferdousbhai.for-you"
   mkdir -p "$PLUGIN_DST/i18n"
-  install -Dm644 "$BUILD_DIR/plugin/manifest.json" "$PLUGIN_DST/manifest.json"
-  install -Dm644 "$BUILD_DIR/plugin/Widget.qml" "$PLUGIN_DST/Widget.qml"
-  install -Dm644 "$BUILD_DIR/plugin/Card.qml" "$PLUGIN_DST/Card.qml"
-  install -Dm644 "$BUILD_DIR/plugin/i18n/en.json" "$PLUGIN_DST/i18n/en.json"
+  install -m644 "$BUILD_DIR/plugin/manifest.json" "$PLUGIN_DST/manifest.json"
+  install -m644 "$BUILD_DIR/plugin/Widget.qml" "$PLUGIN_DST/Widget.qml"
+  install -m644 "$BUILD_DIR/plugin/Card.qml" "$PLUGIN_DST/Card.qml"
+  install -m644 "$BUILD_DIR/plugin/i18n/en.json" "$PLUGIN_DST/i18n/en.json"
   if command -v omarchy >/dev/null 2>&1; then
     SHELL_CFG="$CONFIG_HOME/omarchy/shell.json"
     if [[ ! -f "$SHELL_CFG" ]] || ! grep -q '"ferdousbhai\.for-you"' "$SHELL_CFG" 2>/dev/null; then
@@ -176,7 +206,7 @@ if (( ! NON_INTERACTIVE && ! HAS_SETUP_FLAGS && ! WANT_JSON )); then
   if [[ -t 0 && -t 1 ]]; then
     exec "$BIN_DIR/for-you" setup
   elif [[ -t 1 && -r /dev/tty && -w /dev/tty ]]; then
-    # Supports `curl -fsSL .../install.sh | bash` interactively for humans.
+    # Allow interactive setup when stdin is redirected while /dev/tty is available.
     exec "$BIN_DIR/for-you" setup </dev/tty >/dev/tty
   fi
 fi

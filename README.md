@@ -1,6 +1,6 @@
 # For you
 
-One ranked inbox for what needs your attention across mail, chats, calendar, GitHub, and reminders on Arch Linux and [Omarchy](https://omarchy.org). Runs quietly in the bar with a local 0.8B CPU model or Google's decision model, 1-click reversible actions with undo, and a CLI (`for-you`) that works standalone or with `agy`, Claude Code, Codex, [Ghost](https://github.com/ferdousbhai/ghost), or any script.
+One ranked inbox for what needs your attention across mail, chats, calendar, GitHub, and reminders on Arch Linux, [Omarchy](https://omarchy.org), and macOS (Apple Silicon). Runs quietly in the bar or as a background LaunchAgent with a local 0.8B CPU model or Google's decision model, 1-click reversible actions with undo, and a CLI (`for-you`) that works standalone or with `agy`, Claude Code, Codex, [Ghost](https://github.com/ferdousbhai/ghost), or any script.
 
 ![For you: cross-app triage in the Omarchy bar with local ghost-decision-0.8b, 1-click actions, and undo](docs/preview.webp)
 
@@ -8,17 +8,52 @@ One ranked inbox for what needs your attention across mail, chats, calendar, Git
 
 ### Interactive (human)
 
+**Arch Linux / Omarchy (and other Linux):**
+
 ```sh
-curl -fsSL https://ferdousbhai.com/for-you/install.sh | bash
+(
+  f=$(mktemp) && trap 'rm -f "$f"' EXIT &&
+    curl -fsSLo "$f" https://github.com/ferdousbhai/for-you/releases/download/v0.3.0/install.sh &&
+    echo "fa239b2976060a3265857d4a109329a643067d71b24e21ddb4f4762a6860d579  $f" | sha256sum -c &&
+    bash "$f"
+)
 ```
 
-Or from a local clone:
+**macOS (Apple Silicon / `aarch64-apple-darwin`):**
+
+Download the prebuilt archive + `SHA256SUMS`, verify, install `for-you` / `for-youd` and the LaunchAgent, and run setup:
+
+```sh
+(
+  set -eu
+  d=$(mktemp -d)
+  trap 'rm -rf "$d"' EXIT
+  curl -fsSLo "$d/for-you-0.3.0-aarch64-apple-darwin.tar.gz" https://github.com/ferdousbhai/for-you/releases/download/v0.3.0/for-you-0.3.0-aarch64-apple-darwin.tar.gz
+  curl -fsSLo "$d/SHA256SUMS" https://github.com/ferdousbhai/for-you/releases/download/v0.3.0/SHA256SUMS
+  (cd "$d" && grep '  for-you-0\.3\.0-aarch64-apple-darwin\.tar\.gz$' SHA256SUMS | shasum -a 256 -c)
+  tar -C "$d" -xzf "$d/for-you-0.3.0-aarch64-apple-darwin.tar.gz"
+  mkdir -p /opt/homebrew/bin ~/Library/LaunchAgents
+  install -m755 "$d/for-you-0.3.0-aarch64-apple-darwin/for-you" /opt/homebrew/bin/for-you
+  install -m755 "$d/for-you-0.3.0-aarch64-apple-darwin/for-youd" /opt/homebrew/bin/for-youd
+  install -m644 "$d/for-you-0.3.0-aarch64-apple-darwin/com.ferdousbhai.for-youd.plist" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist
+  launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist
+)
+for-you skill install
+for-you setup
+```
+
+For Homebrew users, each release also publishes a rendered `for-you.rb` formula (template at [`contrib/homebrew/for-you.rb`](contrib/homebrew/for-you.rb)) with exact `SHA256SUMS` digests ready for a tap (e.g. `brew tap-new "$USER/local"`, copy the verified `for-you.rb` into `"$(brew --repository "$USER/local")/Formula/for-you.rb"`, then `brew install "$USER/local/for-you" && brew services start for-you`).
+
+Standalone prebuilt archives with `for-you`, `for-youd`, service/LaunchAgent unit (`com.ferdousbhai.for-youd.plist` on macOS, `for-youd.service` + `plugin/` on Linux), `SKILL.md`, and `SHA256SUMS` are published on every [GitHub Release](https://github.com/ferdousbhai/for-you/releases/tag/v0.3.0) for `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, and `aarch64-unknown-linux-gnu`.
+
+Or build from a local clone (Linux and macOS):
 
 ```sh
 bash install.sh
 ```
 
-`install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service`, installs the Omarchy bar plugin (`ferdousbhai.for-you`) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup`:
+`install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service` (Linux systemd user unit) or `com.ferdousbhai.for-youd.plist` (macOS LaunchAgent), installs the Omarchy bar plugin (`ferdousbhai.for-you`, Linux/Omarchy only) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup`:
 
 1. Pick a decision model: local `ghost-decision-0.8b`, cloud `google/gemini-decision-2` (or another `google/gemini-decision-*`), or skip.
 2. Pick only the optional apps you use (already signed-in apps wire in one Enter; missing selected apps install in one batched step).
@@ -43,7 +78,7 @@ for-you setup --decision local --apps ready --yes --json
 
 ## What it does
 
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud Mail/Calendar/Reminders/Notes (`icloud`), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), native macOS apps (iMessage via `imsg`, Apple Mail via `ghost-apple mail`, Apple Reminders via `remindctl`, Apple Calendar via `ghost-apple calendar`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
 - Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
 - Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
   - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
@@ -108,7 +143,7 @@ Command examples (interactive bar / background `autoReviewCommand`):
 
 ## Security and privacy
 
-- `for-youd` binds `127.0.0.1` only (`7719` by default) and refuses browser cross-origin requests.
+- `for-youd` binds `127.0.0.1` only (`7719` by default) under `UMask=0077` (systemd on Linux, LaunchAgent `Umask=63` on macOS) and refuses browser cross-origin requests.
 - Every `/api/*` request requires the mode-`0600` bearer token at `$XDG_STATE_HOME/for-you/api-token`.
 - Never scans `~/Documents/Notes/` (only optional `~/Documents/Reminders/*.md`, toggleable via `forYou.reminders` / `--no-reminders`).
 - Local and cloud decision models are strictly explicit; choosing local will not call Google behind your back.

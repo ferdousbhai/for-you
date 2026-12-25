@@ -5,14 +5,14 @@ description: Set up and triage cross-app attention items (Gmail/Calendar, iCloud
 
 # For you (`for-you`)
 
-Cross-app attention and decision hub (`for-youd` daemon on `127.0.0.1:7719` + `for-you` CLI + minimalist Omarchy bar widget + agent skill). Harness-agnostic: works standalone or directly with `agy`, Claude Code, Codex, Ghost, or any custom script.
+Cross-app attention and decision hub (`for-youd` daemon on `127.0.0.1:7719` + `for-you` CLI + minimalist Omarchy bar widget + macOS LaunchAgent + agent skill) for Arch Linux / Omarchy and macOS (Apple Silicon). Harness-agnostic: works standalone or directly with `agy`, Claude Code, Codex, Ghost, or any custom script.
 
 ## First-time setup and connecting optional apps
 
 Every app integration is optional; never install tools the user does not use. Optimize for minimum user effort:
 
 1. Inspect what is already installed, signed in, and wired (read-only):
-   - `for-you setup --status --json` (or `bash install.sh --non-interactive --status --json` if installing from source).
+   - `for-you setup --status --json` (or `bash install.sh --non-interactive --status --json` from a clone; on Apple Silicon macOS you can also install the release `for-you.rb` Homebrew formula or `for-you-<ver>-aarch64-apple-darwin.tar.gz` archive verified against `SHA256SUMS`).
    - If `ghostImportAvailable.available` is `true`, offer `for-you setup --import-ghost` first to carry over existing watchers and sources in one command.
 2. Ask the user (at most 1-2 concise questions, skipping anything already connected):
    - Decision model:

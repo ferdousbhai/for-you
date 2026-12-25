@@ -1428,4 +1428,67 @@ esac
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn release_packaging_and_installer_pin_match_package_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let version = crate::VERSION;
+
+        // 1. plugin/manifest.json stays in version parity with Cargo.toml.
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(root.join("plugin/manifest.json")).expect("plugin/manifest.json"))
+            .expect("valid manifest json");
+        assert_eq!(manifest["version"].as_str(), Some(version), "plugin/manifest.json version mismatch");
+
+        // 2. contrib/homebrew/for-you.rb template matches version and release asset structure.
+        let formula = std::fs::read_to_string(root.join("contrib/homebrew/for-you.rb")).expect("contrib/homebrew/for-you.rb exists");
+        for needle in [
+            "class ForYou < Formula",
+            &format!("version \"{version}\""),
+            "for-you-#{version}-aarch64-apple-darwin.tar.gz",
+            "for-you-#{version}-aarch64-unknown-linux-gnu.tar.gz",
+            "for-you-#{version}-x86_64-unknown-linux-gnu.tar.gz",
+            "__SHA256_AARCH64_APPLE_DARWIN__",
+            "__SHA256_AARCH64_UNKNOWN_LINUX_GNU__",
+            "__SHA256_X86_64_UNKNOWN_LINUX_GNU__",
+            "bin.install \"for-you\", \"for-youd\"",
+            "com.ferdousbhai.for-youd.plist",
+            "\"--port\", \"7719\"",
+            "for-you --version",
+            "for-youd --version",
+        ] {
+            assert!(formula.contains(needle), "contrib/homebrew/for-you.rb missing {needle}");
+        }
+
+        let has_shell_pipe = |text: &str| {
+            text.split('|').skip(1).any(|after| {
+                let mut words = after.split_whitespace();
+                let first = words.next();
+                let cmd = if first == Some("sudo") { words.next() } else { first };
+                matches!(cmd.map(|w| w.trim_matches(|c| c == '"' || c == '\'' || c == '`')), Some("sh" | "bash" | "zsh"))
+            })
+        };
+
+        // 3. install.sh avoids GNU-only `install -D` and unpinned shell pipes.
+        let install_sh_path = root.join("install.sh");
+        let install_sh = std::fs::read_to_string(&install_sh_path).expect("install.sh exists");
+        assert!(!install_sh.contains("install -D"), "install.sh must not use GNU-only install -D (breaks macOS BSD install)");
+        assert!(!has_shell_pipe(&install_sh), "install.sh must not advertise unpinned shell pipes");
+
+        // 4. README.md pins exact v<VERSION>/install.sh URL + SHA-256 and has no unpinned shell pipes.
+        let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md exists");
+        assert!(!has_shell_pipe(&readme), "README.md must not use unpinned | bash or | sh pipes");
+        let expected_url = format!("https://github.com/ferdousbhai/for-you/releases/download/v{version}/install.sh");
+        assert!(readme.contains(&expected_url), "README.md missing pinned installer URL {expected_url}");
+
+        let sha_output = Command::new("sha256sum")
+            .arg(&install_sh_path)
+            .output()
+            .or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(&install_sh_path).output())
+            .expect("sha256sum or shasum available");
+        assert!(sha_output.status.success(), "sha256 check command failed");
+        let stdout = String::from_utf8(sha_output.stdout).expect("utf8 sha256 output");
+        let digest = stdout.split_whitespace().next().expect("sha256 digest present");
+        assert_eq!(digest.len(), 64, "unexpected sha256 digest: {digest}");
+        assert!(readme.contains(digest), "README.md install.sh SHA-256 pin is out of date; expected {digest}");
+    }
 }

@@ -28,8 +28,10 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
-      - name: Validate install script
-        run: bash -n install.sh
+      - name: Validate install script and Homebrew formula
+        run: |
+          bash -n install.sh
+          ruby -c contrib/homebrew/for-you.rb
 
   macos:
     runs-on: macos-latest
@@ -51,5 +53,8 @@ jobs:
         run: cargo test --locked
       - name: Release build
         run: cargo build --release --locked
-      - name: Validate LaunchAgent plist
-        run: plutil -lint contrib/launchd/com.ferdousbhai.for-youd.plist
+      - name: Validate install script, LaunchAgent plist, and Homebrew formula
+        run: |
+          bash -n install.sh
+          plutil -lint contrib/launchd/com.ferdousbhai.for-youd.plist
+          ruby -c contrib/homebrew/for-you.rb

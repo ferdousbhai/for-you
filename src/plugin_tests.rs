@@ -17,6 +17,7 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
 
     let en: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("i18n/en.json")).unwrap()).unwrap();
     let keys: HashSet<&str> = en.as_object().unwrap().keys().map(String::as_str).collect();
+    let mut used_keys: HashSet<String> = HashSet::new();
 
     for file in ["Widget.qml", "Card.qml"] {
         let qml = std::fs::read_to_string(dir.join(file)).unwrap();
@@ -28,6 +29,7 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
                 if let Some(end) = rest.find('"') {
                     let key = &rest[..end];
                     assert!(keys.contains(key), "{file} references missing i18n key \"{key}\"");
+                    used_keys.insert(key.to_string());
                 }
             }
         }
@@ -38,9 +40,22 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
         assert!(!qml.contains("Text.StyledText"), "{file} must never render StyledText");
     }
 
+    for key in &keys {
+        assert!(used_keys.contains(*key), "plugin/i18n/en.json contains unused key \"{key}\"");
+    }
+
+    let card_qml = std::fs::read_to_string(dir.join("Card.qml")).unwrap();
+    assert!(card_qml.contains("component Plain: Text {\n    textFormat: Text.PlainText"), "Card.qml must define Plain with Text.PlainText");
+    let bare_text_count = card_qml.matches("Text {").count();
+    assert_eq!(bare_text_count, 1, "Card.qml must render all text via Plain (Text.PlainText), found {bare_text_count} Text blocks");
+
     let widget_qml = std::fs::read_to_string(dir.join("Widget.qml")).unwrap();
     assert!(widget_qml.contains("/feed.json"), "Widget.qml must watch runtime feed.json for instant open");
     assert!(widget_qml.contains("feedLive"), "Widget.qml must guard CLI fallback on feedLive");
+    assert!(widget_qml.contains("maxStateBytes"), "Widget.qml must enforce byte cap on state.json");
+    assert!(widget_qml.contains("maxFeedBytes"), "Widget.qml must enforce byte cap on feed.json");
+    assert!(widget_qml.contains("maxCliBytes"), "Widget.qml must enforce byte cap on CLI JSON output");
     assert!(widget_qml.contains("formatAgentCommand"), "Widget.qml must substitute {{prompt}} in harness-agnostic agentCommand");
+    assert!(!widget_qml.contains(".replace(\"{prompt}\""), "Widget.qml must avoid JS $&-expanding String.replace for prompt substitution");
     assert!(!widget_qml.to_ascii_lowercase().contains("ghost"), "Widget.qml must stay harness-agnostic");
 }

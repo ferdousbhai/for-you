@@ -97,12 +97,12 @@ pub fn write_typed_jsonl_atomic<T: Serialize>(path: &Path, items: &[T]) -> io::R
     })
 }
 
-/// Append typed JSONL records to `path` via `BufWriter`, creating with mode `0600` if absent.
+/// Append typed JSONL records to `path` via `BufWriter`, creating with mode `0600` if absent and refusing symlinks.
 pub fn append_typed_jsonl<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
     if items.is_empty() {
         return Ok(());
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(path)?;
     let mut writer = BufWriter::new(file);
     for item in items {
         serde_json::to_writer(&mut writer, item).map_err(io::Error::other)?;
@@ -156,6 +156,18 @@ mod tests {
         let loaded = read_state_text(&state).unwrap().expect("state text");
         let parsed: Value = serde_json::from_str(&loaded).unwrap();
         assert_eq!(parsed["payload"].as_str().unwrap().len(), 1_250_000);
+
+        // append_typed_jsonl creates mode 0600 and refuses symlinks via O_NOFOLLOW.
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("audit.jsonl");
+        append_typed_jsonl(&log, &[json!({ "ok": true })]).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+        let outside = dir.join("outside.jsonl");
+        std::fs::write(&outside, "").unwrap();
+        let sym = dir.join("escape.jsonl");
+        std::os::unix::fs::symlink(&outside, &sym).unwrap();
+        assert!(append_typed_jsonl(&sym, &[json!({ "ok": true })]).is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

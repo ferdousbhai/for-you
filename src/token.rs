@@ -87,11 +87,7 @@ pub fn api_token_command(args: &[String], path: &Path, out: &mut dyn Write, err:
     match ensure_api_token(path) {
         Ok((token, _)) => {
             let _ = if args.is_empty() {
-                write!(
-                    out,
-                    "{token}\n\nLocal API clients read this file directly; this printout is for debugging and scripts.\nStored at {} (mode 0600). To replace it, delete the file and restart for-youd.\n",
-                    path.display()
-                )
+                write!(out, "{token}\n\nStored at {} (mode 0600). Delete it and restart for-youd to rotate.\n", path.display())
             } else {
                 writeln!(out, "{token}")
             };
@@ -101,5 +97,39 @@ pub fn api_token_command(args: &[String], path: &Path, out: &mut dyn Write, err:
             let _ = writeln!(err, "api-token: {message}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_token_enforces_mode_0600_refuses_symlinks_and_matches_exactly() {
+        let dir = std::env::temp_dir().join(format!("for-you-token-{}", crate::random::uuid()));
+        let token_path = dir.join("state/api-token");
+        let (tok, created) = ensure_api_token(&token_path).unwrap();
+        assert!(created);
+        assert_eq!(tok.len(), 64);
+        assert_eq!(std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(ensure_api_token(&token_path).unwrap(), (tok.clone(), false));
+
+        assert!(token_matches(&tok, &tok));
+        assert!(!token_matches(&tok, ""));
+        assert!(!token_matches("", ""));
+        assert!(!token_matches(&tok, &format!("{}0", &tok[..63])));
+
+        // Mode 0644 must be rejected.
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_api_token(&token_path).is_err());
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_api_token(&token_path).unwrap(), Some(tok));
+
+        // Symlinked token file must be refused via O_NOFOLLOW.
+        let link = dir.join("state/link-token");
+        std::os::unix::fs::symlink(&token_path, &link).unwrap();
+        assert!(read_api_token(&link).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

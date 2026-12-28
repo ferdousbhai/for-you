@@ -53,11 +53,7 @@ Or build from a local clone (Linux and macOS):
 bash install.sh
 ```
 
-`install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service` (Linux systemd user unit) or `com.ferdousbhai.for-youd.plist` (macOS LaunchAgent), installs the Omarchy bar plugin (`ferdousbhai.for-you`, Linux/Omarchy only) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup`:
-
-1. Pick a decision model: local `ghost-decision-0.8b`, cloud `google/gemini-decision-2` (or another `google/gemini-decision-*`), or skip.
-2. Pick only the optional apps you use (already signed-in apps wire in one Enter; missing selected apps install in one batched step).
-3. Sign in to any newly installed apps (auto-detecting `~/Downloads/client_secret*.json` for Google) and verify For you live.
+`install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service` (Linux systemd user unit) or `com.ferdousbhai.for-youd.plist` (macOS LaunchAgent), installs the Omarchy bar plugin (`ferdousbhai.for-you`, Linux/Omarchy only) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup` to pick your decision model and optional apps.
 
 Migrating from an older Ghost install? `for-you setup` detects `~/.config/ghost/config.json` automatically, or run `for-you setup --import-ghost`.
 
@@ -86,7 +82,6 @@ for-you setup --decision local --apps ready --yes --json
   - None (unfiltered feed).
 - Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
 - Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
-- Exports owner overrides (`undone`, `dismissed`, `manual_*`) and fresh Google decision-model teacher labels (`for-you decide audit --teacher --export`) for retraining via [ghost-models](https://github.com/ferdousbhai/ghost-models) (`decision/`).
 
 ## Common CLI commands
 
@@ -96,7 +91,8 @@ for-you open <id>                # open item in its native app, browser, or edit
 for-you done <id> [--undo]       # mark handled (ticks Reminders checkbox or clears by fingerprint)
 for-you snooze <id> [--hours 24] # hide for 1-720 h (--undo reverses)
 for-you dismiss <id> [--undo]    # hide until content changes
-for-you act <id> <action>        # archive, spam, trash, or block; for-you undo <action-id> reverses
+for-you act <id> <action>        # archive, spam, trash, or block
+for-you log                      # recent reversible actions (--limit N, --json); for-you undo <id> reverses
 for-you add <title>              # surface a script or subagent outcome in the bar card
 for-you decide --question ...    # calibrated classifier (--batch for large JSONL streams)
 for-you skill install            # install/link SKILL.md for agy, Claude Code, Codex, and Ghost
@@ -146,7 +142,7 @@ Command examples (interactive bar / background `autoReviewCommand`):
 - `for-youd` binds `127.0.0.1` only (`7719` by default) under `UMask=0077` (systemd on Linux, LaunchAgent `Umask=63` on macOS) and refuses browser cross-origin requests.
 - Every `/api/*` request requires the mode-`0600` bearer token at `$XDG_STATE_HOME/for-you/api-token`.
 - Never scans `~/Documents/Notes/` (only optional `~/Documents/Reminders/*.md`, toggleable via `forYou.reminders` / `--no-reminders`).
-- Local and cloud decision models are strictly explicit; choosing local will not call Google behind your back.
+- Local mode never sends data to Google; cloud decision models require explicit selection.
 
 ## License
 

@@ -354,7 +354,9 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                         "archive": ["gwscli", "gmail", "unlabel_thread", "--threadId", "{id}", "--labelIds", "INBOX"],
                         "undo_archive": ["gwscli", "gmail", "label_thread", "--threadId", "{id}", "--labelIds", "INBOX"],
                         "spam": ["gwscli", "gmail", "mark_thread_spam", "--threadId", "{id}"],
-                        "trash": ["gwscli", "gmail", "trash_thread", "--threadId", "{id}"]
+                        "undo_spam": ["gwscli", "gmail", "unmark_thread_spam", "--threadId", "{id}"],
+                        "trash": ["gwscli", "gmail", "trash_thread", "--threadId", "{id}"],
+                        "undo_trash": ["gwscli", "gmail", "untrash_thread", "--threadId", "{id}"]
                     },
                     "auto": { "archive": 0.90 },
                     "dryRun": true
@@ -393,7 +395,8 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                 "actions": {
                     "archive": ["cloudmail", "thread", "archive", "{id}"],
                     "undo_archive": ["cloudmail", "thread", "unarchive", "{id}"],
-                    "block": ["cloudmail", "screener", "block", "{from}"]
+                    "block": ["cloudmail", "screener", "block", "{from}"],
+                    "undo_block": ["cloudmail", "screener", "approve", "{from}"]
                 },
                 "auto": { "archive": 0.90 },
                 "dryRun": true
@@ -1121,7 +1124,7 @@ pub fn remove_local_decision(env: &Env, home: &Path) -> Result<bool, String> {
     Ok(removed_anything)
 }
 
-/// Atomically store a Google Gemini API key at `$XDG_CONFIG_HOME/ghost/gemini-api-key` (mode 0600).
+/// Atomically store a Google Gemini API key at `$XDG_CONFIG_HOME/for-you/gemini-api-key` (mode 0600).
 pub fn save_gemini_api_key(env: &Env, home: &Path, raw_key: &str) -> Result<PathBuf, String> {
     let key = raw_key.trim();
     if key.is_empty() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -1250,6 +1253,20 @@ mod tests {
         assert_eq!(
             github.actions.get("archive").map(Vec::as_slice),
             Some(["gh", "api", "-X", "DELETE", "notifications/threads/{id}"].map(String::from).as_slice())
+        );
+        let gmail = sources.get("gmail").expect("gmail source");
+        assert_eq!(
+            gmail.actions.get("undo_spam").map(Vec::as_slice),
+            Some(["gwscli", "gmail", "unmark_thread_spam", "--threadId", "{id}"].map(String::from).as_slice())
+        );
+        assert_eq!(
+            gmail.actions.get("undo_trash").map(Vec::as_slice),
+            Some(["gwscli", "gmail", "untrash_thread", "--threadId", "{id}"].map(String::from).as_slice())
+        );
+        let cloudmail = sources.get("cloudmail").expect("cloudmail source");
+        assert_eq!(
+            cloudmail.actions.get("undo_block").map(Vec::as_slice),
+            Some(["cloudmail", "screener", "approve", "{from}"].map(String::from).as_slice())
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

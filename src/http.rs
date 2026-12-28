@@ -361,8 +361,20 @@ fn framing(headers: &[(String, String)], default: Framing) -> io::Result<Framing
     if get("transfer-encoding").is_some_and(|value| value.to_ascii_lowercase().contains("chunked")) {
         return Ok(Framing::Chunked { left: 0, done: false });
     }
-    match get("content-length") {
-        Some(length) => length.trim().parse().map(Framing::Length).map_err(|_| bad("bad content-length")),
+    let mut length: Option<u64> = None;
+    for (key, value) in headers {
+        if key == "content-length" {
+            let parsed: u64 = value.trim().parse().map_err(|_| bad("bad content-length"))?;
+            if let Some(prev) = length
+                && prev != parsed
+            {
+                return Err(bad("conflicting content-length"));
+            }
+            length = Some(parsed);
+        }
+    }
+    match length {
+        Some(n) => Ok(Framing::Length(n)),
         None => Ok(default),
     }
 }
@@ -415,6 +427,11 @@ impl Request {
     /// A header's value, by lowercase name.
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(key, _)| key == name).map(|(_, value)| value.as_str())
+    }
+
+    /// Every value sent for a header, by lowercase name.
+    pub(crate) fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers.iter().filter(move |(key, _)| key == name).map(|(_, value)| value.as_str())
     }
 
     /// A query parameter's decoded value; the first when repeated.
@@ -1883,5 +1900,13 @@ mod tests {
         assert!(d >= Duration::from_secs(3) && d <= Duration::from_millis(3250), "{d:?}");
         let j = retry_delay(Duration::from_secs(2), None, cap);
         assert!(j >= Duration::from_secs(1) && j <= Duration::from_secs(2), "{j:?}");
+    }
+
+    #[test]
+    fn framing_rejects_conflicting_content_length_headers() {
+        let same = vec![("content-length".into(), "4".into()), ("content-length".into(), "4".into())];
+        assert!(matches!(framing(&same, Framing::Length(0)), Ok(Framing::Length(4))));
+        let conflicting = vec![("content-length".into(), "4".into()), ("content-length".into(), "8".into())];
+        assert!(framing(&conflicting, Framing::Length(0)).is_err());
     }
 }

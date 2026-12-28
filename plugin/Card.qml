@@ -49,6 +49,13 @@ Column {
     return ""
   }
 
+  function formatArgs(template, args) {
+    return String(template).replace(/%([1-9])/g, function(match, n) {
+      var idx = Number(n) - 1
+      return idx >= 0 && idx < args.length ? String(args[idx]) : match
+    })
+  }
+
   component Plain: Text {
     textFormat: Text.PlainText
     color: card.ink
@@ -180,7 +187,7 @@ Column {
       anchors.top: parent.top
       anchors.bottom: parent.bottom
       acceptedButtons: Qt.LeftButton
-      cursorShape: Qt.PointingHandCursor
+      cursorShape: (fyRow.entry.canOpen || card.widget.agentCommand.length > 0) ? Qt.PointingHandCursor : Qt.ArrowCursor
       onClicked: {
         if (!fyRow.entry.id) return
         if (!fyRow.entry.canOpen && card.widget.agentCommand.length > 0) card.widget.prefillForYou(fyRow.entry.id)
@@ -212,14 +219,14 @@ Column {
         visible: fyHover.hovered && fyRow.entry.canArchive === true
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󱉚"
-        tooltip: card.words.t("card.for-you.archive")
+        tooltip: card.words.t("action.archive")
         onClicked: if (fyRow.entry.id) card.widget.archiveForYou(fyRow.entry.id)
       }
       IconTile {
         visible: fyHover.hovered
         anchors.verticalCenter: parent.verticalCenter
         glyph: "󰄬"
-        tooltip: card.words.t("card.for-you.done")
+        tooltip: card.words.t("action.done")
         onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id)
       }
     }
@@ -319,7 +326,9 @@ Column {
         anchors.left: parent.left
         anchors.verticalCenter: parent.verticalCenter
         width: parent.width - forYouHeaderRight.width - Style.space(8)
-        text: card.words.tn("card.for-you", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
+        text: card.widget.forYouCount > 0
+          ? card.words.tn("state.waiting", card.widget.forYouCount).arg(Commons.I18n.formatNumber(card.widget.forYouCount))
+          : card.words.t("card.title")
         foreground: card.ink
         elide: Text.ElideRight
       }
@@ -367,7 +376,7 @@ Column {
       visible: card.widget.forYouItems.length === 0 && card.widget.forYouCount === 0
       width: parent.width
       leftPadding: Style.space(4)
-      text: card.words.t("card.empty")
+      text: card.words.t("state.empty")
       font.pixelSize: Style.font.bodySmall
       opacity: card.faint
     }
@@ -462,14 +471,14 @@ Column {
             Plain {
               width: parent.width
               text: actRow.modelData.undone
-                ? card.words.t("card.for-you.undone").arg(actRow.modelData.source)
+                ? card.formatArgs(card.words.t("card.for-you.undone"), [actRow.modelData.source])
                 : actRow.modelData.dryRun
-                  ? card.words.t("card.for-you.would").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                  ? card.formatArgs(card.words.t("card.for-you.would"), [card.actionLabel(actRow.modelData.action), actRow.modelData.source, actRow.modelData.confidence])
                   : actRow.modelData.action === "done"
                     ? (actRow.modelData.evidence !== ""
-                      ? card.words.t("card.for-you.autoDone").arg(actRow.modelData.source).arg(actRow.modelData.evidence).arg(actRow.modelData.confidence)
-                      : card.words.t("card.for-you.actedPlain").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source))
-                    : card.words.t("card.for-you.acted").arg(card.actionLabel(actRow.modelData.action)).arg(actRow.modelData.source).arg(actRow.modelData.confidence)
+                      ? card.formatArgs(card.words.t("card.for-you.autoDone"), [actRow.modelData.source, actRow.modelData.evidence, actRow.modelData.confidence])
+                      : card.formatArgs(card.words.t("card.for-you.actedPlain"), [card.actionLabel(actRow.modelData.action), actRow.modelData.source]))
+                    : card.formatArgs(card.words.t("card.for-you.acted"), [card.actionLabel(actRow.modelData.action), actRow.modelData.source, actRow.modelData.confidence])
               font.pixelSize: Style.font.caption
               opacity: card.faint
             }

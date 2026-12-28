@@ -68,7 +68,8 @@ pub fn start_server(options: ServerOptions) -> std::result::Result<Listening, St
     let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, options.port));
     let server = Server::start(bind, move |mut req, mut res| {
         res.set_header("cross-origin-resource-policy", "same-origin");
-        if req.header("origin").is_some() || req.header("sec-fetch-site").is_some_and(|v| v.eq_ignore_ascii_case("cross-site")) {
+        res.set_header("x-content-type-options", "nosniff");
+        if req.header("origin").is_some() || req.headers("sec-fetch-site").any(|v| v.eq_ignore_ascii_case("cross-site")) {
             res.error(&GhostError::new("forbidden_origin", "Browser cross-origin requests are refused.", 403));
             return;
         }
@@ -355,6 +356,111 @@ mod tests {
 
         let audit = client.request("GET", "/api/decide/audit", None, None).unwrap();
         assert_eq!(audit["total"], 0);
+
+        listening.close();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enforces_bearer_token_cross_origin_refusal_and_security_headers_on_every_route() {
+        use crate::http::{Address, ClientRequest, send};
+
+        let dir = std::env::temp_dir().join(format!("for-you-server-sec-{}", crate::random::uuid()));
+        let mut env = Env::new();
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("XDG_DOCUMENTS_DIR".into(), dir.join("Documents").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into());
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: dir.join("config/for-you/config.json"),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+        let listening =
+            start_server(ServerOptions { host: host.clone(), logger: Logger::stderr(Level::Error, false), port: 0, env, home: dir.clone() }).unwrap();
+
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, listening.port));
+        let auth = format!("Bearer {}", listening.token);
+
+        // Missing or wrong bearer token is rejected with 401 + WWW-Authenticate on every route.
+        for (method, path) in [
+            ("GET", "/api/status"),
+            ("GET", "/api/config"),
+            ("GET", "/api/for-you"),
+            ("POST", "/api/for-you/done"),
+            ("POST", "/api/decide"),
+            ("GET", "/nonexistent"),
+        ] {
+            let resp =
+                send(ClientRequest { address: Address::Socket(addr), method, target: path, headers: &[], body: None, timeout: None, abort: None })
+                    .unwrap();
+            assert_eq!(resp.status, 401, "{method} {path} must reject unauthenticated requests");
+            assert_eq!(resp.header("www-authenticate"), Some("Bearer"));
+            assert_eq!(resp.header("cross-origin-resource-policy"), Some("same-origin"));
+            assert_eq!(resp.header("x-content-type-options"), Some("nosniff"));
+
+            let wrong = send(ClientRequest {
+                address: Address::Socket(addr),
+                method,
+                target: path,
+                headers: &[("authorization", "Bearer 0000000000000000000000000000000000000000000000000000000000000000")],
+                body: None,
+                timeout: None,
+                abort: None,
+            })
+            .unwrap();
+            assert_eq!(wrong.status, 401, "{method} {path} must reject invalid tokens");
+        }
+
+        // Browser Origin and Sec-Fetch-Site: cross-site (including repeated header) are refused with 403 even with a valid token.
+        let with_origin = send(ClientRequest {
+            address: Address::Socket(addr),
+            method: "GET",
+            target: "/api/status",
+            headers: &[("authorization", auth.as_str()), ("origin", "https://evil.example")],
+            body: None,
+            timeout: None,
+            abort: None,
+        })
+        .unwrap();
+        assert_eq!(with_origin.status, 403);
+        assert_eq!(with_origin.header("cross-origin-resource-policy"), Some("same-origin"));
+        assert_eq!(with_origin.header("x-content-type-options"), Some("nosniff"));
+
+        let cross_site = send(ClientRequest {
+            address: Address::Socket(addr),
+            method: "GET",
+            target: "/api/status",
+            headers: &[("authorization", auth.as_str()), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "cross-site")],
+            body: None,
+            timeout: None,
+            abort: None,
+        })
+        .unwrap();
+        assert_eq!(cross_site.status, 403);
+
+        // Authorized local request without browser cross-origin headers succeeds with security headers.
+        let ok = send(ClientRequest {
+            address: Address::Socket(addr),
+            method: "GET",
+            target: "/api/status",
+            headers: &[("authorization", auth.as_str())],
+            body: None,
+            timeout: None,
+            abort: None,
+        })
+        .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.header("cross-origin-resource-policy"), Some("same-origin"));
+        assert_eq!(ok.header("x-content-type-options"), Some("nosniff"));
 
         listening.close();
         host.shutdown();

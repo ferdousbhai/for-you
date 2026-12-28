@@ -394,7 +394,7 @@ fn handle_disconnect(ctx: &mut Context, raw: &str) -> Result<i32, CliError> {
         "None of those apps were connected in for-you config.\n".to_string()
     } else {
         format!(
-            "Disconnected {} and {} from for-you config (for-youd hot-reloads automatically).\n",
+            "Disconnected {} and {} from for-you config.\n",
             plural(rem_events.len(), "watcher", "watchers"),
             plural(rem_sources.len(), "source", "sources"),
         )
@@ -837,7 +837,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             if let Some(cmd) = &install_plan.command {
                 lines.push(format!("Install command {cmd}"));
             } else {
-                lines.push("Install command (none needed — all selected apps are installed)".to_string());
+                lines.push("Install command none".to_string());
             }
             if let Some(auth) = plan_json["needsAuth"].as_array().filter(|a| !a.is_empty()) {
                 lines.push("Sign-in needed:".to_string());
@@ -917,7 +917,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 other => return Err(CliError::usage(format!("Unknown choice \"{other}\"."))),
             }
         } else {
-            ctx.out("Step 1/3 · Decision model (optional — filters noise & ranks For you items)\n");
+            ctx.out("Step 1/3 · Decision model\n");
             let local_available = decision_probe.omarchy_local_ai_installed || decision_probe.local_reachable;
             let local_note = if decision_probe.local_reachable {
                 "already running".to_string()
@@ -932,7 +932,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             let key_note = if decision_probe.google_key_present { "API key detected" } else { "Google AI Studio key" };
             let cloud_tag = if !local_available { "recommended here · " } else { "" };
             ctx.out(&format!(
-                "  [2] Cloud Gemini Decision 2 ({GOOGLE_MODEL_SPEC}) — {cloud_tag}zero download · frontier accuracy · {key_note}\n      (sends item previews to Google · ~$0.10/1M tokens / free tier · works without omarchy-local-ai)\n"
+                "  [2] Cloud Gemini Decision 2 ({GOOGLE_MODEL_SPEC}) — {cloud_tag}zero download · {key_note}\n      (sends item previews to Google · ~$0.10/1M tokens / free tier · works without omarchy-local-ai)\n"
             ));
             ctx.out("  [3] Skip for now (For you still works, unfiltered)\n");
             let default_choice = if !local_available
@@ -981,7 +981,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let selected_apps: Vec<&'static AppSpec> = if let Some(raw) = apps_arg.as_deref() {
         parse_app_selection(raw, &ready_ids).map_err(CliError::usage)?
     } else if interactive {
-        ctx.out("\nStep 2/3 · Optional apps & tools (pick only what you use)\n");
+        ctx.out("\nStep 2/3 · Optional apps\n");
         let rows: Vec<Vec<String>> = apps
             .iter()
             .enumerate()

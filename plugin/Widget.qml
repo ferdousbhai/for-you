@@ -21,6 +21,9 @@ BarWidget {
   implicitHeight: button.implicitHeight
 
   readonly property int oldAfter: 120
+  readonly property int maxStateBytes: 65536
+  readonly property int maxFeedBytes: 524288
+  readonly property int maxCliBytes: 262144
   property string folder: Quickshell.env("XDG_RUNTIME_DIR") ? Quickshell.env("XDG_RUNTIME_DIR") + "/for-you" : ""
   readonly property int nameLength: 64
 
@@ -33,10 +36,8 @@ BarWidget {
   property string lastFeedBody: ""
 
   function clipped(value, length) {
-    return typeof value === "string" ? value.slice(0, length) : ""
-  }
-  function unmarked(text) {
-    return String(text).replace(/</g, "\u2039").replace(/>/g, "\u203a")
+    if (typeof value !== "string") return ""
+    return value.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, length)
   }
   function cleanCommand(raw) {
     if (!Array.isArray(raw) || raw.length === 0 || raw.length > 16) return []
@@ -44,6 +45,7 @@ BarWidget {
     for (var i = 0; i < raw.length; i++) {
       var part = String(raw[i] || "")
       if (part === "" || part.length > 256 || /[\x00-\x1f\x7f]/.test(part)) return []
+      if (i === 0 && part[0] === "-") return []
       out.push(part)
     }
     return out
@@ -62,6 +64,7 @@ BarWidget {
 
   function read(text) {
     var raw = String(text || "")
+    if (raw.length > root.maxStateBytes) raw = ""
     var atMatch = /(?:^|[{,\s])"at"\s*:\s*(\d+)/.exec(raw)
     var at = atMatch ? Number(atMatch[1]) : 0
     var left = at > 0 ? Math.min(root.oldAfter, at + root.oldAfter - Date.now() / 1000) : 0
@@ -97,7 +100,7 @@ BarWidget {
 
   function readFeed(text) {
     var raw = String(text || "")
-    if (raw.trim() === "") {
+    if (raw.trim() === "" || raw.length > root.maxFeedBytes) {
       root.feedLive = false
       root.lastFeedBody = ""
       return
@@ -259,15 +262,18 @@ BarWidget {
     stdout: StdioCollector {
       onStreamFinished: {
         var kept = []
-        try {
-          var listed = JSON.parse(String(text)).latest
-          for (var i = 0; Array.isArray(listed) && i < listed.length; i++) {
-            var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
-            if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) {
-              kept.push({ provider: provider, model: model })
+        var raw = String(text || "")
+        if (raw.length <= root.maxCliBytes) {
+          try {
+            var listed = JSON.parse(raw).latest
+            for (var i = 0; Array.isArray(listed) && i < listed.length && kept.length < 128; i++) {
+              var provider = String(listed[i].provider || ""), model = String(listed[i].model || "")
+              if (/^[A-Za-z0-9][A-Za-z0-9._:@-]{0,63}$/.test(provider) && /^[A-Za-z0-9@~][A-Za-z0-9._:@\/~-]{0,119}$/.test(model)) {
+                kept.push({ provider: provider, model: model })
+              }
             }
-          }
-        } catch (e) { kept = [] }
+          } catch (e) { kept = [] }
+        }
         root.decisionModels = kept
       }
     }
@@ -296,8 +302,10 @@ BarWidget {
   }
   function parseForYou(text) {
     var kept = [], logged = [], all = 0
+    var raw = String(text || "")
+    if (raw.length > root.maxFeedBytes) return false
     try {
-      var parsed = JSON.parse(String(text))
+      var parsed = JSON.parse(raw)
       if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) return false
       var items = parsed.items
       var rawTotal = Number(parsed.total)
@@ -320,7 +328,7 @@ BarWidget {
         })
       }
       var actions = parsed.recentActions
-      for (var j = 0; Array.isArray(actions) && j < actions.length; j++) {
+      for (var j = 0; Array.isArray(actions) && j < actions.length && logged.length < 12; j++) {
         var act = actions[j] && typeof actions[j] === "object" ? actions[j] : {}
         var actId = root.clipped(act.id, 64)
         var actName = root.validForYouLoggedAction(act.action)
@@ -521,7 +529,7 @@ BarWidget {
     for (var i = 0; i < template.length; i++) {
       var part = String(template[i])
       if (part.indexOf("{prompt}") !== -1) {
-        out.push(part.replace("{prompt}", prompt))
+        out.push(part.split("{prompt}").join(prompt))
         replaced = true
       } else {
         out.push(part)
@@ -575,14 +583,17 @@ BarWidget {
     stdout: StdioCollector {
       onStreamFinished: {
         var kept = [], all = 0
-        try {
-          var items = JSON.parse(String(text)).items
-          all = Array.isArray(items) ? items.length : 0
-          for (var i = Math.max(0, all - 8); i < all; i++) {
-            var item = items[i] && typeof items[i] === "object" ? items[i] : {}
-            kept.push({ source: root.clipped(item.source, 32), from: root.clipped(item.from, 80), line: root.clipped(item.line, 160) })
-          }
-        } catch (e) { kept = []; all = 0 }
+        var raw = String(text || "")
+        if (raw.length <= root.maxCliBytes) {
+          try {
+            var items = JSON.parse(raw).items
+            all = Array.isArray(items) ? items.length : 0
+            for (var i = Math.max(0, all - 8); i < all; i++) {
+              var item = items[i] && typeof items[i] === "object" ? items[i] : {}
+              kept.push({ source: root.clipped(item.source, 32), from: root.clipped(item.from, 80), line: root.clipped(item.line, 160) })
+            }
+          } catch (e) { kept = []; all = 0 }
+        }
         root.arrived = kept
         root.arrivedMore = Math.max(0, all - kept.length)
       }
@@ -618,8 +629,8 @@ BarWidget {
     active: false
     dimmed: !root.fresh
     tooltipText: root.hasHoverContent || root.popupOpen ? ""
-      : !root.fresh ? strings.t("tooltip.hint").arg(strings.t("state.away"))
-      : strings.t("tooltip.empty")
+      : !root.fresh ? strings.t("state.away")
+      : strings.t("state.empty")
     onPressed: function(mouseButton) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()

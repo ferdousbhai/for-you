@@ -67,8 +67,6 @@ Common flags:
   -q, --quiet              Suppress secondary output
   -h, --help               Show command help
   -v, --version            Show version
-
-Running `for-you` with no verb lists current urgent items (`for-you --refresh` forces a poll + rescore).
 ",
         rows.join("\n")
     )

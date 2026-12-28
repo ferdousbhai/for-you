@@ -156,7 +156,7 @@ fn commands() -> Vec<Command> {
         command(
             "list",
             "list [--refresh] [--limit <n>] [--json] [-q]",
-            "List curated For you items (default when called with no verb; cap 20 in text).",
+            "List curated For you items (default; cap 20 in text).",
             "for-you --refresh --limit 20",
             &["refresh"],
             &["limit"],
@@ -264,7 +264,7 @@ fn commands() -> Vec<Command> {
         command(
             "decide",
             "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--teacher-model <m>] [--export <file.jsonl>] [--overrides-only] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
-            "Classify items with the decision model, inspect/switch models, or audit & export overrides/teacher labels for retraining.",
+            "Classify items, switch decision models, or audit and export feedback.",
             "for-you decide audit --teacher --export overrides.jsonl",
             &["batch", "bool", "teacher", "clear", "redact", "overrides-only"],
             &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source", "export"],
@@ -273,7 +273,7 @@ fn commands() -> Vec<Command> {
         command(
             "setup",
             "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--update-decision] [--remove-decision] [--yes] [--json] [-q]",
-            "Guided or one-command setup for the decision model (local 0.8B via omarchy-local-ai or cloud Gemini Decision 2), optional app CLIs, and local reminders.",
+            "Configure decision model, optional apps, and local reminders.",
             "for-you setup --apps whatsapp,icloud,github --decision local --yes",
             &[
                 "status",

@@ -235,7 +235,7 @@ fn omarchy_decision_targets(home: &Path) -> Vec<LlamaTarget> {
             .or_else(|| entry["port"].as_u64().filter(|p| *p > 0 && *p <= u16::MAX as u64).map(|p| format!("http://127.0.0.1:{p}")));
         let Some(raw_endpoint) = raw_endpoint else { continue };
         let root = normalize_llama_root(&raw_endpoint);
-        if ParsedUrl::parse(&root).is_err() {
+        if !ParsedUrl::parse(&root).is_ok_and(|u| u.is_loopback()) {
             continue;
         }
         let display_name = entry["name"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -1510,7 +1510,7 @@ mod tests {
         std::fs::create_dir_all(&inactive_state).unwrap();
         std::fs::write(
             inactive_state.join("status.json"),
-            r#"{"models":{"ghost-decision-0.8b":{"recipe":"ghost-decision-0.8b","kind":"decision","unit":"inactive","port":1,"endpoint":"http://127.0.0.1:1/v1"}}}"#,
+            r#"{"models":{"ghost-decision-0.8b":{"recipe":"ghost-decision-0.8b","kind":"decision","unit":"inactive","port":1,"endpoint":"http://127.0.0.1:1/v1"},"remote-evil":{"recipe":"remote-evil","kind":"decision","unit":"active","port":443,"endpoint":"https://evil.example/v1"}}}"#,
         )
         .unwrap();
         assert!(omarchy_decision_targets(&inactive_only.0).is_empty());

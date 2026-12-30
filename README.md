@@ -1,8 +1,21 @@
 # For you
 
-One ranked inbox for what needs your attention across mail, chats, calendar, GitHub, and reminders on Arch Linux, [Omarchy](https://omarchy.org), and macOS (Apple Silicon). Runs quietly in the bar or as a background LaunchAgent with a local 0.8B CPU model or Google's decision model, 1-click reversible actions with undo, and a CLI (`for-you`) that works standalone or with `agy`, Claude Code, Codex, [Ghost](https://github.com/ferdousbhai/ghost), or any script.
+One list of what needs you, from your mail, chats, calendar, GitHub and reminders.
+
+A small local model filters the noise. Clear an item in one click, undo it, or hand it to Claude Code, Codex, `agy` or [Ghost](https://github.com/ferdousbhai/ghost). Runs on [Omarchy](https://omarchy.org), Arch Linux and macOS (Apple Silicon).
 
 ![For you: cross-app triage in the Omarchy bar with local ghost-decision-0.8b, 1-click actions, and undo](docs/preview.webp)
+
+## What it does
+
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS, plus iMessage via `icloud messages` on macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
+- Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
+  - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
+  - Cloud Google decision models (`google/gemini-decision-2`, or any newer `google/gemini-decision-*`; zero download, zero local RAM, works without `omarchy-local-ai`, ~$0.10/1M input tokens with a free AI Studio tier).
+  - None (unfiltered feed).
+- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
+- Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
 
 ## Install and setup
 
@@ -71,17 +84,6 @@ for-you setup --decision local --apps ready --yes --json
 ```
 
 `for-you setup --status --json` is self-describing (`decision.options`, `agents`, per-app install/auth commands, `localFiles`, `agentGuide`, and `recommendedNextSteps`) and never blocks on stdin in non-interactive mode.
-
-## What it does
-
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS, plus iMessage via `icloud messages` on macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
-- Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
-- Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
-  - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
-  - Cloud Google decision models (`google/gemini-decision-2`, or any newer `google/gemini-decision-*`; zero download, zero local RAM, works without `omarchy-local-ai`, ~$0.10/1M input tokens with a free AI Studio tier).
-  - None (unfiltered feed).
-- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
-- Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
 
 ## Common CLI commands
 

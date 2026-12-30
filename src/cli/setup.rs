@@ -20,6 +20,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+const ON_MAC: bool = cfg!(target_os = "macos");
 #[cfg(target_os = "macos")]
 const START_DAEMON_CMD: &str = "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ferdousbhai.for-youd.plist";
 #[cfg(not(target_os = "macos"))]
@@ -491,6 +492,23 @@ fn run_interactive_auth(spec: &AppSpec, env: &Env) -> Result<(), String> {
 }
 
 fn enable_sync_service(unit: &str, env: &Env) -> bool {
+    if ON_MAC {
+        let Some(launchctl) = which("launchctl", env) else { return false };
+        let domain = format!("gui/{}", unsafe { libc::getuid() });
+        let plist = crate::env::home(env).join(format!("Library/LaunchAgents/com.ferdousbhai.{unit}.plist"));
+        let run = |args: &[&str]| {
+            Command::new(&launchctl)
+                .args(args)
+                .env_clear()
+                .envs(env.iter())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        // One that is loaded but stopped only needs a start.
+        return run(&["bootstrap", &domain, &plist.to_string_lossy()]) || run(&["kickstart", &format!("{domain}/com.ferdousbhai.{unit}")]);
+    }
     let Some(systemctl) = which("systemctl", env) else { return false };
     Command::new(systemctl)
         .args(["--user", "enable", "--now", unit])
@@ -530,8 +548,8 @@ fn build_plan_response(
             json!({
                 "app": spec.id,
                 "cli": spec.cli,
-                "authCommand": spec.auth_hint,
-                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, env),
+                "authCommand": spec.sign_in(ON_MAC),
+                "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), env),
                 "oauthUrl": spec.oauth_url,
             })
         })
@@ -1097,8 +1115,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 "app": spec.id,
                 "cli": spec.cli,
                 "reason": "not_installed",
-                "authCommand": spec.auth_hint,
-                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                "authCommand": spec.sign_in(ON_MAC),
+                "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
                 "oauthUrl": spec.oauth_url,
             }));
             continue;
@@ -1117,8 +1135,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 "app": spec.id,
                 "cli": spec.cli,
                 "reason": "needs_sign_in",
-                "authCommand": spec.auth_hint,
-                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                "authCommand": spec.sign_in(ON_MAC),
+                "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
                 "oauthUrl": spec.oauth_url,
             }));
             continue;
@@ -1131,8 +1149,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                         "app": spec.id,
                         "cli": spec.cli,
                         "reason": "skipped_sign_in",
-                        "authCommand": spec.auth_hint,
-                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                        "authCommand": spec.sign_in(ON_MAC),
+                        "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
                         "oauthUrl": spec.oauth_url,
                     }));
                 }
@@ -1142,15 +1160,15 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                         "app": spec.id,
                         "cli": spec.cli,
                         "reason": "auth_incomplete",
-                        "authCommand": spec.auth_hint,
-                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                        "authCommand": spec.sign_in(ON_MAC),
+                        "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
                         "oauthUrl": spec.oauth_url,
                     }));
                 }
             }
             continue;
         }
-        ctx.out(&format!("  {} is not signed in yet. Run `{}` now? [Y/n]: ", spec.label, spec.auth_hint));
+        ctx.out(&format!("  {} is not signed in yet. Run `{}` now? [Y/n]: ", spec.label, spec.sign_in(ON_MAC)));
         let ans = typed_line(&mut ctx.runtime.stdin.reader);
         if ans.is_empty() || ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
             match run_interactive_auth(spec, ctx.runtime.env) {
@@ -1167,8 +1185,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                         "app": spec.id,
                         "cli": spec.cli,
                         "reason": "auth_incomplete",
-                        "authCommand": spec.auth_hint,
-                        "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                        "authCommand": spec.sign_in(ON_MAC),
+                        "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
                     }));
                 }
             }
@@ -1177,8 +1195,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
                 "app": spec.id,
                 "cli": spec.cli,
                 "reason": "skipped_sign_in",
-                "authCommand": spec.auth_hint,
-                "terminalAuthCommand": wrap_terminal_command(spec.auth_hint, ctx.runtime.env),
+                "authCommand": spec.sign_in(ON_MAC),
+                "terminalAuthCommand": wrap_terminal_command(&spec.sign_in(ON_MAC), ctx.runtime.env),
             }));
         }
     }
@@ -1203,6 +1221,11 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     } else {
         (Vec::new(), Vec::new())
     };
+
+    // smscli brings the Mac's Messages now, so the older `icloud messages` source would show each twice.
+    if apps_to_wire.iter().any(|a| a.id == "imessage") {
+        config::remove_events_and_sources(ctx.runtime.env, ctx.runtime.home, &[], &["imessage"]).map_err(CliError::failure)?;
+    }
 
     let config_changed = !added_events.is_empty() || !added_sources.is_empty() || reminders_changed;
     let mut for_you_snapshot: Option<Value> = None;

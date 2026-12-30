@@ -7829,7 +7829,8 @@ mod tests {
 
         let cfg_path = scratch.0.join("config.json");
         let mut raw_sources = serde_json::Map::new();
-        for app_id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+        raw_sources.insert("imessage".into(), json!({ "command": ["icloud", "messages", "chats", "--limit", "20", "--quiet"], "every": "2m" }));
+        for app_id in ["apple-mail", "apple-reminders", "apple-calendar"] {
             for (k, mut v) in crate::setup::default_sources_for(app_id) {
                 if let Some(obj) = v.as_object_mut()
                     && obj.contains_key("dryRun")

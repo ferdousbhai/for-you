@@ -2747,7 +2747,8 @@ mod tests {
         let for_you = Arc::new(ForYou::open(crate::for_you::path(&scratch.0)));
         let cfg_path = scratch.0.join("config.json");
         let mut sources = serde_json::Map::new();
-        for app_id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+        sources.insert("imessage".into(), json!({ "command": ["icloud", "messages", "chats", "--limit", "20", "--quiet"], "every": "2m" }));
+        for app_id in ["apple-mail", "apple-reminders", "apple-calendar"] {
             for (k, v) in crate::setup::default_sources_for(app_id) {
                 sources.insert(k, v);
             }

@@ -203,15 +203,15 @@ pub const APPS: &[AppSpec] = &[
         id: "imessage",
         group: "chats",
         label: "iMessage & SMS (Apple Messages)",
-        cli: "icloud",
+        cli: "smscli",
         aliases: &["messages", "sms", "apple-messages"],
-        sync_service: None,
-        install: InstallKind::GhostMac,
-        auth_hint: "icloud messages chats --limit 1 --quiet",
-        auth_argv: &[],
+        sync_service: Some("smscli-sync"),
+        install: InstallKind::MessagesPkg("smscli"),
+        auth_hint: "smscli auth --iphone && systemctl --user enable --now smscli-sync",
+        auth_argv: &["smscli", "auth", "--iphone"],
         oauth_url: None,
-        event_names: &[],
-        source_names: &["imessage"],
+        event_names: &["sms"],
+        source_names: &["imessage"], // before smscli read Messages: `icloud messages`
         macos_only: true,
     },
     AppSpec {
@@ -260,6 +260,19 @@ pub const APPS: &[AppSpec] = &[
         macos_only: true,
     },
 ];
+
+impl AppSpec {
+    /// The command that signs in and then keeps the app synced, in this system's words.
+    pub fn sign_in(&self, macos: bool) -> String {
+        match (macos, self.sync_service) {
+            (true, Some(unit)) => self.auth_hint.replace(
+                &format!("systemctl --user enable --now {unit}"),
+                &format!("launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ferdousbhai.{unit}.plist"),
+            ),
+            _ => self.auth_hint.to_string(),
+        }
+    }
+}
 
 pub fn find_app(token: &str) -> Option<&'static AppSpec> {
     let norm = token.trim().to_ascii_lowercase();
@@ -314,7 +327,7 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
         "whatsapp" => BTreeMap::from([("whatsapp".into(), v(&["wacli", "watch", "--include-mine"]))]),
         "telegram" => BTreeMap::from([("telegram".into(), v(&["tgcli", "watch", "--include-mine"]))]),
         "signal" => BTreeMap::from([("signal".into(), v(&["sigcli", "watch", "--include-mine"]))]),
-        "android-sms" => BTreeMap::from([("sms".into(), v(&["smscli", "watch", "--include-mine"]))]),
+        "android-sms" | "imessage" => BTreeMap::from([("sms".into(), v(&["smscli", "watch", "--include-mine"]))]),
         "icloud" => BTreeMap::from([
             ("icloud-mail".into(), v(&["icloud", "mail", "watch"])),
             ("icloud-calendar".into(), v(&["icloud", "calendar", "watch"])),
@@ -441,13 +454,6 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
                 }),
             ),
         ]),
-        "imessage" => BTreeMap::from([(
-            "imessage".into(),
-            json!({
-                "command": ["icloud", "messages", "chats", "--limit", "20", "--quiet"],
-                "every": "2m"
-            }),
-        )]),
         "apple-mail" => BTreeMap::from([(
             "apple-mail".into(),
             json!({
@@ -528,7 +534,12 @@ pub fn build_install_plan(missing: &[&AppSpec], macos: bool) -> InstallPlan {
     let mut parts: Vec<String> = Vec::new();
     let mut needs_sudo = false;
 
-    if !messages_pkgs.is_empty() {
+    if !messages_pkgs.is_empty() && macos {
+        parts.push(format!(
+            "curl -fsSL https://github.com/ferdousbhai/messages-for-omarchy/releases/latest/download/install-macos.sh | bash -s -- {}",
+            messages_pkgs.join(" ")
+        ));
+    } else if !messages_pkgs.is_empty() {
         needs_sudo = true;
         parts.push(format!("curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- {}", messages_pkgs.join(" ")));
     }
@@ -688,8 +699,8 @@ impl AppStatus {
             "installCommand": one.command,
             "terminalInstallCommand": one.command.as_deref().map(|c| wrap_terminal_command(c, env)),
             "needsSudo": one.needs_sudo,
-            "authCommand": self.spec.auth_hint,
-            "terminalAuthCommand": wrap_terminal_command(self.spec.auth_hint, env),
+            "authCommand": self.spec.sign_in(macos),
+            "terminalAuthCommand": wrap_terminal_command(&self.spec.sign_in(macos), env),
             "oauthUrl": self.spec.oauth_url,
             "authInteractive": true,
         })
@@ -710,7 +721,8 @@ fn run_quick(argv: &[&str], env: &Env) -> Option<(i32, String, String)> {
     Some((res.code?, out, res.stderr))
 }
 
-fn probe_messages_doctor(cli: &str, env: &Env) -> (bool, Option<bool>, String) {
+/// `iphone` picks smscli's iPhone or Android accounts.
+fn probe_messages_doctor(cli: &str, iphone: Option<bool>, env: &Env) -> (bool, Option<bool>, String) {
     let Some((code, stdout, _)) = run_quick(&[cli, "doctor", "--json"], env) else {
         return (false, None, "check timed out".to_string());
     };
@@ -718,7 +730,10 @@ fn probe_messages_doctor(cli: &str, env: &Env) -> (bool, Option<bool>, String) {
         return (false, None, if code == 0 { "not linked".into() } else { "check failed".into() });
     };
     let accounts = parsed["data"]["accounts"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let linked = accounts.iter().filter(|a| a["linked"] == Value::Bool(true)).count();
+    let linked = accounts
+        .iter()
+        .filter(|a| a["linked"] == Value::Bool(true) && iphone.is_none_or(|want| a["iphone"].as_bool().unwrap_or(false) == want))
+        .count();
     let sync = parsed["data"]["sync_running"].as_bool();
     if linked == 0 {
         (false, sync, "not linked".to_string())
@@ -738,7 +753,9 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
     }
 
     let (authenticated, sync_running, detail) = match spec.id {
-        "whatsapp" | "telegram" | "signal" | "android-sms" => probe_messages_doctor(spec.cli, env),
+        "whatsapp" | "telegram" | "signal" => probe_messages_doctor(spec.cli, None, env),
+        "android-sms" => probe_messages_doctor(spec.cli, Some(false), env),
+        "imessage" => probe_messages_doctor(spec.cli, Some(true), env),
         "icloud" => match run_quick(&["icloud", "auth", "status", "--json"], env) {
             Some((_, stdout, _)) => match serde_json::from_str::<Value>(&stdout) {
                 Ok(v) if v["data"]["mode"].as_str() == Some("macos_local") => (false, None, "macOS uses native Apple adapters".to_string()),
@@ -795,11 +812,6 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
             }
             _ => (false, None, "not signed in".to_string()),
         },
-        "imessage" => match run_quick(&["icloud", "messages", "chats", "--limit", "1", "--quiet"], env) {
-            Some((0, _, _)) => (true, None, "Messages database readable".to_string()),
-            Some(_) => (false, None, "needs Full Disk Access".to_string()),
-            None => (false, None, "check timed out".to_string()),
-        },
         "apple-mail" => match run_quick(&["icloud", "mail", "list", "--unread", "--limit", "1", "--quiet"], env) {
             Some((0, _, _)) => (true, None, "Apple Mail ready".to_string()),
             Some(_) => (false, None, "needs Mail access".to_string()),
@@ -839,7 +851,6 @@ pub fn is_macos_host(env: &Env) -> bool {
 /// Probe relevant companion apps in parallel (<400 ms typical).
 /// macOS-only native Apple adapters are always shown on macOS, and are also probed on non-macOS
 /// hosts when the macOS `icloud` helper (`mode: "macos_local"`) is on `PATH` or already wired in `config.json`.
-/// WhatsApp, Telegram, Signal and SMS have no macOS packages, so macOS lists them only when already installed or configured.
 pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
     let cfg_path = config::config_path(env, home);
     let configured_events: BTreeSet<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
@@ -852,9 +863,6 @@ pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
                 spec.event_names.iter().any(|n| configured_events.contains(*n)) || spec.source_names.iter().any(|n| configured_sources.contains(*n));
             if spec.id == "icloud" && macos {
                 return configured;
-            }
-            if matches!(spec.install, InstallKind::MessagesPkg(_)) && macos {
-                return configured || which(spec.cli, env).is_some();
             }
             !spec.macos_only || macos || configured
         })
@@ -1428,7 +1436,7 @@ esac
         // 1. Selection & batched macOS install plan (zero sudo, one Ghost install, unified `icloud` CLI).
         let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &APPS.iter().collect::<Vec<_>>(), &[]).unwrap();
         assert_eq!(picked.iter().map(|a| a.id).collect::<Vec<_>>(), ["imessage", "apple-mail", "apple-reminders", "apple-calendar"]);
-        assert!(picked.iter().all(|a| a.cli == "icloud"));
+        assert!(picked[1..].iter().all(|a| a.cli == "icloud"));
         assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
         assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
         assert_eq!(find_app("sms").map(|a| a.id), Some("imessage"));
@@ -1441,9 +1449,8 @@ esac
             assert!(find_app(removed).is_none(), "removed CLI {removed} must not resolve");
             assert!(APPS.iter().all(|a| a.cli != removed), "APPS must not depend on {removed}");
         }
-        assert!(default_events_for("imessage").is_empty(), "icloud messages is snapshot-polled only");
-        let msg_src = default_sources_for("imessage");
-        assert_eq!(msg_src["imessage"]["command"], json!(["icloud", "messages", "chats", "--limit", "20", "--quiet"]));
+        assert_eq!(default_events_for("imessage"), default_events_for("android-sms"));
+        assert!(default_sources_for("imessage").is_empty());
         let mail_src = default_sources_for("apple-mail");
         assert_eq!(mail_src["apple-mail"]["command"], json!(["icloud", "mail", "list", "--unread", "--quiet"]));
         assert_eq!(mail_src["apple-mail"]["actions"]["archive"], json!(["icloud", "mail", "edit", "{id}", "--mailbox", "archive"]));
@@ -1460,7 +1467,17 @@ esac
 
         let plan = build_install_plan(&picked, true);
         assert!(!plan.needs_sudo);
-        assert_eq!(plan.command.as_deref(), Some("curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash"));
+        assert_eq!(
+            plan.command.as_deref(),
+            Some(
+                "curl -fsSL https://github.com/ferdousbhai/messages-for-omarchy/releases/latest/download/install-macos.sh | bash -s -- smscli && curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash"
+            )
+        );
+        assert_eq!(
+            find_app("wacli").unwrap().sign_in(true),
+            "wacli auth && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ferdousbhai.wacli-sync.plist"
+        );
+        assert_eq!(find_app("wacli").unwrap().sign_in(false), "wacli auth && systemctl --user enable --now wacli-sync");
         let mac_mail: Vec<&AppSpec> = ["hey", "cloudmail", "github"].iter().map(|id| find_app(id).unwrap()).collect();
         let mac_plan = build_install_plan(&mac_mail, true);
         assert!(!mac_plan.needs_sudo);
@@ -1480,43 +1497,45 @@ esac
             "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  *) printf '[]\\n' ;;\nesac",
         );
 
+        let accounts = |list: &str| format!("printf '{{\"ok\":true,\"data\":{{\"sync_running\":true,\"accounts\":[{list}]}}}}\\n'");
+        write_stub("smscli", &accounts(r#"{"linked":true,"iphone":true}"#));
+
         let env = Env::from([
             ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
             ("XDG_CONFIG_HOME".into(), dir.join("cfg").to_string_lossy().into_owned()),
             ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
         ]);
         let statuses = probe_apps(&env, &dir);
+        assert!(statuses.iter().any(|s| s.spec.id == "android-sms" && !s.authenticated), "an iPhone is no Android phone");
         assert!(statuses.iter().all(|s| s.spec.id != "icloud"), "macOS icloud must not surface Linux icloud adapter: {statuses:?}");
         for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
             let st = statuses.iter().find(|s| s.spec.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(st.installed && st.authenticated, "expected {id} ready, got {st:?}");
         }
-        // Chats without a macOS package stay hidden, and numbers and `all` follow the list as shown.
+        // The chats are offered as on Linux, and numbers and `all` follow the list as shown.
         let mut stubs_only = env.clone();
         stubs_only.insert("PATH".into(), bin.to_string_lossy().into_owned());
         let statuses = probe_apps(&stubs_only, &dir);
         for id in ["whatsapp", "telegram", "signal", "android-sms"] {
-            assert!(statuses.iter().all(|s| s.spec.id != id), "macOS must not offer {id}");
+            assert!(statuses.iter().any(|s| s.spec.id == id), "macOS must offer {id}");
         }
         let offered: Vec<&AppSpec> = statuses.iter().map(|s| s.spec).collect();
         for (i, spec) in offered.iter().enumerate() {
             assert_eq!(parse_app_selection(&(i + 1).to_string(), &offered, &[]).unwrap()[0].id, spec.id);
         }
         assert_eq!(parse_app_selection("all", &offered, &[]).unwrap().len(), offered.len());
-        assert!(parse_app_selection("whatsapp", &offered, &[]).unwrap_err().contains("isn't available on this computer"));
-        // A copy the owner built still shows up.
-        write_stub("wacli", "printf '{}\\n'");
-        assert!(probe_apps(&stubs_only, &dir).iter().any(|s| s.spec.id == "whatsapp"));
-        std::fs::remove_file(bin.join("wacli")).unwrap();
+        assert!(parse_app_selection("icloud", &offered, &[]).unwrap_err().contains("isn't available on this computer"));
         assert_eq!(find_app("icloud").map(|a| a.auth_hint), Some("icloud auth sign-in"));
         assert_eq!(find_app("icloud").map(|a| a.auth_argv), Some(&["icloud", "auth", "sign-in"][..]));
 
         // Denied FDA/TCC exits status 1 with JSON error on stderr and empty stdout.
         write_stub(
             "icloud",
-            "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  messages|reminders) printf '{\"ok\":false,\"error\":{\"code\":\"tcc_denied\",\"message\":\"permission denied\"}}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
+            "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  reminders) printf '{\"ok\":false,\"error\":{\"code\":\"tcc_denied\",\"message\":\"permission denied\"}}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
         );
+        write_stub("smscli", &accounts(r#"{"linked":true,"iphone":false}"#));
         let denied = probe_apps(&env, &dir);
+        assert!(denied.iter().any(|s| s.spec.id == "android-sms" && s.authenticated));
         let msg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
         assert!(msg_st.installed && !msg_st.authenticated);
         let rem_st = denied.iter().find(|s| s.spec.id == "apple-reminders").unwrap();

@@ -41,14 +41,8 @@ pub enum InstallKind {
     OmarchyPkg(&'static str),
     /// Google Workspace CLI installer + telemetry off + skill install (no sudo).
     Gwscli,
-    /// macOS Homebrew cask (`brew install --cask <cask>`, no sudo).
-    HomebrewCask(&'static str),
-}
-
-impl InstallKind {
-    pub fn needs_sudo(self) -> bool {
-        !matches!(self, Self::Gwscli | Self::HomebrewCask(_))
-    }
+    /// `ghost/install.sh | bash`: Ghost.app and its `icloud` helper on macOS (no sudo).
+    GhostMac,
 }
 
 /// One optional companion app integration supported by `for-you setup`.
@@ -197,7 +191,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "icloud",
         aliases: &["messages", "sms", "apple-messages"],
         sync_service: None,
-        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        install: InstallKind::GhostMac,
         auth_hint: "icloud messages chats --limit 1 --quiet",
         auth_argv: &[],
         oauth_url: None,
@@ -212,7 +206,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "icloud",
         aliases: &["mail-app", "applemail"],
         sync_service: None,
-        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        install: InstallKind::GhostMac,
         auth_hint: "icloud mail list --unread --limit 1 --quiet",
         auth_argv: &[],
         oauth_url: None,
@@ -227,7 +221,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "icloud",
         aliases: &["apple-tasks", "reminders-app"],
         sync_service: None,
-        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        install: InstallKind::GhostMac,
         auth_hint: "icloud reminders list --quiet",
         auth_argv: &[],
         oauth_url: None,
@@ -242,7 +236,7 @@ pub const APPS: &[AppSpec] = &[
         cli: "icloud",
         aliases: &["cal-app", "applecal", "ical"],
         sync_service: None,
-        install: InstallKind::HomebrewCask("ferdousbhai/tap/ghost"),
+        install: InstallKind::GhostMac,
         auth_hint: "icloud calendar list --range today --quiet",
         auth_argv: &[],
         oauth_url: None,
@@ -258,29 +252,32 @@ pub fn find_app(token: &str) -> Option<&'static AppSpec> {
 }
 
 /// Resolve a comma- or space-separated list of app names/numbers/aliases (plus `all`/`ready`/`none`).
-pub fn parse_app_selection(raw: &str, ready_ids: &[String]) -> Result<Vec<&'static AppSpec>, String> {
+/// Numbers and `all` refer to `offered`, the apps listed for this computer in the order shown.
+pub fn parse_app_selection(raw: &str, offered: &[&'static AppSpec], ready_ids: &[String]) -> Result<Vec<&'static AppSpec>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("skip") {
         return Ok(Vec::new());
     }
     if trimmed.eq_ignore_ascii_case("all") {
-        return Ok(APPS.iter().collect());
+        return Ok(offered.to_vec());
     }
     if trimmed.eq_ignore_ascii_case("ready") {
-        return Ok(APPS.iter().filter(|a| ready_ids.iter().any(|r| r == a.id)).collect());
+        return Ok(offered.iter().copied().filter(|a| ready_ids.iter().any(|r| r == a.id)).collect());
     }
+    let available = || offered.iter().map(|a| a.id).collect::<Vec<_>>().join(", ");
     let mut picked = Vec::new();
     let mut seen = BTreeSet::new();
     for part in trimmed.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()) {
         let spec = if let Ok(num) = part.parse::<usize>() {
             num.checked_sub(1)
-                .and_then(|idx| APPS.get(idx))
-                .ok_or_else(|| format!("Unknown app number \"{part}\": pick numbers from 1 to {} or app names.", APPS.len()))?
+                .and_then(|idx| offered.get(idx).copied())
+                .ok_or_else(|| format!("Unknown app number \"{part}\": pick numbers from 1 to {} or app names.", offered.len()))?
         } else {
-            find_app(part).ok_or_else(|| {
-                let valid: Vec<&str> = APPS.iter().map(|a| a.id).collect();
-                format!("Unknown app \"{part}\". Available apps: {}.", valid.join(", "))
-            })?
+            let spec = find_app(part).ok_or_else(|| format!("Unknown app \"{part}\". Available apps: {}.", available()))?;
+            if !offered.iter().any(|a| a.id == spec.id) {
+                return Err(format!("\"{part}\" isn't available on this computer. Available apps: {}.", available()));
+            }
+            spec
         };
         if seen.insert(spec.id) {
             picked.push(spec);
@@ -472,10 +469,12 @@ pub struct InstallPlan {
     pub needs_sudo: bool,
 }
 
-pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
+pub fn build_install_plan(missing: &[&AppSpec], macos: bool) -> InstallPlan {
     let mut messages_pkgs: Vec<&str> = Vec::new();
     let mut omarchy_pkgs: Vec<&str> = Vec::new();
     let mut brew_casks: Vec<&str> = Vec::new();
+    let mut brew_formulae: Vec<&str> = Vec::new();
+    let mut want_ghost = false;
     let mut want_icloud = false;
     let mut want_cloudmail = false;
     let mut want_gwscli = false;
@@ -484,6 +483,9 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
     for spec in missing {
         apps.push(spec.id.to_string());
         match spec.install {
+            InstallKind::Cloudmail if macos => brew_casks.push("ferdousbhai/tap/cloudmail"),
+            InstallKind::OmarchyPkg("hey-cli") if macos => brew_casks.push("basecamp/tap/hey"),
+            InstallKind::OmarchyPkg("github-cli") if macos => brew_formulae.push("gh"),
             InstallKind::MessagesPkg(pkg) => {
                 if !messages_pkgs.contains(&pkg) {
                     messages_pkgs.push(pkg);
@@ -497,11 +499,7 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
                 }
             }
             InstallKind::Gwscli => want_gwscli = true,
-            InstallKind::HomebrewCask(cask) => {
-                if !brew_casks.contains(&cask) {
-                    brew_casks.push(cask);
-                }
-            }
+            InstallKind::GhostMac => want_ghost = true,
         }
     }
 
@@ -532,6 +530,12 @@ pub fn build_install_plan(missing: &[&AppSpec]) -> InstallPlan {
             r#"tmp=$(mktemp -d) && curl -fsSL -o "$tmp/install.sh" https://dl.google.com/workspace-cli/install.sh && bash "$tmp/install.sh" && rm -rf "$tmp" && gwscli logging off && gwscli skills install --dir ~/.agents/skills"#
                 .to_string(),
         );
+    }
+    if want_ghost {
+        parts.push("curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash".to_string());
+    }
+    if !brew_formulae.is_empty() {
+        parts.push(format!("brew install {}", brew_formulae.join(" ")));
     }
     if !brew_casks.is_empty() {
         parts.push(format!("brew install --cask {}", brew_casks.join(" ")));
@@ -646,8 +650,8 @@ pub fn probe_integrations(env: &Env, home: &Path) -> Value {
 }
 
 impl AppStatus {
-    pub fn to_json(&self, env: &Env) -> Value {
-        let one = build_install_plan(&[self.spec]);
+    pub fn to_json(&self, env: &Env, macos: bool) -> Value {
+        let one = build_install_plan(&[self.spec], macos);
         json!({
             "id": self.spec.id,
             "group": self.spec.group,
@@ -661,7 +665,7 @@ impl AppStatus {
             "detail": self.detail,
             "installCommand": one.command,
             "terminalInstallCommand": one.command.as_deref().map(|c| wrap_terminal_command(c, env)),
-            "needsSudo": self.spec.install.needs_sudo(),
+            "needsSudo": one.needs_sudo,
             "authCommand": self.spec.auth_hint,
             "terminalAuthCommand": wrap_terminal_command(self.spec.auth_hint, env),
             "oauthUrl": self.spec.oauth_url,
@@ -806,23 +810,31 @@ fn has_macos_icloud_cli(env: &Env) -> bool {
         .is_some_and(|v| v["data"]["mode"].as_str() == Some("macos_local"))
 }
 
+pub fn is_macos_host(env: &Env) -> bool {
+    cfg!(target_os = "macos") || has_macos_icloud_cli(env)
+}
+
 /// Probe relevant companion apps in parallel (<400 ms typical).
 /// macOS-only native Apple adapters are always shown on macOS, and are also probed on non-macOS
 /// hosts when the macOS `icloud` helper (`mode: "macos_local"`) is on `PATH` or already wired in `config.json`.
+/// WhatsApp, Telegram and Signal have no macOS packages, so macOS lists them only when already installed or configured.
 pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
     let cfg_path = config::config_path(env, home);
     let configured_events: BTreeSet<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
     let configured_sources: BTreeSet<String> = config::read_sources(&cfg_path).unwrap_or_default().into_keys().collect();
-    let macos_icloud = cfg!(target_os = "macos") || has_macos_icloud_cli(env);
+    let macos = is_macos_host(env);
     let active_specs: Vec<&'static AppSpec> = APPS
         .iter()
         .filter(|spec| {
             let configured =
                 spec.event_names.iter().any(|n| configured_events.contains(*n)) || spec.source_names.iter().any(|n| configured_sources.contains(*n));
-            if spec.id == "icloud" && macos_icloud {
+            if spec.id == "icloud" && macos {
                 return configured;
             }
-            !spec.macos_only || macos_icloud || configured
+            if matches!(spec.install, InstallKind::MessagesPkg(_)) && macos {
+                return configured || which(spec.cli, env).is_some();
+            }
+            !spec.macos_only || macos || configured
         })
         .collect();
     std::thread::scope(|scope| {
@@ -1189,11 +1201,11 @@ mod tests {
         let gh = find_app("github").unwrap();
         let gmail = find_app("gmail").unwrap();
 
-        let only_wa = build_install_plan(&[wa]);
+        let only_wa = build_install_plan(&[wa], false);
         assert_eq!(only_wa.command.as_deref(), Some("curl -fsSL https://ferdousbhai.com/messages/install.sh | sudo bash -s -- wacli"));
         assert!(only_wa.needs_sudo);
 
-        let mixed = build_install_plan(&[wa, tg, icloud, hey, gh]);
+        let mixed = build_install_plan(&[wa, tg, icloud, hey, gh], false);
         assert_eq!(
             mixed.command.as_deref(),
             Some(
@@ -1205,28 +1217,29 @@ mod tests {
         assert!(!mixed.command.as_deref().unwrap().contains("sigcli"));
         assert!(!mixed.command.as_deref().unwrap().contains("cloudmail"));
 
-        let only_gmail = build_install_plan(&[gmail]);
+        let only_gmail = build_install_plan(&[gmail], false);
         assert!(!only_gmail.needs_sudo);
         assert!(only_gmail.command.as_deref().unwrap().contains("dl.google.com/workspace-cli/install.sh"));
 
-        let empty = build_install_plan(&[]);
+        let empty = build_install_plan(&[], false);
         assert_eq!(empty.command, None);
         assert!(!empty.needs_sudo);
     }
 
     #[test]
     fn parse_app_selection_accepts_names_aliases_numbers_and_keywords() {
+        let offered: Vec<&AppSpec> = APPS.iter().collect();
         let ready = vec!["whatsapp".to_string(), "github".to_string()];
-        assert_eq!(parse_app_selection("1, 8, wacli", &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
-        assert_eq!(parse_app_selection("ready", &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
-        assert_eq!(parse_app_selection("none", &ready).unwrap().len(), 0);
-        assert_eq!(parse_app_selection("all", &ready).unwrap().len(), APPS.len());
+        assert_eq!(parse_app_selection("1, 8, wacli", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
+        assert_eq!(parse_app_selection("ready", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
+        assert_eq!(parse_app_selection("none", &offered, &ready).unwrap().len(), 0);
+        assert_eq!(parse_app_selection("all", &offered, &ready).unwrap().len(), APPS.len());
         assert_eq!(
-            parse_app_selection("gwscli,cmail,gh", &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(),
+            parse_app_selection("gwscli,cmail,gh", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(),
             ["gmail", "cloudmail", "github"]
         );
-        assert!(parse_app_selection("99", &ready).is_err());
-        assert!(parse_app_selection("slack", &ready).is_err());
+        assert!(parse_app_selection("99", &offered, &ready).is_err());
+        assert!(parse_app_selection("slack", &offered, &ready).is_err());
     }
 
     #[test]
@@ -1386,8 +1399,8 @@ esac
 
     #[test]
     fn macos_adapters_probe_install_plan_config_and_launchd_plist() {
-        // 1. Selection & batched Homebrew install plan (zero sudo, single deduplicated Ghost cask, unified `icloud` CLI).
-        let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &[]).unwrap();
+        // 1. Selection & batched macOS install plan (zero sudo, one Ghost install, unified `icloud` CLI).
+        let picked = parse_app_selection("imessage, apple-mail, apple-reminders, apple-calendar", &APPS.iter().collect::<Vec<_>>(), &[]).unwrap();
         assert_eq!(picked.iter().map(|a| a.id).collect::<Vec<_>>(), ["imessage", "apple-mail", "apple-reminders", "apple-calendar"]);
         assert!(picked.iter().all(|a| a.cli == "icloud"));
         assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
@@ -1418,9 +1431,13 @@ esac
         let cal_src = default_sources_for("apple-calendar");
         assert_eq!(cal_src["apple-calendar"]["command"], json!(["icloud", "calendar", "list", "--range", "today", "--quiet"]));
 
-        let plan = build_install_plan(&picked);
+        let plan = build_install_plan(&picked, true);
         assert!(!plan.needs_sudo);
-        assert_eq!(plan.command.as_deref(), Some("brew install --cask ferdousbhai/tap/ghost"));
+        assert_eq!(plan.command.as_deref(), Some("curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash"));
+        let mac_mail: Vec<&AppSpec> = ["hey", "cloudmail", "github"].iter().map(|id| find_app(id).unwrap()).collect();
+        let mac_plan = build_install_plan(&mac_mail, true);
+        assert!(!mac_plan.needs_sudo);
+        assert_eq!(mac_plan.command.as_deref(), Some("brew install gh && brew install --cask basecamp/tap/hey ferdousbhai/tap/cloudmail"));
 
         // 2. Probing a single unified `icloud` stub (`mode: "macos_local"`) on a scratch PATH reports ready vs TCC-denied accurately.
         let dir = std::env::temp_dir().join(format!("for-you-macos-probe-{}", crate::random::uuid()));
@@ -1447,6 +1464,23 @@ esac
             let st = statuses.iter().find(|s| s.spec.id == id).unwrap_or_else(|| panic!("missing {id}"));
             assert!(st.installed && st.authenticated, "expected {id} ready, got {st:?}");
         }
+        // Chats without a macOS package stay hidden, and numbers and `all` follow the list as shown.
+        let mut stubs_only = env.clone();
+        stubs_only.insert("PATH".into(), bin.to_string_lossy().into_owned());
+        let statuses = probe_apps(&stubs_only, &dir);
+        for id in ["whatsapp", "telegram", "signal"] {
+            assert!(statuses.iter().all(|s| s.spec.id != id), "macOS must not offer {id}");
+        }
+        let offered: Vec<&AppSpec> = statuses.iter().map(|s| s.spec).collect();
+        for (i, spec) in offered.iter().enumerate() {
+            assert_eq!(parse_app_selection(&(i + 1).to_string(), &offered, &[]).unwrap()[0].id, spec.id);
+        }
+        assert_eq!(parse_app_selection("all", &offered, &[]).unwrap().len(), offered.len());
+        assert!(parse_app_selection("whatsapp", &offered, &[]).unwrap_err().contains("isn't available on this computer"));
+        // A copy the owner built still shows up.
+        write_stub("wacli", "printf '{}\\n'");
+        assert!(probe_apps(&stubs_only, &dir).iter().any(|s| s.spec.id == "whatsapp"));
+        std::fs::remove_file(bin.join("wacli")).unwrap();
         assert_eq!(find_app("icloud").map(|a| a.auth_hint), Some("icloud auth sign-in"));
         assert_eq!(find_app("icloud").map(|a| a.auth_argv), Some(&["icloud", "auth", "sign-in"][..]));
 

@@ -8,11 +8,11 @@ use crate::config;
 use crate::decision_client::GOOGLE_MODEL_SPEC;
 use crate::env::{Env, which};
 use crate::setup::{
-    self, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, GOOGLE_AI_STUDIO_KEY_URL,
+    self, APPS, AppSpec, AppStatus, DECISION_MODEL_ALIAS, DECISION_MODEL_REPO, DECISION_MODEL_SIZE, DecisionProbe, GOOGLE_AI_STUDIO_KEY_URL,
     GWSCLI_OAUTH_URL, InstallPlan, OMARCHY_MODELS_USE_CMD, build_install_plan, default_events_for, default_sources_for, ensure_for_youd_running,
-    find_latest_google_oauth_client, missing_omarchy_local_ai_error, open_url_in_browser, parse_app_selection, probe_apps, probe_decision,
-    probe_integrations, probe_local_files, probe_omarchy_decision, remove_local_decision, save_gemini_api_key, setup_omarchy_decision,
-    update_decision_model, wrap_terminal_command,
+    find_latest_google_oauth_client, is_macos_host, missing_omarchy_local_ai_error, open_url_in_browser, parse_app_selection, probe_apps,
+    probe_decision, probe_integrations, probe_local_files, probe_omarchy_decision, remove_local_decision, save_gemini_api_key,
+    setup_omarchy_decision, update_decision_model, wrap_terminal_command,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -244,6 +244,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
     let loaded_agent = config::load_config(&config::Overrides::default(), ctx.runtime.env, ctx.runtime.home).ok().and_then(|c| c.agent_command);
     let loaded_auto_review = config::read_for_you_config(&cfg_path).ok().and_then(|fy| fy.auto_review_command);
 
+    let macos = is_macos_host(ctx.runtime.env);
     json!({
         "daemon": {
             "reachable": daemon_reachable,
@@ -264,7 +265,7 @@ fn build_status_report(ctx: &mut Context, decision: &DecisionProbe, apps: &[AppS
             "probe": decision.to_json(),
             "options": decision_options,
         },
-        "apps": apps.iter().map(|a| a.to_json(ctx.runtime.env)).collect::<Vec<_>>(),
+        "apps": apps.iter().map(|a| a.to_json(ctx.runtime.env, macos)).collect::<Vec<_>>(),
         "localFiles": local_files,
         "integrations": integrations,
         "forYou": {
@@ -375,7 +376,7 @@ fn handle_remove_decision(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn handle_disconnect(ctx: &mut Context, raw: &str) -> Result<i32, CliError> {
-    let selected = parse_app_selection(raw, &[]).map_err(CliError::usage)?;
+    let selected = parse_app_selection(raw, &APPS.iter().collect::<Vec<_>>(), &[]).map_err(CliError::usage)?;
     if selected.is_empty() {
         return Err(CliError::usage("Specify one or more apps to disconnect (e.g. `for-you setup --disconnect whatsapp,hey`)."));
     }
@@ -508,7 +509,7 @@ fn build_plan_response(
     env: &Env,
 ) -> (Value, InstallPlan) {
     let missing: Vec<&AppSpec> = selected.iter().copied().filter(|spec| !apps.iter().any(|a| a.spec.id == spec.id && a.installed)).collect();
-    let install_plan = build_install_plan(&missing);
+    let install_plan = build_install_plan(&missing, is_macos_host(env));
     let (events, sources) = collect_config_entries(selected);
     let needs_auth: Vec<Value> = selected
         .iter()
@@ -787,6 +788,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     // Fast read-only probe first.
     let decision_probe = probe_decision(ctx.runtime.env, ctx.runtime.home);
     let mut apps = probe_apps(ctx.runtime.env, ctx.runtime.home);
+    let offered: Vec<&'static AppSpec> = apps.iter().map(|a| a.spec).collect();
     let ready_ids: Vec<String> = apps.iter().filter(|a| a.authenticated).map(|a| a.spec.id.to_string()).collect();
 
     // Read-only status mode (or non-interactive invocation with no action flags).
@@ -805,8 +807,8 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     // Dry-run / plan mode: zero mutations, returns exact one-command install & config plan.
     if flag_plan {
         let selected = match apps_arg.as_deref() {
-            Some(raw) => parse_app_selection(raw, &ready_ids).map_err(CliError::usage)?,
-            None => parse_app_selection("ready", &ready_ids).map_err(CliError::usage)?,
+            Some(raw) => parse_app_selection(raw, &offered, &ready_ids).map_err(CliError::usage)?,
+            None => parse_app_selection("ready", &offered, &ready_ids).map_err(CliError::usage)?,
         };
         let decision_choice = explicit_decision.or(Some(if decision_probe.local_reachable {
             DecisionChoice::None
@@ -979,7 +981,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let mut final_reminders = reminders_override.unwrap_or(current_reminders);
 
     let selected_apps: Vec<&'static AppSpec> = if let Some(raw) = apps_arg.as_deref() {
-        parse_app_selection(raw, &ready_ids).map_err(CliError::usage)?
+        parse_app_selection(raw, &offered, &ready_ids).map_err(CliError::usage)?
     } else if interactive {
         ctx.out("\nStep 2/3 · Optional apps\n");
         let rows: Vec<Vec<String>> = apps
@@ -1005,9 +1007,9 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         ctx.out(&format!("Pick apps (numbers/names like 1,4,5, \"all\", \"none\", or {default_hint}): "));
         let typed = typed_line(&mut ctx.runtime.stdin.reader);
         let picked = if typed.is_empty() {
-            if ready_ids.is_empty() { Vec::new() } else { parse_app_selection("ready", &ready_ids).map_err(CliError::usage)? }
+            if ready_ids.is_empty() { Vec::new() } else { parse_app_selection("ready", &offered, &ready_ids).map_err(CliError::usage)? }
         } else {
-            parse_app_selection(&typed, &ready_ids).map_err(CliError::usage)?
+            parse_app_selection(&typed, &offered, &ready_ids).map_err(CliError::usage)?
         };
         if reminders_override.is_none() {
             let rem_prompt = if final_reminders { "[Y/n]" } else { "[y/N]" };
@@ -1019,7 +1021,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         picked
     } else if !ready_ids.is_empty() {
-        parse_app_selection("ready", &ready_ids).map_err(CliError::usage)?
+        parse_app_selection("ready", &offered, &ready_ids).map_err(CliError::usage)?
     } else {
         Vec::new()
     };
@@ -1031,7 +1033,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
 
     let missing_apps: Vec<&AppSpec> =
         selected_apps.iter().copied().filter(|spec| !apps.iter().any(|a| a.spec.id == spec.id && a.installed)).collect();
-    let install_plan = build_install_plan(&missing_apps);
+    let install_plan = build_install_plan(&missing_apps, is_macos_host(ctx.runtime.env));
     let mut installed_now = false;
     let mut pending_install_command: Option<String> = None;
 

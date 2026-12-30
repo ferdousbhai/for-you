@@ -698,13 +698,15 @@ mod tests {
         let msg = loc_err["error"]["message"].as_str().unwrap_or("");
         assert!(msg.contains("omarchy-local-ai") && msg.contains("--decision google"), "{msg}");
 
-        // 2. Plan mode selects google/gemini-decision-2 + batched selective install for gmail & whatsapp.
-        let (code_p, plan, err_p) = run_cli(&["setup", "--decision", "google", "--apps", "gmail,whatsapp", "--no-reminders", "--plan", "--json"]);
+        // 2. Plan mode selects google/gemini-decision-2 + batched selective install for gmail & one more app.
+        let (app, pkg) = if cfg!(target_os = "macos") { ("cloudmail", "tap/cloudmail") } else { ("whatsapp", "wacli") };
+        let apps = format!("gmail,{app}");
+        let (code_p, plan, err_p) = run_cli(&["setup", "--decision", "google", "--apps", &apps, "--no-reminders", "--plan", "--json"]);
         assert_eq!(code_p, EXIT_SUCCESS, "stderr: {err_p}");
         assert_eq!(plan["decisionModel"], "google/gemini-decision-2");
         assert_eq!(plan["remindersEnabled"], Value::Bool(false));
         let cmd = plan["oneCommandInstall"].as_str().unwrap();
-        assert!(cmd.contains("wacli") && cmd.contains("workspace-cli") && !cmd.contains("tgcli"));
+        assert!(cmd.contains(pkg) && cmd.contains("workspace-cli") && !cmd.contains("tgcli"));
 
         // 3. Non-interactive `--no-reminders --apps none --decision none --yes --json` persists reminders=false cleanly.
         let (code_y, res, err_y) = run_cli(&["setup", "--decision", "none", "--apps", "none", "--no-reminders", "--yes", "--json"]);

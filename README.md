@@ -159,4 +159,4 @@ All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.
 - [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, Signal, and SMS in one GTK4 app with a Screener, local plaintext folders, and CLIs.
 - [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.
 - [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
-- [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.
+- [Omacloud](https://omacloud.computer/) ([GitHub](https://github.com/ferdousbhai/omacloud)): encrypted iCloud alternative, backup, sync, and machine migration for Omarchy files, dotfiles, settings, and keys.

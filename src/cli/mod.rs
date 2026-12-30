@@ -272,28 +272,16 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "setup",
-            "setup [--status|--plan] [--decision local|google|none|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--update-decision] [--remove-decision] [--yes] [--json] [-q]",
+            "setup [--status|--plan] [--decision local|google|none|update|remove] [--apps <list>] [--reminders|--no-reminders] [--disconnect <list>] [--import-ghost] [--yes] [--json] [-q]",
             "Configure decision model, optional apps, and local reminders.",
             "for-you setup --apps whatsapp,icloud,github --decision local --yes",
-            &[
-                "status",
-                "plan",
-                "yes",
-                "force",
-                "no-install",
-                "no-auth",
-                "reminders",
-                "no-reminders",
-                "remove-decision",
-                "import-ghost",
-                "update-decision",
-            ],
+            &["status", "plan", "yes", "force", "no-install", "no-auth", "reminders", "no-reminders", "import-ghost"],
             &["decision", "apps", "disconnect", "gemini-key-file"],
             setup::setup_command,
         ),
         command(
             "skill",
-            "skill [install] [--json] [-q]",
+            "skill install [--json] [-q]",
             "Install the agent skill to ~/.agents/skills/for-you/SKILL.md.",
             "for-you skill install",
             none,
@@ -393,8 +381,9 @@ fn wake_command(ctx: &mut Context) -> Result<i32, CliError> {
 }
 
 fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
-    match ctx.parsed.positionals.first().map(String::as_str) {
-        None | Some("install") => {
+    let args: Vec<&str> = ctx.parsed.positionals.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["install"] => {
             let dest = ctx.runtime.home.join(".agents").join("skills").join("for-you").join("SKILL.md");
             if let Some(parent) = dest.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| CliError::failure(format!("Cannot create {}: {e}", parent.display())))?;
@@ -445,7 +434,9 @@ fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
             });
             Ok(EXIT_SUCCESS)
         }
-        Some(other) => Err(CliError::usage(format!("for-you skill does not know \"{other}\". Try: for-you skill install"))),
+        [] => Err(CliError::usage("Missing subcommand for `for-you skill`. Try: for-you skill install")),
+        [other] => Err(CliError::usage(format!("for-you skill does not know \"{other}\". Try: for-you skill install"))),
+        _ => Err(CliError::usage("for-you skill install takes no extra arguments. Try: for-you skill install")),
     }
 }
 
@@ -1085,6 +1076,109 @@ mod tests {
 
         listening.close();
         host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_setup_and_skill_aliases_return_usage_errors_with_hints() {
+        let dir = std::env::temp_dir().join(format!("for-you-surface-cli-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("empty-bin")).unwrap();
+        let env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), dir.join("empty-bin").to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("FOR_YOU_PORT".into(), "1".into()),
+        ]);
+
+        let run_cli = |args: &[&str]| -> (i32, String, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env: &env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+        };
+
+        // Cut duplicate/folded setup flags return usage errors with explicit Try: hints.
+        let (c_rm, _, e_rm) = run_cli(&["setup", "--remove-decision"]);
+        assert_eq!(c_rm, EXIT_USAGE);
+        assert!(e_rm.contains("Try: for-you setup --decision remove"), "{e_rm}");
+
+        let (c_up, _, e_up) = run_cli(&["setup", "--update-decision"]);
+        assert_eq!(c_up, EXIT_USAGE);
+        assert!(e_up.contains("Try: for-you setup --decision update"), "{e_up}");
+
+        // Cut undocumented --decision CLI aliases return usage errors.
+        for alias in [
+            "1",
+            "2",
+            "3",
+            "ghost-decision",
+            "ghost-decision-0.8b",
+            "cloud",
+            "gemini",
+            "gemini-2",
+            "gemini-decision-2",
+            "gemini-1",
+            "gemini-decision-1",
+            "skip",
+            "keep",
+            "off",
+            "uninstall",
+        ] {
+            let (code, _, err) = run_cli(&["setup", "--decision", alias, "--plan"]);
+            assert_eq!(code, EXIT_USAGE, "alias {alias} should be rejected");
+            assert!(err.contains("Unknown --decision") && err.contains("Try:"), "alias {alias}: {err}");
+        }
+
+        // Canonical --decision values work in --plan --json, including update, remove, and google/gemini-decision-*.
+        for (val, expected_action) in [
+            ("local", "local_unavailable_use_cloud"),
+            ("google", "configure_google_api_key"),
+            ("google/gemini-decision-2", "configure_google_api_key"),
+            ("google/gemini-decision-1", "configure_google_api_key"),
+            ("none", "skip"),
+            ("update", "local_unavailable_use_cloud"),
+            ("remove", "remove_local"),
+        ] {
+            let (code, out, err) = run_cli(&["setup", "--decision", val, "--apps", "none", "--plan", "--json"]);
+            assert_eq!(code, EXIT_SUCCESS, "decision={val} stderr={err}");
+            let parsed: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["decisionAction"], expected_action, "decision={val} out={out}");
+        }
+
+        // Live --decision remove and --decision update hit their handlers.
+        let (c_rm_ok, out_rm_ok, err_rm_ok) = run_cli(&["setup", "--decision", "remove", "--json"]);
+        assert_eq!(c_rm_ok, EXIT_SUCCESS, "stderr: {err_rm_ok}");
+        assert_eq!(serde_json::from_str::<Value>(&out_rm_ok).unwrap()["ok"], Value::Bool(true));
+
+        let (c_up_fail, out_up_fail, _) = run_cli(&["setup", "--decision", "update", "--json"]);
+        assert_eq!(c_up_fail, EXIT_FAILURE);
+        assert!(out_up_fail.contains("omarchy-local-ai"), "{out_up_fail}");
+
+        // Bare `for-you skill` and extra args return usage errors with Try: for-you skill install.
+        let (c_bare, _, e_bare) = run_cli(&["skill"]);
+        assert_eq!(c_bare, EXIT_USAGE);
+        assert!(e_bare.contains("Try: for-you skill install"), "{e_bare}");
+
+        let (c_extra, _, e_extra) = run_cli(&["skill", "install", "extra"]);
+        assert_eq!(c_extra, EXIT_USAGE);
+        assert!(e_extra.contains("Try: for-you skill install"), "{e_extra}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

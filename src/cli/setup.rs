@@ -34,22 +34,34 @@ enum DecisionChoice {
     Local,
     Google(String),
     None,
+    Update,
     Remove,
 }
 
 impl DecisionChoice {
-    fn parse(raw: &str) -> Result<Self, CliError> {
+    fn parse_flag(raw: &str) -> Result<Self, CliError> {
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
-            "local" | "1" | "ghost-decision" | "ghost-decision-0.8b" => Ok(Self::Local),
-            "google" | "cloud" | "gemini" | "gemini-2" | "gemini-decision-2" | "google/gemini-decision-2" | "2" => {
-                Ok(Self::Google(GOOGLE_MODEL_SPEC.to_string()))
-            }
-            "gemini-1" | "gemini-decision-1" | "google/gemini-decision-1" => Ok(Self::Google("google/gemini-decision-1".to_string())),
-            "none" | "skip" | "keep" | "3" => Ok(Self::None),
-            "remove" | "off" | "uninstall" => Ok(Self::Remove),
+            "local" => Ok(Self::Local),
+            "google" => Ok(Self::Google(GOOGLE_MODEL_SPEC.to_string())),
+            "none" => Ok(Self::None),
+            "update" => Ok(Self::Update),
+            "remove" => Ok(Self::Remove),
             other if crate::decision_client::parse_google_decision_model(other).is_some() => Ok(Self::Google(other.to_string())),
-            other => Err(CliError::usage(format!("Unknown --decision \"{other}\": use local, google, none, or remove."))),
+            other => Err(CliError::usage(format!(
+                "Unknown --decision \"{other}\". Allowed: local, google, google/gemini-decision-*, none, update, remove. Try: for-you help setup"
+            ))),
+        }
+    }
+
+    fn parse_menu(raw: &str) -> Result<Self, CliError> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "1" | "local" => Ok(Self::Local),
+            "2" | "google" => Ok(Self::Google(GOOGLE_MODEL_SPEC.to_string())),
+            "3" | "none" => Ok(Self::None),
+            other if crate::decision_client::parse_google_decision_model(other).is_some() => Ok(Self::Google(other.to_string())),
+            other => Err(CliError::usage(format!("Unknown choice \"{other}\": enter 1, 2, or 3."))),
         }
     }
 }
@@ -555,6 +567,19 @@ fn build_plan_response(
             None,
             None,
         ),
+        Some(DecisionChoice::Update) => {
+            if decision_probe.omarchy_local_ai_installed {
+                (
+                    "update_local",
+                    DECISION_MODEL_ALIAS.to_string(),
+                    "0 B".to_string(),
+                    Some(format!("omarchy-local-ai update {}", decision_probe.omarchy_recipe.as_deref().unwrap_or(DECISION_MODEL_ALIAS))),
+                    None,
+                )
+            } else {
+                ("local_unavailable_use_cloud", DECISION_MODEL_ALIAS.to_string(), "0 B".to_string(), None, Some(missing_omarchy_local_ai_error()))
+            }
+        }
         Some(DecisionChoice::Remove) => ("remove_local", DECISION_MODEL_ALIAS.to_string(), "0 B".to_string(), None, None),
         Some(DecisionChoice::None) | None => ("skip", String::new(), "0 B".to_string(), None, None),
     };
@@ -741,9 +766,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let flag_no_auth = ctx.parsed.boolean("no-auth");
     let flag_reminders = ctx.parsed.boolean("reminders");
     let flag_no_reminders = ctx.parsed.boolean("no-reminders");
-    let flag_remove_decision = ctx.parsed.boolean("remove-decision");
     let flag_import_ghost = ctx.parsed.boolean("import-ghost");
-    let flag_update_decision = ctx.parsed.boolean("update-decision");
     let decision_arg = ctx.parsed.string("decision").map(str::to_string);
     let apps_arg = ctx.parsed.string("apps").map(str::to_string);
     let disconnect_arg = ctx.parsed.string("disconnect").map(str::to_string);
@@ -760,24 +783,22 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         None
     };
 
-    if flag_remove_decision {
-        return handle_remove_decision(ctx);
-    }
     if flag_import_ghost {
         return handle_import_ghost(ctx);
-    }
-    if flag_update_decision {
-        return handle_update_decision(ctx);
     }
     if let Some(raw) = disconnect_arg.as_deref() {
         return handle_disconnect(ctx, raw);
     }
     let explicit_decision = match decision_arg.as_deref() {
-        Some(raw) => Some(DecisionChoice::parse(raw)?),
+        Some(raw) => Some(DecisionChoice::parse_flag(raw)?),
         None => None,
     };
-    if explicit_decision == Some(DecisionChoice::Remove) && !flag_plan {
-        return handle_remove_decision(ctx);
+    if !flag_plan {
+        match explicit_decision {
+            Some(DecisionChoice::Remove) => return handle_remove_decision(ctx),
+            Some(DecisionChoice::Update) => return handle_update_decision(ctx),
+            _ => {}
+        }
     }
 
     let interactive = is_interactive(ctx);
@@ -947,7 +968,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             ctx.out(&format!("Choice [{default_choice}]: "));
             let ans = typed_line(&mut ctx.runtime.stdin.reader);
             let picked = if ans.is_empty() { default_choice } else { ans.as_str() };
-            DecisionChoice::parse(picked)?
+            DecisionChoice::parse_menu(picked)?
         }
     } else if active_dm.is_some() {
         DecisionChoice::None
@@ -960,6 +981,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     let decision_result = match &chosen_decision {
         DecisionChoice::Local => setup_local_decision(ctx, &decision_probe, interactive && !quiet_logs, quiet_logs)?,
         DecisionChoice::Google(model_spec) => setup_google_decision(ctx, model_spec, interactive, quiet_logs, gemini_key_file.as_deref())?,
+        DecisionChoice::Update => return handle_update_decision(ctx),
         DecisionChoice::Remove => {
             let removed = remove_local_decision(ctx.runtime.env, ctx.runtime.home).map_err(CliError::failure)?;
             let _ = try_daemon_put(ctx, "/api/decision-model", &json!({ "model": "local" }));
@@ -1288,7 +1310,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         }
         let local_present = probe_omarchy_decision(ctx.runtime.env, ctx.runtime.home).recipe.is_some();
         if local_present {
-            lines.push("  Next: `for-you`, `for-you skill install`, or `for-you setup --remove-decision` to undo.".to_string());
+            lines.push("  Next: `for-you`, `for-you skill install`, or `for-you setup --decision remove` to undo.".to_string());
         } else {
             lines.push("  Next: `for-you` or `for-you skill install`.".to_string());
         }

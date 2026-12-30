@@ -25,6 +25,14 @@ pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+fn flag_replacement(verb: &str, name: &str) -> Option<&'static str> {
+    match (verb, name) {
+        ("setup", "remove-decision") => Some("for-you setup --decision remove"),
+        ("setup", "update-decision") => Some("for-you setup --decision update"),
+        _ => None,
+    }
+}
+
 fn suggest_flag(name: &str, verb: &str, boolean: &[&'static str], value: &[&'static str]) -> Option<&'static str> {
     let all = || COMMON.iter().chain(boolean.iter()).chain(value.iter()).copied();
     let mapped = match (verb, name) {
@@ -113,6 +121,8 @@ pub(crate) fn parse_args(argv: &[String], verb: &str, boolean: &[&'static str], 
                 Some(value) => parsed.flags.push((name, Some(value))),
                 None => return Err(CliError::usage(format!("--{name} needs a value. Try: for-you help {verb}"))),
             }
+        } else if let Some(cmd) = flag_replacement(verb, name) {
+            return Err(CliError::usage(format!("Unknown option '--{name}' for `for-you {verb}`. Try: {cmd}")));
         } else {
             let hint = match suggest_flag(name, verb, boolean, value) {
                 Some(closest) => format!("Did you mean '--{closest}'? Try: for-you help {verb}"),

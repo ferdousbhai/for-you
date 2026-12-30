@@ -483,6 +483,9 @@ impl WaitStore {
     }
 
     /// Cancel (or with `undo = true`, re-arm) a wait rule by id.
+    /// Re-arming a rule whose last run failed clears `last_error` and removes the failed item's
+    /// fingerprint from `fired_fingerprints` and `checked_fingerprints` so it retries on the next
+    /// refresh, while preserving already-succeeded fingerprints against double-firing.
     pub fn set_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule, String> {
         let mut guard = self.rules.lock().unwrap();
         let Some(rule) = guard.iter_mut().find(|r| r.id == id) else {
@@ -490,7 +493,15 @@ impl WaitStore {
         };
         let now = clock::now_ms();
         if undo {
-            if rule.status == WaitStatus::Cancelled || rule.status == WaitStatus::Done {
+            if rule.last_error.is_some() {
+                if let Some(item) = &rule.last_matched_item {
+                    rule.fired_fingerprints.remove(&item.fingerprint);
+                    rule.checked_fingerprints.remove(&item.fingerprint);
+                }
+                rule.last_error = None;
+                rule.last_exit_code = None;
+            }
+            if rule.status != WaitStatus::Running {
                 rule.status = WaitStatus::Waiting;
                 rule.updated_at = now;
             }
@@ -855,7 +866,7 @@ pub fn build_wait_agent_prompt(rule: &WaitRule, item: &MatchedItemSummary) -> St
          - ID: {item_id}{url_line}\n\n\
          Task to perform:\n\
          {task}\n\n\
-         When finished, surface the outcome via `for-you add \"<short title>\" --source wait --snippet \"<summary>\"`.",
+         Finish with a single concise summary line of what you verified and changed (for-you posts your final line to the bar automatically).",
         id = rule.id,
         when = rule.when,
         source = item.source,
@@ -896,7 +907,7 @@ pub fn build_wait_command_argv(template: &[String], rule: &WaitRule, item: &Matc
 /// Resolve the default headless argv template for a named agent harness (`agy`, `claude`, `codex`, `ghost`).
 pub fn named_agent_wait_argv(agent: &str) -> Option<Vec<String>> {
     match agent {
-        "agy" => Some(vec!["agy".into(), "-p".into(), "--mode".into(), "auto".into(), "{prompt}".into()]),
+        "agy" => Some(vec!["agy".into(), "--mode".into(), "auto".into(), "-p".into(), "{prompt}".into()]),
         "claude" => Some(vec!["claude".into(), "-p".into(), "{prompt}".into()]),
         "codex" => Some(vec!["codex".into(), "exec".into(), "{prompt}".into()]),
         "ghost" => Some(vec!["ghost".into(), "say".into(), "--aside".into(), "-q".into(), "--".into(), "{prompt}".into()]),
@@ -1102,6 +1113,48 @@ mod tests {
         assert_eq!(store.get("recover").unwrap().status, WaitStatus::Running);
         let reloaded = WaitStore::open(path(&dir), None);
         assert_eq!(reloaded.get("recover").unwrap().status, WaitStatus::Waiting);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_argv_places_mode_before_print_flag_and_undo_retries_failed_match() {
+        assert_eq!(named_agent_wait_argv("agy").unwrap(), vec!["agy", "--mode", "auto", "-p", "{prompt}"]);
+
+        let dir = std::env::temp_dir().join(format!("for-you-wait-retry-{}", crate::random::uuid()));
+        let store = WaitStore::open(path(&dir), None);
+        store
+            .add(
+                CreateWait {
+                    id: Some("retry-me".into()),
+                    when: "Approved".into(),
+                    do_prompt: Some("Handle".into()),
+                    agent: Some("agy".into()),
+                    command: None,
+                    cwd: None,
+                    sources: Vec::new(),
+                    match_terms: Vec::new(),
+                    min_confidence: 0.85,
+                    repeat: false,
+                    include_existing: true,
+                },
+                &[],
+            )
+            .unwrap();
+        let cand = sample_candidate("source:hey:1", "hey", "Shopify", "Approved", "Unlocked", "fp-fail");
+        let summary = MatchedItemSummary::from_candidate(&cand);
+        assert!(store.claim_fire("retry-me", &summary, 0.95, clock::now_ms()).is_some());
+        store.finish_fire("retry-me", Some(2), Some("Exited 2: bad flag".into()));
+        let failed = store.get("retry-me").unwrap();
+        assert_eq!(failed.status, WaitStatus::Waiting);
+        assert!(failed.fired_fingerprints.contains_key("fp-fail"));
+        assert!(failed.last_error.is_some());
+
+        // `remove <id> --undo` clears the error and unblocks fp-fail for a clean manual retry.
+        let retried = store.set_cancelled("retry-me", true).unwrap();
+        assert_eq!(retried.status, WaitStatus::Waiting);
+        assert!(retried.last_error.is_none());
+        assert!(!retried.fired_fingerprints.contains_key("fp-fail"));
+        assert!(!retried.checked_fingerprints.contains_key("fp-fail"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

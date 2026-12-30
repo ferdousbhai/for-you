@@ -549,6 +549,11 @@ impl ForYouHost {
             inbox.waiting().0
         });
         let cfg = self.inner.config.current();
+        if !abort.is_aborted() {
+            // Evaluate waits before ambient auto-actions so auto-archive cannot strip a newly arrived
+            // watched item before its wait rule sees it.
+            self.evaluate_and_fire_waits(&cfg, &inbox_items, abort);
+        }
         let docs = self.documents_dir();
         let ctx = RefreshContext {
             documents: &docs,
@@ -564,7 +569,6 @@ impl ForYouHost {
         }
         self.publish_state();
         if !abort.is_aborted() {
-            self.evaluate_and_fire_waits(&cfg, &inbox_items, abort);
             self.maybe_trigger_auto_review(&cfg);
         }
         snapshot
@@ -596,7 +600,11 @@ impl ForYouHost {
     }
 
     pub fn set_wait_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule> {
-        self.inner.waits.set_cancelled(id, undo).map_err(|msg| GhostError::new("not_found", msg, 404))
+        let updated = self.inner.waits.set_cancelled(id, undo).map_err(|msg| GhostError::new("not_found", msg, 404))?;
+        if undo {
+            self.schedule_refresh();
+        }
+        Ok(updated)
     }
 
     pub fn test_wait(&self, id: &str, abort: &Abort) -> Result<(WaitRule, String, usize, Vec<WaitTestMatch>)> {
@@ -653,7 +661,7 @@ impl ForYouHost {
             let Some(template) = self.resolve_wait_agent_command(cfg, fire.rule.agent.as_deref()) else {
                 let err = "No headless agent harness found (install agy, claude, codex, or ghost, or set forYou.waitCommand).".to_string();
                 self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
-                self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone());
+                self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), false);
                 return;
             };
             build_wait_command_argv(&template, &fire.rule, &fire.item, Some(&prompt))
@@ -666,7 +674,7 @@ impl ForYouHost {
         if !cwd.is_dir() {
             let err = format!("Working directory does not exist: {}", cwd.display());
             self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
-            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone());
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), false);
             return;
         }
 
@@ -687,6 +695,7 @@ impl ForYouHost {
             &format!("Wait triggered: {}", fire.rule.id),
             &format!("Matched {} ({:.0}%): {}", fire.item.source, fire.confidence * 100.0, fire.item.title),
             fire.item.url.clone(),
+            false,
         );
 
         let host = self.clone();
@@ -738,22 +747,22 @@ impl ForYouHost {
             host.inner.waits.finish_fire(&rule_id, exit.code, err.clone());
             if let Some(error) = err {
                 host.inner.logger.warn("wait rule command failed", json!({ "id": rule_id, "error": error }));
-                host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url);
+                host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url, true);
             } else {
                 let _ = host.inner.for_you.complete(&matched_item_id, &host.documents_dir());
                 let snippet = if last_stdout.is_empty() { format!("Completed after: {matched_title}") } else { last_stdout };
                 host.inner.logger.info("wait rule completed", json!({ "id": rule_id, "matched": matched_title }));
-                host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url);
+                host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url, true);
             }
         });
         if let Err(err) = spawned {
             let msg = format!("Failed to spawn wait runner thread: {err}");
             self.inner.waits.finish_fire(&fire.rule.id, None, Some(msg.clone()));
-            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &msg, fire.item.url);
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &msg, fire.item.url, false);
         }
     }
 
-    fn post_wait_card(&self, rule_id: &str, title: &str, snippet: &str, url: Option<String>) {
+    fn post_wait_card(&self, rule_id: &str, title: &str, snippet: &str, url: Option<String>, schedule_refresh: bool) {
         let card_id = if rule_id.starts_with("wait:") { rule_id.to_string() } else { format!("wait:{rule_id}") };
         let _ = self.inner.for_you.post_item(PostedItem {
             id: card_id,
@@ -765,7 +774,9 @@ impl ForYouHost {
             at: clock::now_ms(),
             url,
         });
-        self.schedule_refresh();
+        if schedule_refresh {
+            self.schedule_refresh();
+        }
     }
 
     /// Resolve the interactive agent command exposed to the minimalist bar UI (`agentCommand`).
@@ -2293,8 +2304,10 @@ mod tests {
         let logged_cwd = std::fs::read_to_string(&cwd_log).unwrap();
         assert_eq!(PathBuf::from(logged_cwd.trim()).canonicalize().unwrap(), work_dir.canonicalize().unwrap());
         let logged_args = std::fs::read_to_string(&ran_log).unwrap();
-        assert!(logged_args.contains("-p") && logged_args.contains("--mode") && logged_args.contains("auto"), "{logged_args}");
+        let arg_lines: Vec<&str> = logged_args.lines().collect();
+        assert_eq!(&arg_lines[..3], &["--mode", "auto", "-p"], "{logged_args}");
         assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");
+        assert!(!logged_args.contains("for-you add"), "prompt should not instruct duplicate card creation: {logged_args}");
         assert!(host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done")));
         assert!(host.decision_audit().iter().any(|e| e.kind == "wait" && e.auto_action.as_deref() == Some("wait_fire")));
         // The handled triggering item is auto-completed (reversible via Undo) so it leaves For you / context.
@@ -2309,6 +2322,144 @@ mod tests {
         assert_eq!(evaluated, 2);
         assert!(matches.iter().any(|m| m.would_fire && m.already_fired));
         assert!(!ran_log.exists(), "wait test must never execute Y");
+
+        host.shutdown();
+        mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_rule_fires_before_auto_archive_removes_candidate() {
+        use crate::http::Server;
+        use crate::wait::{CreateWait, WaitStatus};
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        let dir = std::env::temp_dir().join(format!("for-you-host-wait-order-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(
+            &cfg_path,
+            json!({
+                "forYou": { "reminders": false },
+                "sources": {
+                    "hey": {
+                        "command": ["/bin/sh", "-c", "printf '[]'"],
+                        "every": "1h",
+                        "dryRun": false,
+                        "actions": { "archive": ["/bin/sh", "-c", "exit 0"] },
+                        "auto": { "archive": 0.90 }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mock = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            if req.path == "/v1/models" {
+                res.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192 }
+                        }]
+                    }),
+                );
+                return;
+            }
+            if req.path == "/v1/systemone" {
+                let raw = req.read_optional_body(1_048_576).unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                if parsed["questions"].get("matched").is_some() {
+                    res.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "matched": { "type": "noul", "noul": 0.95 },
+                                "false_trigger_risk": { "type": "noul", "noul": 0.03 }
+                            }
+                        }),
+                    );
+                } else {
+                    // Ambient classifier wants to auto-archive this automated email (auto_clear=0.96 >= 0.90).
+                    res.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "needs_attention": { "type": "noul", "noul": 0.04 },
+                                "action": { "type": "choice", "choice": "archive", "probabilities": { "archive": 0.96 }, "confidence": 0.96 },
+                                "auto_clear": { "type": "noul", "noul": 0.96 },
+                                "loss_risk": { "type": "noul", "noul": 0.02 },
+                                "block_sender": { "type": "noul", "noul": 0.01 },
+                                "priority": { "type": "score", "score": 0.4, "confidence": 0.95 }
+                            }
+                        }),
+                    );
+                }
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        host.add_wait(CreateWait {
+            id: Some("beats-archive".into()),
+            when: "Shopify approved payouts".into(),
+            do_prompt: None,
+            agent: None,
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "printf 'handled\\n'".into()]),
+            cwd: Some(dir.to_string_lossy().into_owned()),
+            sources: vec!["hey".into()],
+            match_terms: vec!["shopify".into()],
+            min_confidence: 0.85,
+            repeat: false,
+            include_existing: true,
+        })
+        .unwrap();
+
+        host.for_you_store().replace_source(
+            "hey",
+            vec![Candidate {
+                id: "source:hey:auto1".into(),
+                kind: "source".into(),
+                source: "hey".into(),
+                title: "Shopify payouts unlocked".into(),
+                from: "Shopify".into(),
+                from_address: Some("partners@shopify.com".into()),
+                raw_id: Some("auto1".into()),
+                snippet: "Payouts enabled".into(),
+                due: None,
+                at: clock::now_ms(),
+                fingerprint: "fp-auto1".into(),
+                open: None,
+            }],
+        );
+        let _ = host.refresh_for_you(&Abort::new());
+
+        wait_until("wait rule fired even though auto.archive wanted to archive the email", || {
+            host.list_waits(true).iter().any(|w| w.id == "beats-archive" && w.status == WaitStatus::Done)
+        });
 
         host.shutdown();
         mock.close();

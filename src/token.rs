@@ -117,7 +117,8 @@ mod tests {
         assert!(token_matches(&tok, &tok));
         assert!(!token_matches(&tok, ""));
         assert!(!token_matches("", ""));
-        assert!(!token_matches(&tok, &format!("{}0", &tok[..63])));
+        let other_last = if tok.ends_with('0') { '1' } else { '0' };
+        assert!(!token_matches(&tok, &format!("{}{other_last}", &tok[..63])));
 
         // Mode 0644 must be rejected.
         std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644)).unwrap();

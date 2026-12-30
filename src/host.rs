@@ -2289,7 +2289,7 @@ mod tests {
         });
 
         let logged_cwd = std::fs::read_to_string(&cwd_log).unwrap();
-        assert_eq!(logged_cwd.trim(), work_dir.to_string_lossy());
+        assert_eq!(PathBuf::from(logged_cwd.trim()).canonicalize().unwrap(), work_dir.canonicalize().unwrap());
         let logged_args = std::fs::read_to_string(&ran_log).unwrap();
         assert!(logged_args.contains("-p") && logged_args.contains("--mode") && logged_args.contains("auto"), "{logged_args}");
         assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");

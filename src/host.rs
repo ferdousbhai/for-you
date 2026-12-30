@@ -691,6 +691,7 @@ impl ForYouHost {
 
         let host = self.clone();
         let rule_id = fire.rule.id.clone();
+        let matched_item_id = fire.item.id.clone();
         let matched_title = fire.item.title.clone();
         let matched_url = fire.item.url.clone();
         let spawned = std::thread::Builder::new().name(format!("for-you-wait-{rule_id}")).spawn(move || {
@@ -739,6 +740,7 @@ impl ForYouHost {
                 host.inner.logger.warn("wait rule command failed", json!({ "id": rule_id, "error": error }));
                 host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url);
             } else {
+                let _ = host.inner.for_you.complete(&matched_item_id, &host.documents_dir());
                 let snippet = if last_stdout.is_empty() { format!("Completed after: {matched_title}") } else { last_stdout };
                 host.inner.logger.info("wait rule completed", json!({ "id": rule_id, "matched": matched_title }));
                 host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url);
@@ -2295,6 +2297,10 @@ mod tests {
         assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");
         assert!(host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done")));
         assert!(host.decision_audit().iter().any(|e| e.kind == "wait" && e.auto_action.as_deref() == Some("wait_fire")));
+        // The handled triggering item is auto-completed (reversible via Undo) so it leaves For you / context.
+        let after_snap = host.refresh_for_you(&Abort::new());
+        assert!(!after_snap.items.iter().any(|i| i.id == "source:hey:new1"), "handled triggering item must leave For you feed");
+        assert!(host.for_you_actions().iter().any(|a| a.item_id == "source:hey:new1" && a.action == "done" && a.can_undo));
 
         // Dry-run test works without re-running fake agy.
         let _ = std::fs::remove_file(&ran_log);

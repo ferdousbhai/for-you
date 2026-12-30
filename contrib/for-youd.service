@@ -13,7 +13,7 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=30s
 KillMode=mixed
-Environment=PATH=%h/.local/bin:%h/.local/share/mise/shims:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin
+Environment=PATH=%h/.local/state/omarchy/agent-accounts/bin:%h/.local/bin:%h/.local/share/mise/shims:/usr/share/omarchy/bin:/usr/local/bin:/usr/bin
 PrivateTmp=yes
 NoNewPrivileges=yes
 ProtectSystem=strict

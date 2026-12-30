@@ -7,11 +7,14 @@ use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::{Env, WhichCache};
 use crate::error::{GhostError, Result};
-use crate::for_you::{ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, OpenTarget, PostedItem, RefreshContext, Snapshot};
+use crate::for_you::{ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, OpenTarget, PostedItem, RefreshContext, Snapshot, clean_line};
 use crate::inbox::Inbox;
 use crate::log::Logger;
 use crate::sources_poll::PollControl;
 use crate::turn::{Answering, model_json};
+use crate::wait::{
+    CreateWait, PendingFire, WaitRule, WaitStore, WaitTestMatch, build_wait_agent_prompt, build_wait_command_argv, named_agent_wait_argv,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -21,6 +24,7 @@ use std::time::{Duration, Instant};
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
 const AUTO_REVIEW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const WAIT_RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_FEED_ITEMS: usize = 12;
 
 #[derive(Default)]
@@ -189,6 +193,7 @@ struct Inner {
     logger: Logger,
     started_at: i64,
     for_you: Arc<ForYou>,
+    waits: Arc<WaitStore>,
     decision: Mutex<Arc<DecisionClient>>,
     state: Mutex<State>,
     refresh: RefreshCoalescer,
@@ -222,6 +227,7 @@ impl ForYouHost {
     pub fn new(options: ForYouHostOptions) -> Self {
         let _ = std::fs::create_dir_all(&options.home_dir);
         let for_you = Arc::new(ForYou::open_with_logger(crate::for_you::path(&options.home_dir), Some(options.logger.clone())));
+        let waits = Arc::new(WaitStore::open(crate::wait::path(&options.home_dir), Some(options.logger.clone())));
         let decision = DecisionClient::new(options.env.clone(), options.owner_home.clone(), options.decision_model.clone());
         let shutdown_abort = Abort::new();
         let config = ConfigStore::watch(options.config_path, shutdown_abort.clone());
@@ -234,6 +240,7 @@ impl ForYouHost {
                 logger: options.logger,
                 started_at: clock::now_ms(),
                 for_you,
+                waits,
                 decision: Mutex::new(Arc::new(decision)),
                 state: Mutex::new(State { decision_model: options.decision_model, ..Default::default() }),
                 refresh: RefreshCoalescer::default(),
@@ -374,6 +381,7 @@ impl ForYouHost {
                 "autoReviewAt": cfg.for_you.auto_review_at,
                 "autoReviewCooldownHours": cfg.for_you.auto_review_cooldown.as_secs() / 3600,
                 "autoReviewCommand": cfg.for_you.auto_review_command,
+                "waitCommand": cfg.for_you.wait_command,
                 "batchSettleSeconds": cfg.for_you.batch_settle.as_secs(),
                 "batchMaxWaitSeconds": cfg.for_you.batch_max_wait.as_secs(),
                 "reminders": cfg.for_you.reminders,
@@ -556,9 +564,206 @@ impl ForYouHost {
         }
         self.publish_state();
         if !abort.is_aborted() {
+            self.evaluate_and_fire_waits(&cfg, &inbox_items, abort);
             self.maybe_trigger_auto_review(&cfg);
         }
         snapshot
+    }
+
+    pub fn active_wait_count(&self) -> usize {
+        self.inner.waits.active_count()
+    }
+
+    pub fn list_waits(&self, include_inactive: bool) -> Vec<WaitRule> {
+        self.inner.waits.list(include_inactive)
+    }
+
+    pub fn add_wait(&self, req: CreateWait) -> Result<WaitRule> {
+        let existing_fps: Vec<String> = if req.include_existing {
+            Vec::new()
+        } else {
+            let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+            let cfg = self.inner.config.current();
+            let docs = self.documents_dir();
+            self.inner.for_you.current_candidates(&docs, cfg.for_you.reminders, &inbox_items).into_iter().map(|c| c.fingerprint).collect()
+        };
+        let include_existing = req.include_existing;
+        let saved = self.inner.waits.add(req, &existing_fps).map_err(GhostError::invalid)?;
+        if include_existing {
+            self.schedule_refresh();
+        }
+        Ok(saved)
+    }
+
+    pub fn set_wait_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule> {
+        self.inner.waits.set_cancelled(id, undo).map_err(|msg| GhostError::new("not_found", msg, 404))
+    }
+
+    pub fn test_wait(&self, id: &str, abort: &Abort) -> Result<(WaitRule, String, usize, Vec<WaitTestMatch>)> {
+        let inbox_items = self.inbox().map_or_else(Vec::new, |inbox| inbox.waiting().0);
+        let cfg = self.inner.config.current();
+        let docs = self.documents_dir();
+        let candidates = self.inner.for_you.current_candidates(&docs, cfg.for_you.reminders, &inbox_items);
+        self.inner.waits.test_rule(id, &candidates, &|req, a| self.decide_internal(req, a), abort).map_err(|msg| {
+            if msg.ends_with("was not found.") {
+                GhostError::new("not_found", msg, 404)
+            } else if msg == crate::decision::NO_DECISION_MODEL {
+                GhostError::new("no_decision_model", msg, 409)
+            } else {
+                GhostError::new("decision_failed", msg, 502)
+            }
+        })
+    }
+
+    fn resolve_wait_agent_command(&self, cfg: &crate::config::ConfigFile, agent: Option<&str>) -> Option<Vec<String>> {
+        if let Some(named) = agent {
+            return named_agent_wait_argv(named);
+        }
+        if let Some(cmd) = cfg.for_you.wait_command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            return Some(cmd.clone());
+        }
+        for bin in ["agy", "claude", "codex", "ghost"] {
+            if self.inner.which_cache.resolve(bin, &self.inner.env).is_some() {
+                return named_agent_wait_argv(bin);
+            }
+        }
+        cfg.for_you.auto_review_command.as_ref().filter(|cmd| !cmd.is_empty()).cloned()
+    }
+
+    fn evaluate_and_fire_waits(&self, cfg: &crate::config::ConfigFile, inbox_items: &[crate::inbox::Item], abort: &Abort) {
+        if self.inner.waits.active_count() == 0 || self.deciding().is_none() || self.inner.state.lock().unwrap().shutting_down {
+            return;
+        }
+        let docs = self.documents_dir();
+        let candidates = self.inner.for_you.current_candidates(&docs, cfg.for_you.reminders, inbox_items);
+        let outcome = self.inner.waits.evaluate_active(&candidates, &|req, a| self.decide_internal(req, a), abort);
+        if !outcome.audit_entries.is_empty() {
+            self.inner.for_you.record_audit_entries(outcome.audit_entries);
+        }
+        for fire in outcome.fires {
+            self.spawn_wait_fire(fire, cfg);
+        }
+    }
+
+    fn spawn_wait_fire(&self, fire: PendingFire, cfg: &crate::config::ConfigFile) {
+        let argv = if let Some(cmd) = fire.rule.command.as_deref() {
+            build_wait_command_argv(cmd, &fire.rule, &fire.item, None)
+        } else {
+            let prompt = build_wait_agent_prompt(&fire.rule, &fire.item);
+            let Some(template) = self.resolve_wait_agent_command(cfg, fire.rule.agent.as_deref()) else {
+                let err = "No headless agent harness found (install agy, claude, codex, or ghost, or set forYou.waitCommand).".to_string();
+                self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
+                self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone());
+                return;
+            };
+            build_wait_command_argv(&template, &fire.rule, &fire.item, Some(&prompt))
+        };
+
+        let cwd = match fire.rule.cwd.as_deref() {
+            Some(raw) => crate::xdg::expand_home(raw, &self.inner.owner_home),
+            None => self.inner.owner_home.clone(),
+        };
+        if !cwd.is_dir() {
+            let err = format!("Working directory does not exist: {}", cwd.display());
+            self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone());
+            return;
+        }
+
+        self.inner.logger.info(
+            "wait rule triggered",
+            json!({
+                "id": fire.rule.id,
+                "source": fire.item.source,
+                "itemId": fire.item.id,
+                "confidence": fire.confidence,
+                "falseTriggerRisk": fire.risk,
+                "command": argv.first(),
+                "cwd": cwd.display().to_string(),
+            }),
+        );
+        self.post_wait_card(
+            &fire.rule.id,
+            &format!("Wait triggered: {}", fire.rule.id),
+            &format!("Matched {} ({:.0}%): {}", fire.item.source, fire.confidence * 100.0, fire.item.title),
+            fire.item.url.clone(),
+        );
+
+        let host = self.clone();
+        let rule_id = fire.rule.id.clone();
+        let matched_title = fire.item.title.clone();
+        let matched_url = fire.item.url.clone();
+        let spawned = std::thread::Builder::new().name(format!("for-you-wait-{rule_id}")).spawn(move || {
+            let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let mut last_stdout = String::new();
+            let exit = crate::process::run_process(
+                crate::process::ProcessOptions {
+                    argv: &argv_refs,
+                    cwd: &cwd,
+                    env: &host.inner.env,
+                    abort: &host.inner.shutdown_abort,
+                    timeout: Some(WAIT_RUN_TIMEOUT),
+                    stdin: None,
+                    merge_stderr: false,
+                    tick: false,
+                },
+                |line| {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        last_stdout = clean_line(trimmed, 180);
+                    }
+                },
+            );
+            if host.inner.shutdown_abort.is_aborted() {
+                return;
+            }
+            let succeeded = !exit.timed_out && exit.spawn_error.is_none() && exit.signal.is_none() && exit.code == Some(0);
+            let err = if succeeded {
+                None
+            } else if exit.timed_out {
+                Some(format!("Timed out after {} s.", WAIT_RUN_TIMEOUT.as_secs()))
+            } else if let Some(se) = exit.spawn_error {
+                Some(format!("Failed to launch {}: {se}", argv.first().map(String::as_str).unwrap_or("command")))
+            } else if let Some(sig) = exit.signal {
+                Some(format!("Killed by signal {sig}."))
+            } else {
+                let tail = clean_line(exit.stderr.trim(), 160);
+                if tail.is_empty() {
+                    Some(format!("Exited with status {}.", exit.code.unwrap_or(1)))
+                } else {
+                    Some(format!("Exited {}: {tail}", exit.code.unwrap_or(1)))
+                }
+            };
+            host.inner.waits.finish_fire(&rule_id, exit.code, err.clone());
+            if let Some(error) = err {
+                host.inner.logger.warn("wait rule command failed", json!({ "id": rule_id, "error": error }));
+                host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url);
+            } else {
+                let snippet = if last_stdout.is_empty() { format!("Completed after: {matched_title}") } else { last_stdout };
+                host.inner.logger.info("wait rule completed", json!({ "id": rule_id, "matched": matched_title }));
+                host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url);
+            }
+        });
+        if let Err(err) = spawned {
+            let msg = format!("Failed to spawn wait runner thread: {err}");
+            self.inner.waits.finish_fire(&fire.rule.id, None, Some(msg.clone()));
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &msg, fire.item.url);
+        }
+    }
+
+    fn post_wait_card(&self, rule_id: &str, title: &str, snippet: &str, url: Option<String>) {
+        let card_id = if rule_id.starts_with("wait:") { rule_id.to_string() } else { format!("wait:{rule_id}") };
+        let _ = self.inner.for_you.post_item(PostedItem {
+            id: card_id,
+            kind: "worker".to_string(),
+            source: "wait".to_string(),
+            title: clean_line(title, crate::for_you::MAX_TITLE),
+            from: "for-you wait".to_string(),
+            snippet: clean_line(snippet, crate::for_you::MAX_SNIPPET),
+            at: clock::now_ms(),
+            url,
+        });
+        self.schedule_refresh();
     }
 
     /// Resolve the interactive agent command exposed to the minimalist bar UI (`agentCommand`).
@@ -1920,6 +2125,187 @@ mod tests {
         wait_until("shutdown exited batch worker promptly", || !host.inner.batcher.state.lock().unwrap().worker_active);
         assert!(stop_t0.elapsed() < Duration::from_millis(250));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_rule_triggers_headless_agent_on_new_match_disarms_and_posts_outcome() {
+        use crate::http::Server;
+        use crate::wait::{CreateWait, WaitStatus};
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("for-you-host-wait-{}", crate::random::uuid()));
+        let bin_dir = dir.join("bin");
+        let work_dir = dir.join("workspace");
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+
+        let ran_log = dir.join("agy-args.txt");
+        let cwd_log = dir.join("agy-cwd.txt");
+        let fake_agy = bin_dir.join("agy");
+        std::fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\npwd > '{}'\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'Wired SHOPIFY_CATALOG_ID live\\n'\n",
+                cwd_log.display(),
+                ran_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mock = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            if req.path == "/v1/models" {
+                res.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192 }
+                        }]
+                    }),
+                );
+                return;
+            }
+            if req.path == "/v1/systemone" {
+                let raw = req.read_optional_body(1_048_576).unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                if parsed["questions"].get("matched").is_some() {
+                    let title = parsed["state"]["item"]["title"].as_str().unwrap_or("");
+                    let approved = title.contains("approved");
+                    res.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "matched": { "type": "noul", "noul": if approved { 0.96 } else { 0.05 } },
+                                "false_trigger_risk": { "type": "noul", "noul": if approved { 0.04 } else { 0.85 } }
+                            }
+                        }),
+                    );
+                } else {
+                    res.json(
+                        200,
+                        &json!({
+                            "answers": {
+                                "needs_attention": { "type": "noul", "noul": 0.85 },
+                                "action": { "type": "choice", "choice": "fyi", "probabilities": { "fyi": 0.85 }, "confidence": 0.85 },
+                                "auto_clear": { "type": "noul", "noul": 0.01 },
+                                "loss_risk": { "type": "noul", "noul": 0.95 },
+                                "block_sender": { "type": "noul", "noul": 0.01 },
+                                "priority": { "type": "score", "score": 2.0, "confidence": 0.9 }
+                            }
+                        }),
+                    );
+                }
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin_dir.display()));
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        let now = clock::now_ms();
+        let pre_existing = Candidate {
+            id: "source:hey:old".into(),
+            kind: "source".into(),
+            source: "hey".into(),
+            title: "Shopify approved old test".into(),
+            from: "Shopify".into(),
+            from_address: Some("partners@shopify.com".into()),
+            raw_id: Some("old".into()),
+            snippet: "Old thread".into(),
+            due: None,
+            at: now - 10_000,
+            fingerprint: "fp-old-shopify".into(),
+            open: None,
+        };
+        host.for_you_store().replace_source("hey", vec![pre_existing.clone()]);
+
+        // Arm wait rule: baseline snapshots `fp-old-shopify` so pre-existing items must NOT trigger it.
+        let rule = host
+            .add_wait(CreateWait {
+                id: Some("shopify-payout".into()),
+                when: "Shopify approved org 257173878 for Catalog API payouts".into(),
+                do_prompt: Some("Wire SHOPIFY_CATALOG_ID on upgraded-living".into()),
+                agent: Some("agy".into()),
+                command: None,
+                cwd: Some(work_dir.to_string_lossy().into_owned()),
+                sources: vec!["hey".into()],
+                match_terms: vec!["shopify".into()],
+                min_confidence: 0.85,
+                repeat: false,
+                include_existing: false,
+            })
+            .unwrap();
+        assert_eq!(rule.status, WaitStatus::Waiting);
+
+        let _ = host.refresh_for_you(&Abort::new());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!ran_log.exists(), "pre-existing item must not fire wait rule");
+
+        // Now a brand-new Shopify approval arrives alongside an unrelated newsletter.
+        let new_approval = Candidate {
+            id: "source:hey:new1".into(),
+            kind: "source".into(),
+            source: "hey".into(),
+            title: "You're approved to earn with Shopify Catalog API".into(),
+            from: "Shopify".into(),
+            from_address: Some("partners@shopify.com".into()),
+            raw_id: Some("new1".into()),
+            snippet: "Get paid is now enabled for org 257173878".into(),
+            due: None,
+            at: now + 1_000,
+            fingerprint: "fp-new-approval".into(),
+            open: None,
+        };
+        host.for_you_store().replace_source("hey", vec![pre_existing, new_approval]);
+        let _ = host.refresh_for_you(&Abort::new());
+
+        wait_until("fake agy ran and rule transitioned to Done", || {
+            host.list_waits(true).iter().any(|w| w.id == "shopify-payout" && w.status == WaitStatus::Done)
+        });
+
+        let logged_cwd = std::fs::read_to_string(&cwd_log).unwrap();
+        assert_eq!(logged_cwd.trim(), work_dir.to_string_lossy());
+        let logged_args = std::fs::read_to_string(&ran_log).unwrap();
+        assert!(logged_args.contains("-p") && logged_args.contains("--mode") && logged_args.contains("auto"), "{logged_args}");
+        assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");
+        assert!(host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done")));
+        assert!(host.decision_audit().iter().any(|e| e.kind == "wait" && e.auto_action.as_deref() == Some("wait_fire")));
+
+        // Dry-run test works without re-running fake agy.
+        let _ = std::fs::remove_file(&ran_log);
+        let (_, model, evaluated, matches) = host.test_wait("shopify-payout", &Abort::new()).unwrap();
+        assert_eq!(model, "llama.cpp/ghost-decision-0.8b");
+        assert_eq!(evaluated, 2);
+        assert!(matches.iter().any(|m| m.would_fire && m.already_fired));
+        assert!(!ran_log.exists(), "wait test must never execute Y");
+
+        host.shutdown();
+        mock.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

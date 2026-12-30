@@ -26,6 +26,7 @@ pub mod sources_poll;
 mod text;
 pub mod token;
 pub mod turn;
+pub mod wait;
 pub mod xdg;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

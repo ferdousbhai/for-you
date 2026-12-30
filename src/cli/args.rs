@@ -61,6 +61,8 @@ fn suggest_flag(name: &str, verb: &str, boolean: &[&'static str], value: &[&'sta
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ParsedArgs {
     pub positionals: Vec<String>,
+    /// Index into `positionals` where a `--` separator occurred (if any).
+    pub dash_dash_at: Option<usize>,
     pub flags: Vec<(&'static str, Option<String>)>,
 }
 
@@ -94,6 +96,7 @@ pub(crate) fn parse_args(argv: &[String], verb: &str, boolean: &[&'static str], 
     let allow_short_limit = value.contains(&"limit");
     while let Some(word) = words.next() {
         if word == "--" {
+            parsed.dash_dash_at = Some(parsed.positionals.len());
             parsed.positionals.extend(words.cloned());
             break;
         }

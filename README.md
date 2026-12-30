@@ -16,6 +16,7 @@ A small local model filters the noise. Clear an item in one click, undo it, or h
   - None (unfiltered feed).
 - Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
 - Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
+- Supports generalizable decision-gated triggers (`for-you wait add "<when X>" --do "<do Y>"`): tell `for-you` what you are waiting for, and when an incoming item matches with high confidence and low false-trigger risk, `for-youd` launches your headless agent (`agy`, `claude`, `codex`, `ghost`) or an explicit command (`-- <cmd...>`) and posts the outcome back to your feed.
 
 ## Install and setup
 
@@ -96,6 +97,7 @@ for-you dismiss <id> [--undo]    # hide until content changes
 for-you act <id> <action>        # archive, spam, trash, or block
 for-you log                      # recent reversible actions (--limit N, --json); for-you undo <id> reverses
 for-you add <title>              # surface a script or subagent outcome in the bar card
+for-you wait add "<X>" --do "<Y>" # trigger a headless agent or command when X happens (list, test, remove --undo)
 for-you decide --question ...    # calibrated classifier (--batch for large JSONL streams)
 for-you skill install            # install/link SKILL.md for agy, Claude Code, Codex, and Ghost
 for-you status                   # check daemon, active decision model, and item counts
@@ -128,7 +130,8 @@ for-you decide model google/gemini-decision-2   # use Google's decision model (s
     "batchSettleSeconds": 20,
     "batchMaxWaitSeconds": 600,
     "autoReviewAt": 6,
-    "autoReviewCommand": ["claude", "-p", "{prompt}"]
+    "autoReviewCommand": ["claude", "-p", "{prompt}"],
+    "waitCommand": ["agy", "-p", "--mode", "auto", "{prompt}"]
   }
 }
 ```

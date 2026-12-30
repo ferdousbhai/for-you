@@ -19,6 +19,7 @@ Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI) for L
 | Source action | `for-you act <id> <archive\|spam\|trash\|block>` | Runs configured source action immediately; ask owner first |
 | Action ledger & undo | `for-you log [--limit 20] [--json]` / `for-you undo <action-id>` | Reverses action & protects sender |
 | Raw inbox / wake | `for-you inbox [--limit 20]` / `for-you wake [--source S] [--app A] [--subcommand C]` | Wake pollers after mutating mail/chats/issues |
+| Wait for X, do Y | `for-you wait add "<when X>" --do "<do Y>" [--agent agy\|claude\|codex\|ghost] [--source S] [--match K] [--cwd D]` | Decision-gated trigger (`-- <cmd...>` for raw argv, `remove <id> [--undo]`, `test <id>`) |
 | Turn context | `for-you context "<prompt>" [--mark-reviewed]` | Bounded `<for-you>` / `<inbox>` block |
 | Health & setup | `for-you status [--json]` / `for-you setup --status --json` | Read-only status; never blocks off a TTY |
 | Classify / batch | `for-you decide --question "..." --choice a="desc" --choice b="desc" --state '{...}'` | Add `--batch --spec spec.json < items.jsonl` for streams |
@@ -41,4 +42,4 @@ Every app is optional; never install unused tools or ask for passwords, QR codes
 3. Apply: re-run with `--yes --json` (add `--no-reminders` to skip `~/Documents/Reminders/*.md`; `~/Documents/Notes/` is never auto-scanned). For any `pendingInstallTerminalCommand`, `needsAuth[].terminalAuthCommand`, or Google AI Studio key (`~/.config/for-you/gemini-api-key`, mode `0600`), let the owner complete it in a terminal, then re-run `for-you setup --apps <csv> --yes --json`.
 - **Apps:** `gmail` (`gwscli`), `icloud` (Linux Mail/Calendar/Reminders/Notes), `imessage` / `apple-mail` / `apple-reminders` / `apple-calendar` (macOS unified `icloud`), `hey`, `cloudmail`, `whatsapp` (`wacli`) / `telegram` (`tgcli`) / `signal` (`sigcli`) / `android-sms` (`smscli`) (Linux), `github` (`gh`).
 - **Decision models:** local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai` or `LLAMA_DECISION_BASE_URL`, private/offline; manage with `--decision update` / `--decision remove`), cloud `google/gemini-decision-2` (zero download/RAM, free AI Studio tier, sends item previews to Google), or `none` (unfiltered).
-- **Config (`~/.config/for-you/config.json`):** `forYou.batchSettleSeconds` (`20`), `forYou.batchMaxWaitSeconds` (`600`), `agentCommand`, `forYou.autoReviewAt`, `forYou.autoReviewCommand` (`{prompt}` substitution).
+- **Config (`~/.config/for-you/config.json`):** `forYou.batchSettleSeconds` (`20`), `forYou.batchMaxWaitSeconds` (`600`), `agentCommand`, `forYou.autoReviewAt`, `forYou.autoReviewCommand`, `forYou.waitCommand` (`{prompt}` substitution).

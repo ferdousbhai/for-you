@@ -3438,6 +3438,29 @@ impl ForYou {
         self.state.lock().unwrap().decision_audit.iter().cloned().collect()
     }
 
+    /// Record additional decision-model audit entries (e.g. from `for-you wait` evaluations).
+    pub fn record_audit_entries(&self, entries: Vec<DecisionAuditEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        for entry in entries {
+            state.decision_audit.retain(|e| e.fingerprint != entry.fingerprint);
+            state.decision_audit.push_front(entry.clone());
+            state.dirty.audit_append.push(entry);
+        }
+        Self::trim_caches(&mut state);
+        self.save_and_unlock(state);
+    }
+
+    /// Collect all currently visible candidates across Reminders, inbox, polled sources, and posted items.
+    pub fn current_candidates(&self, documents: &Path, include_reminders: bool, inbox_items: &[InboxItem]) -> Vec<Candidate> {
+        let posted = self.posted();
+        let polled = self.polled();
+        let mut cache = self.doc_cache.lock().unwrap();
+        collect_candidates_cached(documents, include_reminders, inbox_items, &polled, &posted, &mut cache).candidates
+    }
+
     /// Clear the local decision-model audit ring buffer; returns the count removed.
     pub fn clear_decision_audit(&self) -> usize {
         let mut state = self.state.lock().unwrap();

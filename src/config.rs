@@ -60,6 +60,8 @@ pub struct ForYouConfig {
     pub auto_review_cooldown: Duration,
     /// Optional argv template invoked when `forYou.autoReviewAt` triggers in the background (`{prompt}` placeholder).
     pub auto_review_command: Option<Vec<String>>,
+    /// Optional default headless argv template invoked when a `for-you wait --do` rule fires (`{prompt}` placeholder).
+    pub wait_command: Option<Vec<String>>,
     /// Sliding quiet settle window before background firehose arrivals wake the decision model (`0` = fast debounce).
     pub batch_settle: Duration,
     /// Hard upper bound on how long background firehose arrivals wait before flushing even under continuous traffic.
@@ -74,6 +76,7 @@ impl Default for ForYouConfig {
             auto_review_at: None,
             auto_review_cooldown: Duration::from_secs(DEFAULT_AUTO_REVIEW_COOLDOWN_SECS),
             auto_review_command: None,
+            wait_command: None,
             batch_settle: Duration::from_secs(DEFAULT_BATCH_SETTLE_SECS),
             batch_max_wait: Duration::from_secs(DEFAULT_BATCH_MAX_WAIT_SECS),
             reminders: true,
@@ -643,7 +646,7 @@ fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String>
     let obj = raw.as_object().ok_or_else(|| format!("{path}: \"forYou\" must be a JSON object."))?;
     only_keys(
         obj,
-        &["autoReviewAt", "autoReviewCooldownHours", "autoReviewCommand", "batchSettleSeconds", "batchMaxWaitSeconds", "reminders"],
+        &["autoReviewAt", "autoReviewCooldownHours", "autoReviewCommand", "waitCommand", "batchSettleSeconds", "batchMaxWaitSeconds", "reminders"],
         "forYou.",
         path,
     )?;
@@ -666,6 +669,9 @@ fn parse_for_you_config(raw: &Value, path: &str) -> Result<ForYouConfig, String>
     }
     if let Some(cmd) = obj.get("autoReviewCommand") {
         cfg.auto_review_command = Some(parse_command_argv(cmd, "forYou.autoReviewCommand", path)?);
+    }
+    if let Some(cmd) = obj.get("waitCommand") {
+        cfg.wait_command = Some(parse_command_argv(cmd, "forYou.waitCommand", path)?);
     }
     if let Some(secs) = obj.get("batchSettleSeconds") {
         let valid = secs

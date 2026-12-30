@@ -107,6 +107,7 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 "decisionModel": crate::turn::model_json(host.deciding()),
                 "forYou": host.for_you_store().count(),
                 "inbox": host.inbox().map_or(0, |i| i.count()),
+                "waits": host.active_wait_count(),
             }),
         )),
         ("GET", ["api", "config"]) => Ok((200, host.config_summary())),
@@ -282,6 +283,39 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
         ("DELETE", ["api", "decide", "audit"]) => {
             let cleared = host.clear_decision_audit();
             Ok((200, json!({ "ok": true, "cleared": cleared })))
+        }
+        ("GET", ["api", "waits"]) => {
+            let include_all = req.query("all").is_some_and(|v| v == "1" || v == "true");
+            let waits: Vec<Value> = host.list_waits(include_all).iter().map(crate::wait::WaitRule::to_json).collect();
+            Ok((200, json!({ "waits": waits, "activeCount": host.active_wait_count() })))
+        }
+        ("POST", ["api", "waits"]) => {
+            let body = read_json_object(req, MAX_JSON_BODY)?;
+            let parsed = crate::wait::parse_create_wait(&body).map_err(GhostError::invalid)?;
+            let saved = host.add_wait(parsed)?;
+            Ok((201, json!({ "wait": saved.to_json() })))
+        }
+        ("POST", ["api", "waits", "remove"]) => {
+            let body = read_json_object(req, MAX_JSON_BODY)?;
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| valid_id(s))
+                .ok_or_else(|| GhostError::invalid("\"id\" must be a valid wait rule id."))?;
+            let undo = body.get("undo").and_then(Value::as_bool).unwrap_or(false);
+            let updated = host.set_wait_cancelled(id, undo)?;
+            Ok((200, json!({ "ok": true, "wait": updated.to_json() })))
+        }
+        ("POST", ["api", "waits", "test"]) => {
+            let body = read_json_object(req, MAX_JSON_BODY)?;
+            let id = body
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| valid_id(s))
+                .ok_or_else(|| GhostError::invalid("\"id\" must be a valid wait rule id."))?;
+            let abort = caller_gone();
+            let (wait, model, evaluated, matches) = host.test_wait(id, &abort)?;
+            Ok((200, json!({ "wait": wait.to_json(), "model": model, "evaluated": evaluated, "matches": matches })))
         }
         (_, ["api", ..]) => Err(GhostError::new("not_found", format!("No route matches {} {}", req.method, req.path), 404)),
         _ => Err(GhostError::new("not_found", "Not found.", 404)),

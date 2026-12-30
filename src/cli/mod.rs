@@ -5,6 +5,7 @@ mod decide;
 mod for_you;
 mod output;
 mod setup;
+mod wait;
 
 use crate::client::{Client, ClientError};
 use crate::env::Env;
@@ -262,6 +263,15 @@ fn commands() -> Vec<Command> {
             wake_command,
         ),
         command(
+            "wait",
+            "wait [list [--all] | add <when> (--do <prompt> [--agent <name>] | -- <cmd...>) [--source <csv>] [--match <csv>] [--cwd <dir>] [--confidence <0.5-1>] [--repeat] [--include-existing] [--id <id>] | remove <id> [--undo] | test <id>] [--json] [-q]",
+            "Wait for an incoming condition X via the decision model, then run Y.",
+            "for-you wait add \"Shopify approved payouts\" --match shopify --do \"Wire SHOPIFY_CATALOG_ID\"",
+            &["all", "repeat", "include-existing", "undo"],
+            &["do", "agent", "cwd", "source", "match", "confidence", "id"],
+            wait::wait_command,
+        ),
+        command(
             "decide",
             "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--teacher-model <m>] [--export <file.jsonl>] [--overrides-only] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
             "Classify items, switch decision models, or audit and export feedback.",
@@ -445,6 +455,7 @@ fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
     let ver = body["version"].as_str().unwrap_or("");
     let fy = body["forYou"].as_u64().unwrap_or(0);
     let inbox = body["inbox"].as_u64().unwrap_or(0);
+    let waits = body["waits"].as_u64().unwrap_or(0);
     let dm = &body["decisionModel"];
     let dm_text = if let Some(obj) = dm.as_object() {
         let name = obj.get("name").and_then(Value::as_str).or_else(|| obj.get("chosen").and_then(Value::as_str)).unwrap_or("active");
@@ -454,7 +465,7 @@ fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         "none".to_string()
     };
     ctx.emit(&body, || Rendered::Both {
-        human: format!("for-youd {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox}\n"),
+        human: format!("for-youd {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox} · waits: {waits}\n"),
         quiet: format!("{fy}\n"),
     });
     Ok(EXIT_SUCCESS)
@@ -478,6 +489,7 @@ fn suggest_command(word: &str, cmds: &[Command]) -> String {
         "config" | "connect" | "install" | "init" | "apps" => Some("for-you setup --status --json"),
         "doctor" | "health" | "ping" => Some("for-you status --json"),
         "skills" => Some("for-you skill install"),
+        "watch" | "trigger" | "triggers" | "waits" | "when" | "await" => Some("for-you wait"),
         _ => None,
     };
     if let Some(cmd) = mapped {
@@ -1179,6 +1191,113 @@ mod tests {
         assert_eq!(c_extra, EXIT_USAGE);
         assert!(e_extra.contains("Try: for-you skill install"), "{e_extra}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_cli_round_trips_add_list_remove_undo_and_trailing_command() {
+        let dir = std::env::temp_dir().join(format!("for-you-wait-cli-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("state/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime/for-you")).unwrap();
+
+        let mut env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+        ]);
+
+        let host = crate::host::ForYouHost::new(crate::host::ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: dir.join("config/for-you/config.json"),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            decision_model: None,
+        });
+        let listening = crate::server::start_server(crate::server::ServerOptions {
+            host: host.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            port: 0,
+            env: env.clone(),
+            home: dir.clone(),
+        })
+        .unwrap();
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
+
+        let run_cli = |args: &[&str]| -> (i32, String, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env: &env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+        };
+
+        let (c1, out1, err1) = run_cli(&[
+            "wait",
+            "add",
+            "Shopify approved payouts",
+            "--id",
+            "shopify-payout",
+            "--source",
+            "hey,gmail",
+            "--match",
+            "shopify",
+            "--agent",
+            "agy",
+            "--do",
+            "Wire SHOPIFY_CATALOG_ID",
+            "--json",
+        ]);
+        assert_eq!(c1, EXIT_SUCCESS, "stderr: {err1}");
+        let w1: Value = serde_json::from_str(&out1).unwrap();
+        assert_eq!(w1["wait"]["id"], "shopify-payout");
+        assert_eq!(w1["wait"]["agent"], "agy");
+
+        let (c2, out2, err2) =
+            run_cli(&["wait", "add", "PR merged", "--id", "pr-hook", "--source", "github", "--repeat", "--", "/bin/echo", "merged:{title}"]);
+        assert_eq!(c2, EXIT_SUCCESS, "stderr: {err2}");
+        assert!(out2.contains("Armed wait pr-hook"), "{out2}");
+
+        let (c_list, out_list, err_list) = run_cli(&["wait"]);
+        assert_eq!(c_list, EXIT_SUCCESS, "stderr: {err_list}");
+        assert!(out_list.contains("shopify-payout") && out_list.contains("pr-hook"), "{out_list}");
+
+        let (c_st, out_st, _) = run_cli(&["status"]);
+        assert_eq!(c_st, EXIT_SUCCESS);
+        assert!(out_st.contains("waits: 2"), "{out_st}");
+
+        let (c_rm, out_rm, _) = run_cli(&["wait", "remove", "shopify-payout"]);
+        assert_eq!(c_rm, EXIT_SUCCESS);
+        assert!(out_rm.contains("Cancelled wait shopify-payout"), "{out_rm}");
+
+        let (c_undo, out_undo, _) = run_cli(&["wait", "remove", "shopify-payout", "--undo"]);
+        assert_eq!(c_undo, EXIT_SUCCESS);
+        assert!(out_undo.contains("Re-armed wait shopify-payout"), "{out_undo}");
+
+        let (c_bad, _, err_bad) = run_cli(&["wait", "add", "Missing action"]);
+        assert_eq!(c_bad, EXIT_USAGE);
+        assert!(err_bad.contains("--do"), "{err_bad}");
+
+        listening.close();
+        host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

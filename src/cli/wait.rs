@@ -11,6 +11,7 @@ fn format_wait_line(w: &Value) -> String {
     let status = w["status"].as_str().unwrap_or("waiting");
     let when = w["when"].as_str().unwrap_or("");
     let repeat = if w["repeat"].as_bool().unwrap_or(false) { " · repeat" } else { "" };
+    let exp = w["expiresAt"].as_i64().map(|ms| format!(" · exp {}", &crate::clock::iso(ms)[..10])).unwrap_or_default();
     let mut scope = Vec::new();
     if let Some(sources) = w["sources"].as_array()
         && !sources.is_empty()
@@ -27,7 +28,11 @@ fn format_wait_line(w: &Value) -> String {
     let scope_text = if scope.is_empty() { String::new() } else { format!(" ({})", scope.join("; ")) };
     let action = if let Some(prompt) = w["do"].as_str() {
         let agent = w["agent"].as_str().unwrap_or("auto");
-        format!("do[{agent}]: {prompt}")
+        let target = match w["model"].as_str().filter(|m| !m.is_empty()) {
+            Some(model) => format!("{agent}/{model}"),
+            None => agent.to_string(),
+        };
+        format!("do[{target}]: {prompt}")
     } else if let Some(cmd) = w["command"].as_array() {
         let joined: Vec<&str> = cmd.iter().filter_map(Value::as_str).collect();
         format!("run: {}", joined.join(" "))
@@ -42,7 +47,7 @@ fn format_wait_line(w: &Value) -> String {
     } else {
         String::new()
     };
-    format!("[{status}{repeat}] {id}: when \"{when}\"{scope_text} -> {action}{tail}")
+    format!("[{status}{repeat}{exp}] {id}: when \"{when}\"{scope_text} -> {action}{tail}")
 }
 
 pub fn wait_command(ctx: &mut Context) -> Result<i32, CliError> {
@@ -113,7 +118,7 @@ fn add_wait(ctx: &mut Context, rest: &[String], trailing_cmd: &[String]) -> Resu
     if !trailing_cmd.is_empty() {
         payload.insert("command".into(), json!(trailing_cmd));
     }
-    for (flag, key) in [("id", "id"), ("agent", "agent"), ("cwd", "cwd")] {
+    for (flag, key) in [("id", "id"), ("agent", "agent"), ("model", "model"), ("cwd", "cwd")] {
         if let Some(val) = ctx.parsed.string(flag) {
             payload.insert(key.into(), Value::String(val.to_string()));
         }
@@ -132,6 +137,14 @@ fn add_wait(ctx: &mut Context, rest: &[String], trailing_cmd: &[String]) -> Resu
         let parsed: f64 = raw_conf.parse().map_err(|_| CliError::usage("--confidence must be a number between 0.50 and 1.00 (e.g. 0.90)."))?;
         payload.insert("minConfidence".into(), json!(parsed));
     }
+    if let Some(raw_exp) = ctx.parsed.string("expires") {
+        let parsed: f64 = raw_exp
+            .parse()
+            .ok()
+            .filter(|d: &f64| d.is_finite() && *d > 0.0 && *d <= crate::wait::MAX_EXPIRES_DAYS)
+            .ok_or_else(|| CliError::usage("--expires must be a number of days between 1 and 365 (e.g. --expires 30)."))?;
+        payload.insert("expiresDays".into(), json!(parsed));
+    }
     if ctx.parsed.boolean("repeat") {
         payload.insert("repeat".into(), Value::Bool(true));
     }
@@ -143,8 +156,15 @@ fn add_wait(ctx: &mut Context, rest: &[String], trailing_cmd: &[String]) -> Resu
     let wait = &body["wait"];
     let id = wait["id"].as_str().unwrap_or("");
     let checked = wait["checkedCount"].as_u64().unwrap_or(0);
+    let exp = wait["expiresAt"].as_i64().map(|ms| format!(", expires {}", &crate::clock::iso(ms)[..10])).unwrap_or_default();
     ctx.emit(&body, || {
-        let baseline = if checked > 0 { format!(" (ignoring {checked} existing items)") } else { String::new() };
+        let baseline = if checked > 0 {
+            format!(" (ignoring {checked} existing items{exp})")
+        } else if !exp.is_empty() {
+            format!(" ({})", exp.trim_start_matches(", "))
+        } else {
+            String::new()
+        };
         Rendered::Both { human: format!("Armed wait {id}{baseline}. Remove: for-you wait remove {id}\n"), quiet: format!("{id}\n") }
     });
     Ok(EXIT_SUCCESS)

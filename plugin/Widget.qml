@@ -53,6 +53,7 @@ BarWidget {
 
   readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
+  readonly property int waitsCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.waits) || 0))) : 0
   readonly property bool forYouWaiting: fresh && forYouCount > 0
   readonly property var agentCommand: fresh ? cleanCommand(said.agentCommand) : []
   readonly property var handleAllCommand: fresh ? cleanCommand(said.handleAllCommand) : []
@@ -86,6 +87,7 @@ BarWidget {
         root.lastForYouAtMs = 0
         root.feedLive = false
         root.lastFeedBody = ""
+        root.forYouWaits = []
       } else if (!root.feedLive) {
         feedView.reload()
       }
@@ -183,6 +185,7 @@ BarWidget {
       settingsOpen = false
       arrivedOpen = false
       forYouActionsOpen = false
+      forYouWaitsOpen = false
       forYouError = ""
     }
   }
@@ -282,7 +285,9 @@ BarWidget {
   // Curated For you items (`for-you --json`).
   property var forYouItems: []
   property var forYouActions: []
+  property var forYouWaits: []
   property bool forYouActionsOpen: false
+  property bool forYouWaitsOpen: false
   property int forYouMore: 0
   property bool forYouRefreshing: false
   property string forYouError: ""
@@ -301,7 +306,7 @@ BarWidget {
     return clean
   }
   function parseForYou(text) {
-    var kept = [], logged = [], all = 0
+    var kept = [], logged = [], activeWaits = [], hasWaits = false, all = 0
     var raw = String(text || "")
     if (raw.length > root.maxFeedBytes) return false
     try {
@@ -347,11 +352,35 @@ BarWidget {
           canUndo: act.canUndo === true
         })
       }
+      if (Array.isArray(parsed.waits)) {
+        hasWaits = true
+        for (var k = 0; k < parsed.waits.length && activeWaits.length < 12; k++) {
+          var w = parsed.waits[k] && typeof parsed.waits[k] === "object" ? parsed.waits[k] : {}
+          var wid = root.cleanForYouId(w.id)
+          var wwhen = root.clipped(w.when, 160)
+          if (wid === "" || wwhen === "") continue
+          var wsrc = []
+          if (Array.isArray(w.sources)) {
+            for (var s = 0; s < w.sources.length && wsrc.length < 6; s++) {
+              var sn = root.clipped(w.sources[s], 24)
+              if (sn !== "") wsrc.push(sn)
+            }
+          }
+          activeWaits.push({
+            id: wid,
+            when: wwhen,
+            status: root.clipped(w.status, 16),
+            sources: wsrc.join(", "),
+            expires: root.clipped(w.expires, 16)
+          })
+        }
+      }
     } catch (e) { return false }
     root.forYouItems = kept
     root.forYouActions = logged
+    if (hasWaits) root.forYouWaits = activeWaits
     root.forYouMore = Math.max(0, all - kept.length)
-    if (root.popupOpen && root.hoverPreview && kept.length === 0 && logged.length === 0) {
+    if (root.popupOpen && root.hoverPreview && kept.length === 0 && logged.length === 0 && root.forYouWaits.length === 0) {
       root.close()
     }
     return true
@@ -504,6 +533,37 @@ BarWidget {
     undoingForYou.lastErr = ""
     undoingForYou.command = ["for-you", "undo", "-q", "--", clean]
     undoingForYou.running = true
+  }
+
+  Process {
+    id: cancellingWait
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        cancellingWait.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (cancellingWait.failed && cancellingWait.lastErr !== "") root.forYouError = cancellingWait.lastErr
+      }
+    }
+    onExited: function(code) {
+      cancellingWait.failed = code !== 0
+      if (code !== 0) {
+        root.forYouError = cancellingWait.lastErr || ("Cancel wait failed (exit " + code + ")")
+        if (root.feedLive && root.lastFeedBody !== "") root.parseForYou(root.lastFeedBody)
+      } else {
+        root.forYouError = ""
+      }
+    }
+  }
+  function cancelWait(waitId) {
+    var clean = cleanForYouId(waitId)
+    if (clean === "" || cancellingWait.running) return
+    forYouError = ""
+    cancellingWait.failed = false
+    cancellingWait.lastErr = ""
+    root.forYouWaits = root.forYouWaits.filter(function(w) { return w.id !== clean })
+    cancellingWait.command = ["for-you", "wait", "remove", "-q", "--", clean]
+    cancellingWait.running = true
   }
 
   // Agent-agnostic handoff: passes only the validated item id or static prompt via direct argv.

@@ -19,7 +19,7 @@ Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI) for L
 | Source action | `for-you act <id> <archive\|spam\|trash\|block>` | Runs configured source action immediately; ask owner first |
 | Action ledger & undo | `for-you log [--limit 20] [--json]` / `for-you undo <action-id>` | Reverses action & protects sender |
 | Raw inbox / wake | `for-you inbox [--limit 20]` / `for-you wake [--source S] [--app A] [--subcommand C]` | Wake pollers after mutating mail/chats/issues |
-| Wait for X, do Y | `for-you wait add "<when X>" --do "<do Y>" [--agent agy\|claude\|codex\|ghost] [--source S] [--match K] [--cwd D]` | Decision-gated trigger (`-- <cmd...>` for raw argv, `remove <id> [--undo]`, `test <id>`) |
+| Wait for X, do Y | `for-you wait add "<when X>" --do "<do Y>" [--agent agy\|claude\|codex\|ghost] [--model M] [--expires D] [--source S] [--match K] [--cwd D]` | Decision-gated trigger (`-- <cmd...>` for raw argv, `remove <id> [--undo]`, `test <id>`) |
 | Turn context | `for-you context "<prompt>" [--mark-reviewed]` | Bounded `<for-you>` / `<inbox>` block |
 | Health & setup | `for-you status [--json]` / `for-you setup --status --json` | Read-only status; never blocks off a TTY |
 | Classify / batch | `for-you decide --question "..." --choice a="desc" --choice b="desc" --state '{...}'` | Add `--batch --spec spec.json < items.jsonl` for streams |

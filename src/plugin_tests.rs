@@ -57,5 +57,10 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     assert!(widget_qml.contains("maxCliBytes"), "Widget.qml must enforce byte cap on CLI JSON output");
     assert!(widget_qml.contains("formatAgentCommand"), "Widget.qml must substitute {{prompt}} in harness-agnostic agentCommand");
     assert!(!widget_qml.contains(".replace(\"{prompt}\""), "Widget.qml must avoid JS $&-expanding String.replace for prompt substitution");
+    assert!(
+        widget_qml.contains("cancelWait") && widget_qml.contains("\"wait\", \"remove\", \"-q\", \"--\""),
+        "Widget.qml must cancel waits via direct argv"
+    );
+    assert!(card_qml.contains("card.for-you.waits"), "Card.qml must render active waits drawer");
     assert!(!widget_qml.to_ascii_lowercase().contains("ghost"), "Widget.qml must stay harness-agnostic");
 }

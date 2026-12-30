@@ -13,7 +13,7 @@ use crate::log::Logger;
 use crate::sources_poll::PollControl;
 use crate::turn::{Answering, model_json};
 use crate::wait::{
-    CreateWait, PendingFire, WaitRule, WaitStore, WaitTestMatch, build_wait_agent_prompt, build_wait_command_argv, named_agent_wait_argv,
+    CreateWait, PendingFire, WaitRule, WaitStore, WaitTestMatch, build_wait_agent_prompt, build_wait_command_argv, named_agent_wait_argv_with_model,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -26,6 +26,7 @@ const REFRESH_DEBOUNCE: Duration = Duration::from_millis(600);
 const AUTO_REVIEW_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const WAIT_RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const MAX_FEED_ITEMS: usize = 12;
+const MAX_FEED_WAITS: usize = 12;
 
 #[derive(Default)]
 struct State {
@@ -118,10 +119,23 @@ struct FeedAction<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct FeedWait<'a> {
+    id: &'a str,
+    when: &'a str,
+    status: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sources: &'a Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct FeedFile<'a> {
     total: usize,
     items: Vec<FeedItem<'a>>,
     recent_actions: Vec<FeedAction<'a>>,
+    waits: Vec<FeedWait<'a>>,
 }
 
 fn build_auto_review_argv(template: &[String], prompt: &str) -> Vec<String> {
@@ -143,7 +157,7 @@ fn build_auto_review_argv(template: &[String], prompt: &str) -> Vec<String> {
     argv
 }
 
-fn render_feed_json(snapshot: &Snapshot) -> String {
+fn render_feed_json(snapshot: &Snapshot, active_waits: &[WaitRule]) -> String {
     let items: Vec<FeedItem<'_>> = snapshot
         .items
         .iter()
@@ -179,7 +193,18 @@ fn render_feed_json(snapshot: &Snapshot) -> String {
             can_undo: act.can_undo,
         })
         .collect();
-    let payload = FeedFile { total: snapshot.items.len(), items, recent_actions };
+    let waits: Vec<FeedWait<'_>> = active_waits
+        .iter()
+        .take(MAX_FEED_WAITS)
+        .map(|rule| FeedWait {
+            id: &rule.id,
+            when: &rule.when,
+            status: rule.status.as_str(),
+            sources: &rule.sources,
+            expires: rule.expires_at.map(|ms| clock::iso(ms)[..10].to_string()),
+        })
+        .collect();
+    let payload = FeedFile { total: snapshot.items.len(), items, recent_actions, waits };
     let mut rendered = serde_json::to_string(&payload).expect("feed payload serializes");
     rendered.push('\n');
     rendered
@@ -399,8 +424,11 @@ impl ForYouHost {
                 };
                 let host = ForYouHost { inner };
                 let expired_inbox = host.inbox().is_some_and(|inbox| inbox.has_expired(clock::now_ms()));
+                let expired_waits = host.inner.waits.expire_due() > 0;
                 if host.inner.for_you.has_expired_snoozes() || expired_inbox {
                     host.schedule_refresh();
+                } else if expired_waits {
+                    host.publish_state();
                 } else {
                     host.publish_heartbeat();
                 }
@@ -593,6 +621,7 @@ impl ForYouHost {
         };
         let include_existing = req.include_existing;
         let saved = self.inner.waits.add(req, &existing_fps).map_err(GhostError::invalid)?;
+        self.publish_state();
         if include_existing {
             self.schedule_refresh();
         }
@@ -601,6 +630,7 @@ impl ForYouHost {
 
     pub fn set_wait_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule> {
         let updated = self.inner.waits.set_cancelled(id, undo).map_err(|msg| GhostError::new("not_found", msg, 404))?;
+        self.publish_state();
         if undo {
             self.schedule_refresh();
         }
@@ -623,16 +653,33 @@ impl ForYouHost {
         })
     }
 
-    fn resolve_wait_agent_command(&self, cfg: &crate::config::ConfigFile, agent: Option<&str>) -> Option<Vec<String>> {
+    fn resolve_wait_agent_command(&self, cfg: &crate::config::ConfigFile, agent: Option<&str>, model: Option<&str>) -> Option<Vec<String>> {
         if let Some(named) = agent {
-            return named_agent_wait_argv(named);
+            return named_agent_wait_argv_with_model(named, model);
         }
         if let Some(cmd) = cfg.for_you.wait_command.as_ref().filter(|cmd| !cmd.is_empty()) {
-            return Some(cmd.clone());
+            let mut out = cmd.clone();
+            if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty())
+                && !out.iter().any(|w| w.contains("{model}") || w == "--model" || w == "-m")
+            {
+                let bin = Path::new(&out[0]).file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(bin, "agy" | "claude") {
+                    let insert_at = out.iter().position(|w| w == "-p" || w == "--print").unwrap_or(1);
+                    out.insert(insert_at, m.to_string());
+                    out.insert(insert_at, "--model".to_string());
+                } else if bin == "codex" {
+                    let insert_at = if out.get(1).map(String::as_str) == Some("exec") { 2 } else { 1 };
+                    out.insert(insert_at, m.to_string());
+                    out.insert(insert_at, "--model".to_string());
+                }
+            }
+            return Some(out);
         }
         for bin in ["agy", "claude", "codex", "ghost"] {
-            if self.inner.which_cache.resolve(bin, &self.inner.env).is_some() {
-                return named_agent_wait_argv(bin);
+            if self.inner.which_cache.resolve(bin, &self.inner.env).is_some()
+                && let Some(argv) = named_agent_wait_argv_with_model(bin, model)
+            {
+                return Some(argv);
             }
         }
         cfg.for_you.auto_review_command.as_ref().filter(|cmd| !cmd.is_empty()).cloned()
@@ -658,7 +705,7 @@ impl ForYouHost {
             build_wait_command_argv(cmd, &fire.rule, &fire.item, None)
         } else {
             let prompt = build_wait_agent_prompt(&fire.rule, &fire.item);
-            let Some(template) = self.resolve_wait_agent_command(cfg, fire.rule.agent.as_deref()) else {
+            let Some(template) = self.resolve_wait_agent_command(cfg, fire.rule.agent.as_deref(), fire.rule.model.as_deref()) else {
                 let err = "No headless agent harness found (install agy, claude, codex, or ghost, or set forYou.waitCommand).".to_string();
                 self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
                 self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), false);
@@ -745,6 +792,7 @@ impl ForYouHost {
                 }
             };
             host.inner.waits.finish_fire(&rule_id, exit.code, err.clone());
+            host.publish_state();
             if let Some(error) = err {
                 host.inner.logger.warn("wait rule command failed", json!({ "id": rule_id, "error": error }));
                 host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url, true);
@@ -1213,13 +1261,19 @@ impl ForYouHost {
         let agent_command = self.resolve_interactive_agent_command(&cfg);
         let handle_all_command = cfg.for_you.auto_review_command.clone().or_else(|| agent_command.clone());
         let snapshot = include_feed.then(|| self.inner.for_you.snapshot());
+        let active_waits = include_feed.then(|| self.inner.waits.list(false));
         let for_you_count = snapshot.as_ref().map_or_else(|| self.inner.for_you.count(), |s| s.items.len());
-        let feed_body = snapshot.as_ref().map(render_feed_json);
+        let waits_count = active_waits.as_ref().map_or_else(|| self.inner.waits.active_count(), Vec::len);
+        let feed_body = match (snapshot.as_ref(), active_waits.as_deref()) {
+            (Some(snap), Some(waits)) => Some(render_feed_json(snap, waits)),
+            _ => None,
+        };
         let said = json!({
             "at": clock::now_ms() / 1000,
             "decisionModel": model_json(self.deciding()),
             "forYou": for_you_count,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
+            "waits": waits_count,
             "agentCommand": agent_command,
             "handleAllCommand": handle_all_command,
         });
@@ -1608,6 +1662,35 @@ mod tests {
         let feed_after_done: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
         assert_eq!(feed_after_done["total"], 13);
         assert_eq!(feed_after_done["recentActions"].as_array().unwrap().len(), 1);
+        assert_eq!(feed_after_done["waits"].as_array().unwrap().len(), 0);
+
+        // Arming and cancelling a wait rule updates both state.json (waits count) and feed.json immediately.
+        let _ = host
+            .add_wait(crate::wait::CreateWait {
+                id: Some("w-feed".into()),
+                when: "Approval arrived".into(),
+                do_prompt: Some("Handle".into()),
+                agent: Some("agy".into()),
+                model: None,
+                command: None,
+                cwd: None,
+                sources: vec!["hey".into()],
+                match_terms: vec!["approval".into()],
+                min_confidence: 0.85,
+                repeat: false,
+                include_existing: true,
+                expires_at: Some(clock::now_ms() + 10 * 86_400_000),
+            })
+            .unwrap();
+        let state_after_wait: Value = serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(state_after_wait["waits"], 1);
+        let feed_after_wait: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
+        assert_eq!(feed_after_wait["waits"].as_array().unwrap().len(), 1);
+        assert_eq!(feed_after_wait["waits"][0]["id"], "w-feed");
+        assert!(feed_after_wait["waits"][0]["expires"].as_str().is_some());
+        let _ = host.set_wait_cancelled("w-feed", false).unwrap();
+        let feed_after_cancel: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
+        assert_eq!(feed_after_cancel["waits"].as_array().unwrap().len(), 0);
         assert_eq!(feed_after_done["recentActions"][0]["action"], "done");
         assert_eq!(feed_after_done["recentActions"][0]["itemId"], "worker:f13");
 
@@ -2264,6 +2347,7 @@ mod tests {
                 when: "Shopify approved org 257173878 for Catalog API payouts".into(),
                 do_prompt: Some("Wire SHOPIFY_CATALOG_ID on upgraded-living".into()),
                 agent: Some("agy".into()),
+                model: Some("Gemini Carbon (Low)".into()),
                 command: None,
                 cwd: Some(work_dir.to_string_lossy().into_owned()),
                 sources: vec!["hey".into()],
@@ -2271,6 +2355,7 @@ mod tests {
                 min_confidence: 0.85,
                 repeat: false,
                 include_existing: false,
+                expires_at: None,
             })
             .unwrap();
         assert_eq!(rule.status, WaitStatus::Waiting);
@@ -2305,7 +2390,7 @@ mod tests {
         assert_eq!(PathBuf::from(logged_cwd.trim()).canonicalize().unwrap(), work_dir.canonicalize().unwrap());
         let logged_args = std::fs::read_to_string(&ran_log).unwrap();
         let arg_lines: Vec<&str> = logged_args.lines().collect();
-        assert_eq!(&arg_lines[..3], &["--mode", "auto", "-p"], "{logged_args}");
+        assert_eq!(&arg_lines[..5], &["--mode", "auto", "--model", "Gemini Carbon (Low)", "-p"], "{logged_args}");
         assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");
         assert!(!logged_args.contains("for-you add"), "prompt should not instruct duplicate card creation: {logged_args}");
         assert!(host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done")));
@@ -2428,6 +2513,7 @@ mod tests {
             when: "Shopify approved payouts".into(),
             do_prompt: None,
             agent: None,
+            model: None,
             command: Some(vec!["/bin/sh".into(), "-c".into(), "printf 'handled\\n'".into()]),
             cwd: Some(dir.to_string_lossy().into_owned()),
             sources: vec!["hey".into()],
@@ -2435,6 +2521,7 @@ mod tests {
             min_confidence: 0.85,
             repeat: false,
             include_existing: true,
+            expires_at: None,
         })
         .unwrap();
 

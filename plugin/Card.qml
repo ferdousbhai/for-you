@@ -404,6 +404,106 @@ Column {
       opacity: card.faint
     }
     Column {
+      visible: card.widget.forYouWaits.length > 0
+      width: parent.width
+      spacing: Style.space(2)
+
+      Rectangle {
+        width: parent.width
+        height: waitsHeader.implicitHeight + Style.space(6)
+        radius: Style.cornerRadius
+        color: waitsMouse.containsMouse ? Style.hoverFill : "transparent"
+
+        Plain {
+          id: waitsHeader
+          readonly property int totalWaits: Math.max(card.widget.waitsCount, card.widget.forYouWaits.length)
+          anchors.left: parent.left
+          anchors.leftMargin: Style.space(4)
+          anchors.right: waitsArrow.left
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.words.tn("card.for-you.waits", totalWaits).arg(Commons.I18n.formatNumber(totalWaits))
+          font.pixelSize: Style.font.bodySmall
+          opacity: card.faint
+        }
+        Plain {
+          id: waitsArrow
+          width: Math.max(implicitWidth, Style.font.bodySmall)
+          horizontalAlignment: Text.AlignHCenter
+          anchors.right: parent.right
+          anchors.rightMargin: Style.space(4)
+          anchors.verticalCenter: parent.verticalCenter
+          text: card.widget.forYouWaitsOpen ? "▴" : "▾"
+          font.pixelSize: Style.font.bodySmall
+          opacity: card.faint
+        }
+        MouseArea {
+          id: waitsMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: card.widget.forYouWaitsOpen = !card.widget.forYouWaitsOpen
+        }
+      }
+      Repeater {
+        model: card.widget.forYouWaitsOpen ? card.widget.forYouWaits : []
+
+        delegate: Item {
+          id: waitRow
+          required property var modelData
+          readonly property string metaText: {
+            var parts = [waitRow.modelData.id]
+            if (waitRow.modelData.status === "running") parts.push(card.words.t("card.for-you.waitRunning"))
+            if (waitRow.modelData.sources !== "") parts.push(waitRow.modelData.sources)
+            if (waitRow.modelData.expires !== "") parts.push(waitRow.modelData.expires)
+            return parts.join(" · ")
+          }
+          width: card.width
+          height: waitTextCol.implicitHeight + Style.space(6)
+
+          Column {
+            id: waitTextCol
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(4)
+            anchors.right: cancelWaitBtn.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
+            Plain {
+              width: parent.width
+              text: waitRow.modelData.when
+              font.pixelSize: Style.font.bodySmall
+              opacity: 0.9
+            }
+            Plain {
+              width: parent.width
+              text: waitRow.metaText
+              font.pixelSize: Style.font.caption
+              opacity: card.faint
+            }
+          }
+          Plain {
+            id: cancelWaitBtn
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(4)
+            anchors.verticalCenter: parent.verticalCenter
+            text: card.words.t("card.for-you.cancel")
+            font.pixelSize: Style.font.caption
+            opacity: cancelWaitMouse.containsMouse ? 1 : card.faint
+            MouseArea {
+              id: cancelWaitMouse
+              anchors.fill: parent
+              anchors.margins: -Style.space(4)
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: card.widget.cancelWait(waitRow.modelData.id)
+            }
+          }
+        }
+      }
+    }
+    Column {
       visible: card.widget.forYouActions.length > 0
       width: parent.width
       spacing: Style.space(2)

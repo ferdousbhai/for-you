@@ -24,10 +24,13 @@ pub const MAX_FALSE_TRIGGER_RISK: f64 = 0.20;
 pub const MAX_WAIT_RULES: usize = 100;
 pub const MAX_WHEN_LEN: usize = 500;
 pub const MAX_DO_PROMPT_LEN: usize = 2_000;
+pub const MAX_MODEL_LEN: usize = 120;
+pub const MAX_EXPIRES_DAYS: f64 = 365.0;
 pub const MAX_CHECKED_FPS_PER_RULE: usize = 512;
 pub const MAX_FIRED_FPS_PER_RULE: usize = 256;
 pub const ALLOWED_AGENTS: [&str; 4] = ["agy", "claude", "codex", "ghost"];
 const MAX_WAIT_BATCH_ITEMS: usize = 16;
+const MS_PER_DAY: f64 = 86_400_000.0;
 
 /// Where wait rules live: `waits.json` in the `for-you` data dir.
 pub fn path(data_dir: &Path) -> PathBuf {
@@ -41,6 +44,7 @@ pub enum WaitStatus {
     Running,
     Done,
     Cancelled,
+    Expired,
 }
 
 impl WaitStatus {
@@ -50,6 +54,7 @@ impl WaitStatus {
             Self::Running => "running",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
+            Self::Expired => "expired",
         }
     }
 }
@@ -101,6 +106,8 @@ pub struct WaitRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -117,6 +124,8 @@ pub struct WaitRule {
     pub created_at: i64,
     #[serde(rename = "updatedAt")]
     pub updated_at: i64,
+    #[serde(rename = "expiresAt", default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
     #[serde(rename = "checkedFingerprints", default, skip_serializing_if = "HashMap::is_empty")]
     pub checked_fingerprints: HashMap<String, i64>,
     #[serde(rename = "firedFingerprints", default, skip_serializing_if = "HashMap::is_empty")]
@@ -155,6 +164,9 @@ impl WaitRule {
         if let Some(agent) = &self.agent {
             map.insert("agent".into(), json!(agent));
         }
+        if let Some(model) = &self.model {
+            map.insert("model".into(), json!(model));
+        }
         if let Some(cmd) = &self.command {
             map.insert("command".into(), json!(cmd));
         }
@@ -166,6 +178,9 @@ impl WaitRule {
         }
         if !self.match_terms.is_empty() {
             map.insert("match".into(), json!(self.match_terms));
+        }
+        if let Some(exp) = self.expires_at {
+            map.insert("expiresAt".into(), json!(exp));
         }
         if let Some(at) = self.last_fired_at {
             map.insert("lastFiredAt".into(), json!(at));
@@ -197,6 +212,7 @@ pub struct CreateWait {
     pub when: String,
     pub do_prompt: Option<String>,
     pub agent: Option<String>,
+    pub model: Option<String>,
     pub command: Option<Vec<String>>,
     pub cwd: Option<String>,
     pub sources: Vec<String>,
@@ -204,6 +220,7 @@ pub struct CreateWait {
     pub min_confidence: f64,
     pub repeat: bool,
     pub include_existing: bool,
+    pub expires_at: Option<i64>,
 }
 
 fn clean_multiline(raw: &str, max_chars: usize) -> String {
@@ -311,6 +328,25 @@ pub fn parse_create_wait(body: &Map<String, Value>) -> Result<CreateWait, String
         }
     };
 
+    let model = match body.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.len() > MAX_MODEL_LEN || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+                return Err(format!("\"model\" must be 1-{MAX_MODEL_LEN} safe characters and cannot start with '-'."));
+            } else if command.is_some() {
+                return Err("\"model\" cannot be combined with \"command\".".to_string());
+            } else if agent.as_deref() == Some("ghost") {
+                return Err("\"model\" is not supported with agent \"ghost\".".to_string());
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => return Err("\"model\" must be a string.".to_string()),
+    };
+
     let cwd = body.get("cwd").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
     let sources = parse_string_list(body.get("sources").or_else(|| body.get("source")), "sources")?;
@@ -324,10 +360,26 @@ pub fn parse_create_wait(body: &Map<String, Value>) -> Result<CreateWait, String
             .ok_or_else(|| format!("\"minConfidence\" must be between {MIN_CONFIDENCE_FLOOR:.2} and 1.00."))?,
     };
 
+    let expires_at = if let Some(raw_days) = body.get("expiresDays").or_else(|| body.get("expires")).filter(|v| !v.is_null()) {
+        let days = raw_days
+            .as_f64()
+            .filter(|d| d.is_finite() && *d > 0.0 && *d <= MAX_EXPIRES_DAYS)
+            .ok_or_else(|| format!("\"expiresDays\" must be greater than 0 and at most {MAX_EXPIRES_DAYS:.0} days."))?;
+        Some(clock::now_ms().saturating_add((days * MS_PER_DAY).round() as i64))
+    } else if let Some(raw_at) = body.get("expiresAt").filter(|v| !v.is_null()) {
+        let ts = raw_at
+            .as_i64()
+            .filter(|t| *t > clock::now_ms())
+            .ok_or_else(|| "\"expiresAt\" must be a future Unix millisecond timestamp.".to_string())?;
+        Some(ts)
+    } else {
+        None
+    };
+
     let repeat = body.get("repeat").and_then(Value::as_bool).unwrap_or(false);
     let include_existing = body.get("includeExisting").and_then(Value::as_bool).unwrap_or(false);
 
-    Ok(CreateWait { id, when, do_prompt, agent, command, cwd, sources, match_terms, min_confidence, repeat, include_existing })
+    Ok(CreateWait { id, when, do_prompt, agent, model, command, cwd, sources, match_terms, min_confidence, repeat, include_existing, expires_at })
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -399,6 +451,11 @@ impl WaitStore {
                 rule.updated_at = now;
                 recovered = true;
             }
+            if rule.status == WaitStatus::Waiting && rule.expires_at.is_some_and(|exp| exp <= now) {
+                rule.status = WaitStatus::Expired;
+                rule.updated_at = now;
+                recovered = true;
+            }
         }
         let store = Self { file, logger, rules: Mutex::new(loaded) };
         if recovered {
@@ -418,6 +475,24 @@ impl WaitStore {
         {
             log.warn("failed to persist waits.json", json!({ "path": self.file.display().to_string(), "error": err.to_string() }));
         }
+    }
+
+    /// Transition any `Waiting` rules past `expires_at` to `Expired`; returns how many expired.
+    pub fn expire_due(&self) -> usize {
+        let now = clock::now_ms();
+        let mut guard = self.rules.lock().unwrap();
+        let mut expired = 0usize;
+        for rule in guard.iter_mut() {
+            if rule.status == WaitStatus::Waiting && rule.expires_at.is_some_and(|exp| exp <= now) {
+                rule.status = WaitStatus::Expired;
+                rule.updated_at = now;
+                expired += 1;
+            }
+        }
+        if expired > 0 {
+            self.save_locked(&guard);
+        }
+        expired
     }
 
     pub fn active_count(&self) -> usize {
@@ -458,6 +533,7 @@ impl WaitStore {
             when: req.when,
             do_prompt: req.do_prompt,
             agent: req.agent,
+            model: req.model,
             command: req.command,
             cwd: req.cwd,
             sources: req.sources,
@@ -467,6 +543,7 @@ impl WaitStore {
             status: WaitStatus::Waiting,
             created_at: now,
             updated_at: now,
+            expires_at: req.expires_at,
             checked_fingerprints,
             fired_fingerprints: HashMap::new(),
             fire_count: 0,
@@ -501,6 +578,13 @@ impl WaitStore {
                 rule.last_error = None;
                 rule.last_exit_code = None;
             }
+            if rule.status == WaitStatus::Expired
+                && let Some(old_exp) = rule.expires_at
+                && old_exp <= now
+            {
+                let ttl = old_exp.saturating_sub(rule.created_at).max(MS_PER_DAY as i64);
+                rule.expires_at = Some(now.saturating_add(ttl));
+            }
             if rule.status != WaitStatus::Running {
                 rule.status = WaitStatus::Waiting;
                 rule.updated_at = now;
@@ -523,6 +607,7 @@ impl WaitStore {
         decide: &impl Fn(&DecisionRequest, &Abort) -> Result<DecisionResponse, String>,
         abort: &Abort,
     ) -> WaitEvalOutcome {
+        let _ = self.expire_due();
         let waiting_rules: Vec<WaitRule> = {
             let guard = self.rules.lock().unwrap();
             guard.iter().filter(|r| r.status == WaitStatus::Waiting).cloned().collect()
@@ -888,6 +973,7 @@ pub fn build_wait_command_argv(template: &[String], rule: &WaitRule, item: &Matc
             .replace("{waitId}", &rule.id)
             .replace("{when}", &rule.when)
             .replace("{do}", rule.do_prompt.as_deref().unwrap_or(""))
+            .replace("{model}", rule.model.as_deref().unwrap_or(""))
             .replace("{source}", &item.source)
             .replace("{from}", &item.from)
             .replace("{title}", &item.title)
@@ -904,15 +990,54 @@ pub fn build_wait_command_argv(template: &[String], rule: &WaitRule, item: &Matc
     argv
 }
 
-/// Resolve the default headless argv template for a named agent harness (`agy`, `claude`, `codex`, `ghost`).
-pub fn named_agent_wait_argv(agent: &str) -> Option<Vec<String>> {
+/// Resolve the default headless argv template for a named agent harness (`agy`, `claude`, `codex`, `ghost`),
+/// injecting `--model <model>` when requested for harnesses that support it.
+pub fn named_agent_wait_argv_with_model(agent: &str, model: Option<&str>) -> Option<Vec<String>> {
+    let m = model.map(str::trim).filter(|s| !s.is_empty());
     match agent {
-        "agy" => Some(vec!["agy".into(), "--mode".into(), "auto".into(), "-p".into(), "{prompt}".into()]),
-        "claude" => Some(vec!["claude".into(), "-p".into(), "{prompt}".into()]),
-        "codex" => Some(vec!["codex".into(), "exec".into(), "{prompt}".into()]),
-        "ghost" => Some(vec!["ghost".into(), "say".into(), "--aside".into(), "-q".into(), "--".into(), "{prompt}".into()]),
+        "agy" => {
+            let mut argv = vec!["agy".into(), "--mode".into(), "auto".into()];
+            if let Some(model) = m {
+                argv.push("--model".into());
+                argv.push(model.into());
+            }
+            argv.push("-p".into());
+            argv.push("{prompt}".into());
+            Some(argv)
+        }
+        "claude" => {
+            let mut argv = vec!["claude".into()];
+            if let Some(model) = m {
+                argv.push("--model".into());
+                argv.push(model.into());
+            }
+            argv.push("-p".into());
+            argv.push("{prompt}".into());
+            Some(argv)
+        }
+        "codex" => {
+            let mut argv = vec!["codex".into(), "exec".into()];
+            if let Some(model) = m {
+                argv.push("--model".into());
+                argv.push(model.into());
+            }
+            argv.push("{prompt}".into());
+            Some(argv)
+        }
+        "ghost" => {
+            if m.is_some() {
+                return None;
+            }
+            Some(vec!["ghost".into(), "say".into(), "--aside".into(), "-q".into(), "--".into(), "{prompt}".into()])
+        }
         _ => None,
     }
+}
+
+/// Resolve the default headless argv template for a named agent harness without a model override.
+#[cfg(test)]
+pub fn named_agent_wait_argv(agent: &str) -> Option<Vec<String>> {
+    named_agent_wait_argv_with_model(agent, None)
 }
 
 #[cfg(test)]
@@ -951,6 +1076,7 @@ mod tests {
                     when: "Shopify approved org 257173878 for Catalog API payouts".into(),
                     do_prompt: Some("Wire SHOPIFY_CATALOG_ID on upgraded-living".into()),
                     agent: Some("agy".into()),
+                    model: None,
                     command: None,
                     cwd: Some("~/Work/software-companies".into()),
                     sources: vec!["hey".into(), "gmail".into()],
@@ -958,6 +1084,7 @@ mod tests {
                     min_confidence: 0.85,
                     repeat: false,
                     include_existing: false,
+                    expires_at: None,
                 },
                 std::slice::from_ref(&old_email.fingerprint),
             )
@@ -1051,6 +1178,7 @@ mod tests {
                     when: "Approval received".into(),
                     do_prompt: None,
                     agent: None,
+                    model: None,
                     command: Some(vec!["true".into()]),
                     cwd: None,
                     sources: Vec::new(),
@@ -1058,6 +1186,7 @@ mod tests {
                     min_confidence: 0.80,
                     repeat: false,
                     include_existing: true,
+                    expires_at: None,
                 },
                 &[],
             )
@@ -1097,6 +1226,7 @@ mod tests {
                     when: "Event".into(),
                     do_prompt: Some("Handle".into()),
                     agent: None,
+                    model: None,
                     command: None,
                     cwd: None,
                     sources: Vec::new(),
@@ -1104,6 +1234,7 @@ mod tests {
                     min_confidence: 0.85,
                     repeat: false,
                     include_existing: true,
+                    expires_at: None,
                 },
                 &[],
             )
@@ -1129,6 +1260,7 @@ mod tests {
                     when: "Approved".into(),
                     do_prompt: Some("Handle".into()),
                     agent: Some("agy".into()),
+                    model: None,
                     command: None,
                     cwd: None,
                     sources: Vec::new(),
@@ -1136,6 +1268,7 @@ mod tests {
                     min_confidence: 0.85,
                     repeat: false,
                     include_existing: true,
+                    expires_at: None,
                 },
                 &[],
             )
@@ -1155,6 +1288,57 @@ mod tests {
         assert!(retried.last_error.is_none());
         assert!(!retried.fired_fingerprints.contains_key("fp-fail"));
         assert!(!retried.checked_fingerprints.contains_key("fp-fail"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_override_and_expiry_lifecycle_work_end_to_end() {
+        assert_eq!(
+            named_agent_wait_argv_with_model("agy", Some("Gemini Carbon (Low)")).unwrap(),
+            vec!["agy", "--mode", "auto", "--model", "Gemini Carbon (Low)", "-p", "{prompt}"]
+        );
+        assert_eq!(named_agent_wait_argv_with_model("claude", Some("sonnet")).unwrap(), vec!["claude", "--model", "sonnet", "-p", "{prompt}"]);
+        assert_eq!(named_agent_wait_argv_with_model("codex", Some("o4-mini")).unwrap(), vec!["codex", "exec", "--model", "o4-mini", "{prompt}"]);
+        assert!(named_agent_wait_argv_with_model("ghost", Some("any")).is_none());
+
+        let bad_ghost = json!({ "when": "X", "do": "Y", "agent": "ghost", "model": "fast" });
+        assert!(parse_create_wait(bad_ghost.as_object().unwrap()).is_err());
+        let bad_exp = json!({ "when": "X", "do": "Y", "expiresDays": 0 });
+        assert!(parse_create_wait(bad_exp.as_object().unwrap()).is_err());
+
+        let dir = std::env::temp_dir().join(format!("for-you-wait-expire-{}", crate::random::uuid()));
+        let store = WaitStore::open(path(&dir), None);
+        let past = clock::now_ms() - 1_000;
+        store
+            .add(
+                CreateWait {
+                    id: Some("expiring".into()),
+                    when: "Old event".into(),
+                    do_prompt: Some("Handle".into()),
+                    agent: Some("agy".into()),
+                    model: Some("Gemini Carbon (Low)".into()),
+                    command: None,
+                    cwd: None,
+                    sources: Vec::new(),
+                    match_terms: Vec::new(),
+                    min_confidence: 0.85,
+                    repeat: false,
+                    include_existing: true,
+                    expires_at: Some(past),
+                },
+                &[],
+            )
+            .unwrap();
+        assert_eq!(store.expire_due(), 1);
+        let expired = store.get("expiring").unwrap();
+        assert_eq!(expired.status, WaitStatus::Expired);
+        assert!(!expired.is_active());
+        assert_eq!(store.active_count(), 0);
+
+        // Re-arming via --undo refreshes expires_at into the future and returns it to Waiting.
+        let rearmed = store.set_cancelled("expiring", true).unwrap();
+        assert_eq!(rearmed.status, WaitStatus::Waiting);
+        assert!(rearmed.expires_at.is_some_and(|exp| exp > clock::now_ms()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

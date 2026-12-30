@@ -264,11 +264,11 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "wait",
-            "wait [list [--all] | add <when> (--do <prompt> [--agent <name>] | -- <cmd...>) [--source <csv>] [--match <csv>] [--cwd <dir>] [--confidence <0.5-1>] [--repeat] [--include-existing] [--id <id>] | remove <id> [--undo] | test <id>] [--json] [-q]",
+            "wait [list [--all] | add <when> (--do <prompt> [--agent <name>] [--model <name>] | -- <cmd...>) [--source <csv>] [--match <csv>] [--cwd <dir>] [--confidence <0.5-1>] [--expires <days>] [--repeat] [--include-existing] [--id <id>] | remove <id> [--undo] | test <id>] [--json] [-q]",
             "Wait for an incoming condition X via the decision model, then run Y.",
-            "for-you wait add \"Shopify approved payouts\" --match shopify --do \"Wire SHOPIFY_CATALOG_ID\"",
+            "for-you wait add \"Shopify approved payouts\" --match shopify --expires 60 --do \"Wire SHOPIFY_CATALOG_ID\"",
             &["all", "repeat", "include-existing", "undo"],
-            &["do", "agent", "cwd", "source", "match", "confidence", "id"],
+            &["do", "agent", "model", "cwd", "source", "match", "confidence", "expires", "id"],
             wait::wait_command,
         ),
         command(
@@ -1262,6 +1262,10 @@ mod tests {
             "shopify",
             "--agent",
             "agy",
+            "--model",
+            "Gemini Carbon (Low)",
+            "--expires",
+            "45",
             "--do",
             "Wire SHOPIFY_CATALOG_ID",
             "--json",
@@ -1270,6 +1274,8 @@ mod tests {
         let w1: Value = serde_json::from_str(&out1).unwrap();
         assert_eq!(w1["wait"]["id"], "shopify-payout");
         assert_eq!(w1["wait"]["agent"], "agy");
+        assert_eq!(w1["wait"]["model"], "Gemini Carbon (Low)");
+        assert!(w1["wait"]["expiresAt"].as_i64().is_some_and(|exp| exp > crate::clock::now_ms()));
 
         let (c2, out2, err2) =
             run_cli(&["wait", "add", "PR merged", "--id", "pr-hook", "--source", "github", "--repeat", "--", "/bin/echo", "merged:{title}"]);

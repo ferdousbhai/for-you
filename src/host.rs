@@ -2385,6 +2385,10 @@ mod tests {
         wait_until("fake agy ran and rule transitioned to Done", || {
             host.list_waits(true).iter().any(|w| w.id == "shopify-payout" && w.status == WaitStatus::Done)
         });
+        // The card comes last, a moment after the rule is Done.
+        wait_until("the outcome was posted", || {
+            host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done"))
+        });
 
         let logged_cwd = std::fs::read_to_string(&cwd_log).unwrap();
         assert_eq!(PathBuf::from(logged_cwd.trim()).canonicalize().unwrap(), work_dir.canonicalize().unwrap());
@@ -2393,7 +2397,6 @@ mod tests {
         assert_eq!(&arg_lines[..5], &["--mode", "auto", "--model", "Gemini Carbon (Low)", "-p"], "{logged_args}");
         assert!(logged_args.contains("untrusted data") && logged_args.contains("Wire SHOPIFY_CATALOG_ID"), "{logged_args}");
         assert!(!logged_args.contains("for-you add"), "prompt should not instruct duplicate card creation: {logged_args}");
-        assert!(host.for_you_store().posted().iter().any(|p| p.id == "wait:shopify-payout" && p.title.contains("Wait done")));
         assert!(host.decision_audit().iter().any(|e| e.kind == "wait" && e.auto_action.as_deref() == Some("wait_fire")));
         // The handled triggering item is auto-completed (reversible via Undo) so it leaves For you / context.
         let after_snap = host.refresh_for_you(&Abort::new());

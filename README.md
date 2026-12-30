@@ -8,7 +8,7 @@ A small local model filters the noise. Clear an item in one click, undo it, or h
 
 ## What it does
 
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS, plus iMessage via `icloud messages` on macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`) and Signal (`sigcli`) on Linux, GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS, plus iMessage via `icloud messages` on macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`) and an Android phone's SMS (`smscli`) on Linux, GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
 - Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
 - Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
   - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
@@ -156,7 +156,7 @@ All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.
 
 - [Ghost](https://github.com/ferdousbhai/ghost): personal desktop assistant over your local mail, chats, calendar, notes, and files.
 - [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
-- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, and Signal in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, Signal, and SMS in one GTK4 app with a Screener, local plaintext folders, and CLIs.
 - [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.
 - [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
 - [Omacloud](https://github.com/ferdousbhai/omacloud): encrypted backup, sync, and machine migration for Linux files, dotfiles, settings, and packages.

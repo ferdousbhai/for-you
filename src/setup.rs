@@ -110,6 +110,21 @@ pub const APPS: &[AppSpec] = &[
         macos_only: false,
     },
     AppSpec {
+        id: "android-sms",
+        group: "chats",
+        label: "SMS (Android)",
+        cli: "smscli",
+        aliases: &["smscli", "texts"],
+        sync_service: Some("smscli-sync"),
+        install: InstallKind::MessagesPkg("smscli"),
+        auth_hint: "smscli auth && systemctl --user enable --now smscli-sync",
+        auth_argv: &["smscli", "auth"],
+        oauth_url: None,
+        event_names: &["sms"],
+        source_names: &[],
+        macos_only: false,
+    },
+    AppSpec {
         id: "icloud",
         group: "mail",
         label: "iCloud (Mail, Calendar, Reminders, Notes)",
@@ -273,7 +288,13 @@ pub fn parse_app_selection(raw: &str, offered: &[&'static AppSpec], ready_ids: &
                 .and_then(|idx| offered.get(idx).copied())
                 .ok_or_else(|| format!("Unknown app number \"{part}\": pick numbers from 1 to {} or app names.", offered.len()))?
         } else {
-            let spec = find_app(part).ok_or_else(|| format!("Unknown app \"{part}\". Available apps: {}.", available()))?;
+            // "sms" is Apple's Messages on a Mac and an Android phone's texts elsewhere: whichever is offered here.
+            let here = |spec: &&'static AppSpec| offered.iter().any(|a| a.id == spec.id);
+            let spec = find_app(part)
+                .filter(here)
+                .or_else(|| offered.iter().copied().find(|a| a.event_names.contains(&part.to_ascii_lowercase().as_str())))
+                .or_else(|| find_app(part))
+                .ok_or_else(|| format!("Unknown app \"{part}\". Available apps: {}.", available()))?;
             if !offered.iter().any(|a| a.id == spec.id) {
                 return Err(format!("\"{part}\" isn't available on this computer. Available apps: {}.", available()));
             }
@@ -293,6 +314,7 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
         "whatsapp" => BTreeMap::from([("whatsapp".into(), v(&["wacli", "watch", "--include-mine"]))]),
         "telegram" => BTreeMap::from([("telegram".into(), v(&["tgcli", "watch", "--include-mine"]))]),
         "signal" => BTreeMap::from([("signal".into(), v(&["sigcli", "watch", "--include-mine"]))]),
+        "android-sms" => BTreeMap::from([("sms".into(), v(&["smscli", "watch", "--include-mine"]))]),
         "icloud" => BTreeMap::from([
             ("icloud-mail".into(), v(&["icloud", "mail", "watch"])),
             ("icloud-calendar".into(), v(&["icloud", "calendar", "watch"])),
@@ -716,7 +738,7 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
     }
 
     let (authenticated, sync_running, detail) = match spec.id {
-        "whatsapp" | "telegram" | "signal" => probe_messages_doctor(spec.cli, env),
+        "whatsapp" | "telegram" | "signal" | "android-sms" => probe_messages_doctor(spec.cli, env),
         "icloud" => match run_quick(&["icloud", "auth", "status", "--json"], env) {
             Some((_, stdout, _)) => match serde_json::from_str::<Value>(&stdout) {
                 Ok(v) if v["data"]["mode"].as_str() == Some("macos_local") => (false, None, "macOS uses native Apple adapters".to_string()),
@@ -817,7 +839,7 @@ pub fn is_macos_host(env: &Env) -> bool {
 /// Probe relevant companion apps in parallel (<400 ms typical).
 /// macOS-only native Apple adapters are always shown on macOS, and are also probed on non-macOS
 /// hosts when the macOS `icloud` helper (`mode: "macos_local"`) is on `PATH` or already wired in `config.json`.
-/// WhatsApp, Telegram and Signal have no macOS packages, so macOS lists them only when already installed or configured.
+/// WhatsApp, Telegram, Signal and SMS have no macOS packages, so macOS lists them only when already installed or configured.
 pub fn probe_apps(env: &Env, home: &Path) -> Vec<AppStatus> {
     let cfg_path = config::config_path(env, home);
     let configured_events: BTreeSet<String> = config::read_events(&cfg_path).unwrap_or_default().into_keys().collect();
@@ -1230,9 +1252,13 @@ mod tests {
     fn parse_app_selection_accepts_names_aliases_numbers_and_keywords() {
         let offered: Vec<&AppSpec> = APPS.iter().collect();
         let ready = vec!["whatsapp".to_string(), "github".to_string()];
-        assert_eq!(parse_app_selection("1, 8, wacli", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
+        assert_eq!(parse_app_selection("1, 9, wacli", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
         assert_eq!(parse_app_selection("ready", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
         assert_eq!(parse_app_selection("none", &offered, &ready).unwrap().len(), 0);
+        assert_eq!(parse_app_selection("sms", &offered, &ready).unwrap()[0].id, "imessage");
+        let linux: Vec<&AppSpec> = APPS.iter().filter(|a| !a.macos_only).collect();
+        assert_eq!(parse_app_selection("SMS", &linux, &ready).unwrap()[0].id, "android-sms");
+        assert!(parse_app_selection("imessage", &linux, &ready).unwrap_err().contains("isn't available"));
         assert_eq!(parse_app_selection("all", &offered, &ready).unwrap().len(), APPS.len());
         assert_eq!(
             parse_app_selection("gwscli,cmail,gh", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(),
@@ -1406,6 +1432,7 @@ esac
         assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
         assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
         assert_eq!(find_app("sms").map(|a| a.id), Some("imessage"));
+        assert_eq!(find_app("smscli").map(|a| a.id), Some("android-sms"));
         assert_eq!(find_app("apple-tasks").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("reminders-app").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));
@@ -1468,7 +1495,7 @@ esac
         let mut stubs_only = env.clone();
         stubs_only.insert("PATH".into(), bin.to_string_lossy().into_owned());
         let statuses = probe_apps(&stubs_only, &dir);
-        for id in ["whatsapp", "telegram", "signal"] {
+        for id in ["whatsapp", "telegram", "signal", "android-sms"] {
             assert!(statuses.iter().all(|s| s.spec.id != id), "macOS must not offer {id}");
         }
         let offered: Vec<&AppSpec> = statuses.iter().map(|s| s.spec).collect();

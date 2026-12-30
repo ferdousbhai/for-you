@@ -23,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Native apps supporting `<app> open <id>`.
-pub const OPEN_APPS: [&str; 6] = ["cloudmail", "icloud", "lastbook", "sigcli", "tgcli", "wacli"];
+pub const OPEN_APPS: [&str; 7] = ["cloudmail", "icloud", "lastbook", "sigcli", "smscli", "tgcli", "wacli"];
 
 /// Where clicking a For you item opens it locally.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +221,7 @@ pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &s
                 event_id.to_string()
             }
         }
-        "wacli" | "tgcli" | "sigcli" => {
+        "wacli" | "tgcli" | "sigcli" | "smscli" => {
             if raw_id.contains('/') {
                 raw_id.to_string()
             } else if let Some(account) = object.get("account").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
@@ -1476,7 +1476,7 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> (Vec
 /// Extract `<account>/<thread>` from a messaging CLI's `open_id` (`<account>/<thread>#<msg_id>`).
 fn chat_thread_key(item: &InboxItem) -> Option<&str> {
     let app = item.app.as_deref()?;
-    if !matches!(app, "wacli" | "tgcli" | "sigcli") {
+    if !matches!(app, "wacli" | "tgcli" | "sigcli" | "smscli") {
         return None;
     }
     let open_id = item.open_id.as_deref()?;
@@ -2173,7 +2173,7 @@ fn days_between_ymd(from_ymd: &str, to_ymd: &str) -> Option<i64> {
 }
 
 fn is_live_chat_item(item: &ForYouItem) -> bool {
-    matches!(item.source.as_str(), "whatsapp" | "telegram" | "signal")
+    matches!(item.source.as_str(), "whatsapp" | "telegram" | "signal" | "sms")
         || (item.kind == "inbox"
             && !matches!(item.source.as_str(), "mail" | "cloudmail" | "icloud-mail" | "hey" | "calendar" | "icloud-cal" | "reminders"))
 }

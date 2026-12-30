@@ -1,6 +1,6 @@
 ---
 name: for-you
-description: Set up and triage cross-app attention items (Gmail/Calendar, unified iCloud & macOS Apple apps, HEY, Cloudmail, WhatsApp, Telegram, Signal, GitHub, optional local Reminders) using a local 0.8B or Google decision model via `for-you`. Use when checking what needs attention, reviewing open items, running reversible actions/undo, posting worker outcomes, classifying batches, or configuring optional apps and decision models.
+description: Set up and triage cross-app attention items (Gmail/Calendar, unified iCloud & macOS Apple apps, HEY, Cloudmail, WhatsApp, Telegram, Signal, SMS, GitHub, optional local Reminders) using a local 0.8B or Google decision model via `for-you`. Use when checking what needs attention, reviewing open items, running reversible actions/undo, posting worker outcomes, classifying batches, or configuring optional apps and decision models.
 ---
 
 # For you (`for-you`)
@@ -39,6 +39,6 @@ Every app is optional; never install unused tools or ask for passwords, QR codes
 1. Inspect read-only: `for-you setup --status --json` (if `ghostImportAvailable.available` is `true`, offer `for-you setup --import-ghost`).
 2. Preview plan: `for-you setup --apps <csv|ready|none> --decision <local|google|google/gemini-decision-*|none> --plan --json`.
 3. Apply: re-run with `--yes --json` (add `--no-reminders` to skip `~/Documents/Reminders/*.md`; `~/Documents/Notes/` is never auto-scanned). For any `pendingInstallTerminalCommand`, `needsAuth[].terminalAuthCommand`, or Google AI Studio key (`~/.config/for-you/gemini-api-key`, mode `0600`), let the owner complete it in a terminal, then re-run `for-you setup --apps <csv> --yes --json`.
-- **Apps:** `gmail` (`gwscli`), `icloud` (Linux Mail/Calendar/Reminders/Notes), `imessage` / `apple-mail` / `apple-reminders` / `apple-calendar` (macOS unified `icloud`), `hey`, `cloudmail`, `whatsapp` (`wacli`) / `telegram` (`tgcli`) / `signal` (`sigcli`) (Linux), `github` (`gh`).
+- **Apps:** `gmail` (`gwscli`), `icloud` (Linux Mail/Calendar/Reminders/Notes), `imessage` / `apple-mail` / `apple-reminders` / `apple-calendar` (macOS unified `icloud`), `hey`, `cloudmail`, `whatsapp` (`wacli`) / `telegram` (`tgcli`) / `signal` (`sigcli`) / `android-sms` (`smscli`) (Linux), `github` (`gh`).
 - **Decision models:** local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai` or `LLAMA_DECISION_BASE_URL`, private/offline; manage with `--decision update` / `--decision remove`), cloud `google/gemini-decision-2` (zero download/RAM, free AI Studio tier, sends item previews to Google), or `none` (unfiltered).
 - **Config (`~/.config/for-you/config.json`):** `forYou.batchSettleSeconds` (`20`), `forYou.batchMaxWaitSeconds` (`600`), `agentCommand`, `forYou.autoReviewAt`, `forYou.autoReviewCommand` (`{prompt}` substitution).

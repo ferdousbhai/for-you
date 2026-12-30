@@ -1,8 +1,8 @@
 # For you
 
-One list of what needs you, from your mail, chats, calendar, GitHub and reminders.
+**[ferdousbhai.com/for-you](https://ferdousbhai.com/for-you)** · Your local AI chief of staff across mail, chats, calendar, GitHub, and reminders on [Omarchy](https://omarchy.org), Arch Linux, and Apple Silicon macOS.
 
-A small local model filters the noise. Clear an item in one click, undo it, or hand it to Claude Code, Codex, `agy` or [Ghost](https://github.com/ferdousbhai/ghost). Runs on [Omarchy](https://omarchy.org), Arch Linux and macOS (Apple Silicon).
+One unified inbox and AI inbox triage daemon (`for-youd`) with an Omarchy bar notification widget, CLI, and agent skill. A `774 MiB` local CPU model (`ghost-decision-0.8b` via `llama.cpp`, or opt-in cloud Gemini) mutes the noise so raw inbox firehoses never burn coding-agent tokens. Clear items in one click with a full undo ledger, or set decision-gated triggers (`for-you wait`) that wake Claude Code, Codex, `agy`, [Ghost](https://ferdousbhai.com/ghost), or any script when real events hit.
 
 ![For you: cross-app triage in the Omarchy bar with local ghost-decision-0.8b, 1-click actions, and undo](docs/preview.webp)
 
@@ -157,7 +157,7 @@ Apache-2.0 ([LICENSE](LICENSE)).
 
 All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.com):
 
-- [Ghost](https://github.com/ferdousbhai/ghost): personal desktop assistant over your local mail, chats, calendar, notes, and files.
+- [Ghost](https://ferdousbhai.com/ghost) ([GitHub](https://github.com/ferdousbhai/ghost)): local-first personal AI assistant for Omarchy, Linux, and Apple Silicon macOS over your mail, chats, calendar, notes, photos, and files, running on local models or your existing AI subscriptions.
 - [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
 - [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, Signal, and SMS in one GTK4 app with a Screener, local plaintext folders, and CLIs.
 - [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.

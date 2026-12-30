@@ -110,18 +110,33 @@ pub const APPS: &[AppSpec] = &[
         macos_only: false,
     },
     AppSpec {
-        id: "android-sms",
+        id: "google-messages",
         group: "chats",
-        label: "SMS (Android)",
-        cli: "smscli",
-        aliases: &["smscli", "texts"],
-        sync_service: Some("smscli-sync"),
-        install: InstallKind::MessagesPkg("smscli"),
-        auth_hint: "smscli auth && systemctl --user enable --now smscli-sync",
-        auth_argv: &["smscli", "auth"],
+        label: "Google Messages (Android)",
+        cli: "gmsgcli",
+        aliases: &["gmsgcli", "smscli", "sms", "texts", "android-sms"],
+        sync_service: Some("gmsgcli-sync"),
+        install: InstallKind::MessagesPkg("gmsgcli"),
+        auth_hint: "gmsgcli auth && systemctl --user enable --now gmsgcli-sync",
+        auth_argv: &["gmsgcli", "auth"],
         oauth_url: None,
-        event_names: &["sms"],
+        event_names: &["google-messages"],
         source_names: &[],
+        macos_only: false,
+    },
+    AppSpec {
+        id: "imessage",
+        group: "chats",
+        label: "iMessage",
+        cli: "imsgcli",
+        aliases: &["imsgcli", "messages", "apple-messages"],
+        sync_service: Some("imsgcli-sync"),
+        install: InstallKind::MessagesPkg("imsgcli"),
+        auth_hint: "imsgcli auth && systemctl --user enable --now imsgcli-sync",
+        auth_argv: &["imsgcli", "auth"],
+        oauth_url: None,
+        event_names: &["imessage"],
+        source_names: &["imessage"], // before imsgcli: `icloud messages`
         macos_only: false,
     },
     AppSpec {
@@ -198,21 +213,6 @@ pub const APPS: &[AppSpec] = &[
         event_names: &[],
         source_names: &["github", "github-prs"],
         macos_only: false,
-    },
-    AppSpec {
-        id: "imessage",
-        group: "chats",
-        label: "iMessage & SMS (Apple Messages)",
-        cli: "smscli",
-        aliases: &["messages", "sms", "apple-messages"],
-        sync_service: Some("smscli-sync"),
-        install: InstallKind::MessagesPkg("smscli"),
-        auth_hint: "smscli auth --iphone && systemctl --user enable --now smscli-sync",
-        auth_argv: &["smscli", "auth", "--iphone"],
-        oauth_url: None,
-        event_names: &["sms"],
-        source_names: &["imessage"], // before smscli read Messages: `icloud messages`
-        macos_only: true,
     },
     AppSpec {
         id: "apple-mail",
@@ -301,13 +301,7 @@ pub fn parse_app_selection(raw: &str, offered: &[&'static AppSpec], ready_ids: &
                 .and_then(|idx| offered.get(idx).copied())
                 .ok_or_else(|| format!("Unknown app number \"{part}\": pick numbers from 1 to {} or app names.", offered.len()))?
         } else {
-            // "sms" is Apple's Messages on a Mac and an Android phone's texts elsewhere: whichever is offered here.
-            let here = |spec: &&'static AppSpec| offered.iter().any(|a| a.id == spec.id);
-            let spec = find_app(part)
-                .filter(here)
-                .or_else(|| offered.iter().copied().find(|a| a.event_names.contains(&part.to_ascii_lowercase().as_str())))
-                .or_else(|| find_app(part))
-                .ok_or_else(|| format!("Unknown app \"{part}\". Available apps: {}.", available()))?;
+            let spec = find_app(part).ok_or_else(|| format!("Unknown app \"{part}\". Available apps: {}.", available()))?;
             if !offered.iter().any(|a| a.id == spec.id) {
                 return Err(format!("\"{part}\" isn't available on this computer. Available apps: {}.", available()));
             }
@@ -327,7 +321,8 @@ pub fn default_events_for(app_id: &str) -> BTreeMap<String, Vec<String>> {
         "whatsapp" => BTreeMap::from([("whatsapp".into(), v(&["wacli", "watch", "--include-mine"]))]),
         "telegram" => BTreeMap::from([("telegram".into(), v(&["tgcli", "watch", "--include-mine"]))]),
         "signal" => BTreeMap::from([("signal".into(), v(&["sigcli", "watch", "--include-mine"]))]),
-        "android-sms" | "imessage" => BTreeMap::from([("sms".into(), v(&["smscli", "watch", "--include-mine"]))]),
+        "google-messages" => BTreeMap::from([("google-messages".into(), v(&["gmsgcli", "watch", "--include-mine"]))]),
+        "imessage" => BTreeMap::from([("imessage".into(), v(&["imsgcli", "watch", "--include-mine"]))]),
         "icloud" => BTreeMap::from([
             ("icloud-mail".into(), v(&["icloud", "mail", "watch"])),
             ("icloud-calendar".into(), v(&["icloud", "calendar", "watch"])),
@@ -721,8 +716,7 @@ fn run_quick(argv: &[&str], env: &Env) -> Option<(i32, String, String)> {
     Some((res.code?, out, res.stderr))
 }
 
-/// `iphone` picks smscli's iPhone or Android accounts.
-fn probe_messages_doctor(cli: &str, iphone: Option<bool>, env: &Env) -> (bool, Option<bool>, String) {
+fn probe_messages_doctor(cli: &str, env: &Env) -> (bool, Option<bool>, String) {
     let Some((code, stdout, _)) = run_quick(&[cli, "doctor", "--json"], env) else {
         return (false, None, "check timed out".to_string());
     };
@@ -730,10 +724,7 @@ fn probe_messages_doctor(cli: &str, iphone: Option<bool>, env: &Env) -> (bool, O
         return (false, None, if code == 0 { "not linked".into() } else { "check failed".into() });
     };
     let accounts = parsed["data"]["accounts"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let linked = accounts
-        .iter()
-        .filter(|a| a["linked"] == Value::Bool(true) && iphone.is_none_or(|want| a["iphone"].as_bool().unwrap_or(false) == want))
-        .count();
+    let linked = accounts.iter().filter(|a| a["linked"] == Value::Bool(true)).count();
     let sync = parsed["data"]["sync_running"].as_bool();
     if linked == 0 {
         (false, sync, "not linked".to_string())
@@ -753,9 +744,7 @@ fn probe_one_app(spec: &'static AppSpec, env: &Env, configured_events: &BTreeSet
     }
 
     let (authenticated, sync_running, detail) = match spec.id {
-        "whatsapp" | "telegram" | "signal" => probe_messages_doctor(spec.cli, None, env),
-        "android-sms" => probe_messages_doctor(spec.cli, Some(false), env),
-        "imessage" => probe_messages_doctor(spec.cli, Some(true), env),
+        "whatsapp" | "telegram" | "signal" | "google-messages" | "imessage" => probe_messages_doctor(spec.cli, env),
         "icloud" => match run_quick(&["icloud", "auth", "status", "--json"], env) {
             Some((_, stdout, _)) => match serde_json::from_str::<Value>(&stdout) {
                 Ok(v) if v["data"]["mode"].as_str() == Some("macos_local") => (false, None, "macOS uses native Apple adapters".to_string()),
@@ -1260,13 +1249,13 @@ mod tests {
     fn parse_app_selection_accepts_names_aliases_numbers_and_keywords() {
         let offered: Vec<&AppSpec> = APPS.iter().collect();
         let ready = vec!["whatsapp".to_string(), "github".to_string()];
-        assert_eq!(parse_app_selection("1, 9, wacli", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
+        assert_eq!(parse_app_selection("1, 10, wacli", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
         assert_eq!(parse_app_selection("ready", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(), ["whatsapp", "github"]);
         assert_eq!(parse_app_selection("none", &offered, &ready).unwrap().len(), 0);
-        assert_eq!(parse_app_selection("sms", &offered, &ready).unwrap()[0].id, "imessage");
+        assert_eq!(parse_app_selection("SMS", &offered, &ready).unwrap()[0].id, "google-messages");
         let linux: Vec<&AppSpec> = APPS.iter().filter(|a| !a.macos_only).collect();
-        assert_eq!(parse_app_selection("SMS", &linux, &ready).unwrap()[0].id, "android-sms");
-        assert!(parse_app_selection("imessage", &linux, &ready).unwrap_err().contains("isn't available"));
+        assert_eq!(parse_app_selection("imessage", &linux, &ready).unwrap()[0].id, "imessage");
+        assert!(parse_app_selection("apple-mail", &linux, &ready).unwrap_err().contains("isn't available"));
         assert_eq!(parse_app_selection("all", &offered, &ready).unwrap().len(), APPS.len());
         assert_eq!(
             parse_app_selection("gwscli,cmail,gh", &offered, &ready).unwrap().iter().map(|a| a.id).collect::<Vec<_>>(),
@@ -1439,8 +1428,8 @@ esac
         assert!(picked[1..].iter().all(|a| a.cli == "icloud"));
         assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
         assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
-        assert_eq!(find_app("sms").map(|a| a.id), Some("imessage"));
-        assert_eq!(find_app("smscli").map(|a| a.id), Some("android-sms"));
+        assert_eq!(find_app("imsgcli").map(|a| a.id), Some("imessage"));
+        assert_eq!(find_app("smscli").map(|a| a.id), Some("google-messages"));
         assert_eq!(find_app("apple-tasks").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("reminders-app").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));
@@ -1449,7 +1438,6 @@ esac
             assert!(find_app(removed).is_none(), "removed CLI {removed} must not resolve");
             assert!(APPS.iter().all(|a| a.cli != removed), "APPS must not depend on {removed}");
         }
-        assert_eq!(default_events_for("imessage"), default_events_for("android-sms"));
         assert!(default_sources_for("imessage").is_empty());
         let mail_src = default_sources_for("apple-mail");
         assert_eq!(mail_src["apple-mail"]["command"], json!(["icloud", "mail", "list", "--unread", "--quiet"]));
@@ -1470,7 +1458,7 @@ esac
         assert_eq!(
             plan.command.as_deref(),
             Some(
-                "curl -fsSL https://github.com/ferdousbhai/messages-for-omarchy/releases/latest/download/install-macos.sh | bash -s -- smscli && curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash"
+                "curl -fsSL https://github.com/ferdousbhai/messages-for-omarchy/releases/latest/download/install-macos.sh | bash -s -- imsgcli && curl -fsSL https://ferdousbhai.com/ghost/install.sh | bash"
             )
         );
         assert_eq!(
@@ -1498,7 +1486,8 @@ esac
         );
 
         let accounts = |list: &str| format!("printf '{{\"ok\":true,\"data\":{{\"sync_running\":true,\"accounts\":[{list}]}}}}\\n'");
-        write_stub("smscli", &accounts(r#"{"linked":true,"iphone":true}"#));
+        write_stub("imsgcli", &accounts(r#"{"linked":true}"#));
+        write_stub("gmsgcli", &accounts(""));
 
         let env = Env::from([
             ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
@@ -1506,7 +1495,7 @@ esac
             ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
         ]);
         let statuses = probe_apps(&env, &dir);
-        assert!(statuses.iter().any(|s| s.spec.id == "android-sms" && !s.authenticated), "an iPhone is no Android phone");
+        assert!(statuses.iter().any(|s| s.spec.id == "google-messages" && s.installed && !s.authenticated));
         assert!(statuses.iter().all(|s| s.spec.id != "icloud"), "macOS icloud must not surface Linux icloud adapter: {statuses:?}");
         for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
             let st = statuses.iter().find(|s| s.spec.id == id).unwrap_or_else(|| panic!("missing {id}"));
@@ -1516,7 +1505,7 @@ esac
         let mut stubs_only = env.clone();
         stubs_only.insert("PATH".into(), bin.to_string_lossy().into_owned());
         let statuses = probe_apps(&stubs_only, &dir);
-        for id in ["whatsapp", "telegram", "signal", "android-sms"] {
+        for id in ["whatsapp", "telegram", "signal", "google-messages"] {
             assert!(statuses.iter().any(|s| s.spec.id == id), "macOS must offer {id}");
         }
         let offered: Vec<&AppSpec> = statuses.iter().map(|s| s.spec).collect();
@@ -1533,9 +1522,10 @@ esac
             "icloud",
             "case \"$1\" in\n  auth) printf '{\"ok\":true,\"data\":{\"signed_in\":true,\"mode\":\"macos_local\"}}\\n' ;;\n  reminders) printf '{\"ok\":false,\"error\":{\"code\":\"tcc_denied\",\"message\":\"permission denied\"}}\\n' >&2; exit 1 ;;\n  *) printf '[]\\n' ;;\nesac",
         );
-        write_stub("smscli", &accounts(r#"{"linked":true,"iphone":false}"#));
+        write_stub("imsgcli", &accounts(r#"{"linked":false}"#));
+        write_stub("gmsgcli", &accounts(r#"{"linked":true}"#));
         let denied = probe_apps(&env, &dir);
-        assert!(denied.iter().any(|s| s.spec.id == "android-sms" && s.authenticated));
+        assert!(denied.iter().any(|s| s.spec.id == "google-messages" && s.authenticated));
         let msg_st = denied.iter().find(|s| s.spec.id == "imessage").unwrap();
         assert!(msg_st.installed && !msg_st.authenticated);
         let rem_st = denied.iter().find(|s| s.spec.id == "apple-reminders").unwrap();
@@ -1554,7 +1544,7 @@ esac
             );
             let linux_statuses = probe_apps(&env, &dir);
             assert!(linux_statuses.iter().any(|s| s.spec.id == "icloud" && s.authenticated));
-            for id in ["imessage", "apple-mail", "apple-reminders", "apple-calendar"] {
+            for id in ["apple-mail", "apple-reminders", "apple-calendar"] {
                 assert!(linux_statuses.iter().all(|s| s.spec.id != id), "Linux icloud must not show macOS-only {id}");
             }
         }

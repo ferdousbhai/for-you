@@ -1222,7 +1222,7 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
         (Vec::new(), Vec::new())
     };
 
-    // smscli brings the Mac's Messages now, so the older `icloud messages` source would show each twice.
+    // imsgcli brings the Mac's Messages now, so the older `icloud messages` source would show each twice.
     if apps_to_wire.iter().any(|a| a.id == "imessage") {
         config::remove_events_and_sources(ctx.runtime.env, ctx.runtime.home, &[], &["imessage"]).map_err(CliError::failure)?;
     }

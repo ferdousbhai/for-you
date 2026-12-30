@@ -8,7 +8,7 @@ One unified inbox and AI inbox triage daemon (`for-youd`) with an Omarchy bar no
 
 ## What it does
 
-- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), an Android phone's SMS (`smscli`), iMessage and SMS from the Messages app on macOS (`smscli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
+- Connects only the optional apps you use: Gmail and Google Calendar (`gwscli`), iCloud & native Apple apps via unified `icloud` (Mail, Calendar, Reminders, Notes on Linux and macOS), HEY (`hey`), Cloudmail (`cloudmail`), WhatsApp (`wacli`), Telegram (`tgcli`), Signal (`sigcli`), Google Messages on Android (`gmsgcli`), iMessage (`imsgcli`), GitHub (`gh`), and optional local Markdown `~/Documents/Reminders/*.md` (`~/Documents/Notes/` is never auto-scanned).
 - Batches background firehose arrivals before waking the decision model (`forYou.batchSettleSeconds`, default `20 s`, capped at `forYou.batchMaxWaitSeconds`, default `600 s` / 10 min) so chat bursts and staggered pollers score together in one batch. Explicit user actions (`done`, `snooze`, `act`, `undo`, `for-you --refresh`, local `Reminders/` edits) stay instant.
 - Filters noise into one ranked **For you** feed using whichever decision model you or your agent configure:
   - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
@@ -159,7 +159,7 @@ All native Linux and Omarchy apps live at [ferdousbhai.com](https://ferdousbhai.
 
 - [Ghost](https://ferdousbhai.com/ghost) ([GitHub](https://github.com/ferdousbhai/ghost)): local-first personal AI assistant for Omarchy, Linux, and Apple Silicon macOS over your mail, chats, calendar, notes, photos, and files, running on local models or your existing AI subscriptions.
 - [Cloudmail](https://github.com/ferdousbhai/cloudmail): private custom-domain email with a Screener, native desktop app, web PWA, and CLI on Cloudflare.
-- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, Signal, and SMS in one GTK4 app with a Screener, local plaintext folders, and CLIs.
+- [Messages](https://github.com/ferdousbhai/messages-for-omarchy): WhatsApp, Telegram, Signal, Google Messages, and iMessage in one GTK4 app with a Screener, local plaintext folders, and CLIs.
 - [iCloud for Omarchy](https://github.com/ferdousbhai/icloud-for-omarchy): native Linux apps and CLIs for iCloud Mail, Calendar, Contacts, Notes, Reminders, Photos, Find My, and iCloud Drive.
 - [Recall](https://github.com/ferdousbhai/recall-for-omarchy): offline Spotlight and semantic search for photos, screenshots, PDFs, audio, video, and code.
 - [Omacloud](https://omacloud.computer/) ([GitHub](https://github.com/ferdousbhai/omacloud)): encrypted iCloud alternative, backup, sync, and machine migration for Omarchy files, dotfiles, settings, and keys.

@@ -94,14 +94,19 @@ impl Item {
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         let at = value["at"].as_i64()?;
+        // What smscli brought, before it was called gmsgcli.
+        let (source, app) = match (text("source")?, text("app")) {
+            (source, Some(app)) if source == "sms" && app == "smscli" => ("google-messages".to_string(), Some("gmsgcli".to_string())),
+            told => told,
+        };
         Some(Self {
-            source: text("source")?,
+            source,
             id: text("id")?,
             at,
             received_at: value["receivedAt"].as_i64().unwrap_or(at),
             from: text("from")?,
             line: text("line")?,
-            app: text("app"),
+            app,
             open_id: text("openId"),
             url: text("url").filter(|u| crate::for_you::valid_open_url(u)),
             folder: text("folder"),
@@ -409,7 +414,12 @@ impl Inbox {
                 state.waiting.drain(..extra);
             }
             state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
-            state.since = stored["since"].as_object().into_iter().flatten().filter_map(|(source, at)| Some((source.clone(), at.as_i64()?))).collect();
+            state.since = stored["since"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(source, at)| Some((if source == "sms" { "google-messages".into() } else { source.clone() }, at.as_i64()?)))
+                .collect();
             for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                 if state.seen_set.insert(id.to_string()) {
                     state.seen.push_back(id.to_string());
@@ -571,7 +581,7 @@ impl Inbox {
             return TakeOutcome::event(removed, true);
         }
 
-        // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`, `smscli`).
+        // Message edit / delete / gone-chat events from chat watchers (`wacli`, `tgcli`, `sigcli`, `gmsgcli`, `imsgcli`).
         if let Some(kind) = line.get("kind").and_then(Value::as_str) {
             match kind {
                 "delete" => {
@@ -620,7 +630,7 @@ impl Inbox {
                     }
                     return TakeOutcome::event(updated, true);
                 }
-                // A message's reactions changed (`tgcli`, `sigcli`, `smscli`): the line repeats the message, and nobody wrote anything new.
+                // A message's reactions changed (`tgcli`, `sigcli`, `gmsgcli`, `imsgcli`): the line repeats the message, and nobody wrote anything new.
                 "react" => {
                     let mut state = self.state.lock().unwrap();
                     if bump_since(&mut state, source, at_opt, now) {
@@ -628,7 +638,7 @@ impl Inbox {
                     }
                     return TakeOutcome::event(false, true);
                 }
-                // Group join/leave/add/rename notices (`wacli`, `tgcli`, `sigcli`, `smscli`): never actionable messages.
+                // Group join/leave/add/rename notices (`wacli`, `tgcli`, `sigcli`, `gmsgcli`, `imsgcli`): never actionable messages.
                 "system" => {
                     let mut state = self.state.lock().unwrap();
                     if bump_since(&mut state, source, at_opt, now) {
@@ -801,12 +811,13 @@ impl Inbox {
         changed
     }
 
-    /// Reconcile waiting chat items (`whatsapp`, `telegram`, `signal`, `sms`) against the live runtime state
-    /// files written by `wacli-sync` / `tgcli-sync` / `sigcli-sync` / `smscli-sync` under `$XDG_RUNTIME_DIR/messages/*.json`.
+    /// Reconcile waiting chat items (`whatsapp`, `telegram`, `signal`, `google-messages`, `imessage`) against the live runtime state
+    /// files written by each tool's `sync` under `$XDG_RUNTIME_DIR/messages/*.json`.
     /// Clears chats that have been read, muted, archived, or held in Screener on any device, while
     /// failing open whenever a sync file is missing, stale (> 120 s), disconnected, or truncated (`unread > chats.len()`).
     pub fn reconcile_messages_dir(&self, runtime_dir: &Path) -> bool {
-        const MESSENGERS: [(&str, &str); 4] = [("whatsapp", "wacli"), ("telegram", "tgcli"), ("signal", "sigcli"), ("sms", "smscli")];
+        const MESSENGERS: [(&str, &str); 5] =
+            [("whatsapp", "wacli"), ("telegram", "tgcli"), ("signal", "sigcli"), ("google-messages", "gmsgcli"), ("imessage", "imsgcli")];
         const MAX_STATE_AGE_SECS: i64 = 120;
         const ARRIVAL_GRACE_MS: i64 = 2_000;
 
@@ -973,17 +984,17 @@ fn same_polled_origin(w: &Item, source: &str, app: Option<&str>, subcommand: Opt
     true
 }
 
-/// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`, `smscli watch`) that require
+/// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`, `gmsgcli watch`, `imsgcli watch`) that require
 /// `--include-mine` to emit outbound `from_me: true` replies from the owner's phone or another agent.
 fn is_chat_watcher(command: &[String]) -> bool {
     let Some(first) = command.first() else { return false };
     let bin = first.rsplit('/').next().unwrap_or(first);
-    matches!(bin, "wacli" | "tgcli" | "sigcli" | "smscli") && command.get(1).map(String::as_str) == Some("watch")
+    matches!(bin, "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli") && command.get(1).map(String::as_str) == Some("watch")
 }
 
 /// A watcher's words for one run: `--since` and the newest time it has printed, in Unix milliseconds, once there
 /// is one. A command that has the word `{since}` is given that time there and in words (RFC 3339), now when it
-/// has printed nothing yet. Chat watchers (`wacli`/`tgcli`/`sigcli`/`smscli watch`) also receive `--include-mine` so
+/// has printed nothing yet. Chat watchers (`wacli watch` and its kin) also receive `--include-mine` so
 /// outbound replies from any device or agent clear waiting threads automatically.
 fn run_of(command: &[String], since: Option<i64>) -> Vec<String> {
     let mut argv = if command.iter().any(|word| word == SINCE) {

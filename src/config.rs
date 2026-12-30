@@ -622,12 +622,28 @@ fn parse_sources(raw: &Value, path: &str) -> Result<BTreeMap<String, SourceConfi
     Ok(parsed)
 }
 
+/// Names `smscli` of messages-for-omarchy 0.40.0 as it is called since: `gmsgcli`, for Google Messages.
+fn rename_smscli(events: &mut Value) {
+    let Some(events) = events.as_object_mut() else { return };
+    let of_smscli = |command: &Value| command.get(0).and_then(Value::as_str) == Some("smscli");
+    for command in events.values_mut().filter(|command| of_smscli(command)) {
+        command[0] = "gmsgcli".into();
+    }
+    if events.get("sms").is_some_and(|command| command.get(0).and_then(Value::as_str) == Some("gmsgcli"))
+        && let Some(command) = events.shift_remove("sms")
+    {
+        events.entry("google-messages".to_string()).or_insert(command);
+    }
+}
+
 fn parse_events(raw: &Value, path: &str) -> Result<BTreeMap<String, Vec<String>>, String> {
     let wrong = || {
         format!(
             "{path}: \"events\" must map a source's name (lowercase letters, digits and hyphens) to its watch command, a list of words like [\"wacli\", \"watch\"]."
         )
     };
+    let mut raw = raw.clone();
+    rename_smscli(&mut raw);
     let sources = raw.as_object().ok_or_else(wrong)?;
     let mut events = BTreeMap::new();
     for (source, command) in sources {
@@ -802,6 +818,9 @@ fn update_config_document(env: &Env, home: &Path, mutate: impl FnOnce(&mut Map<S
         None => Value::Object(Default::default()),
     };
     let keys = document.as_object_mut().ok_or_else(|| format!("{shown} must contain a JSON object."))?;
+    if let Some(events) = keys.get_mut("events") {
+        rename_smscli(events);
+    }
     if !mutate(keys)? {
         return Ok(());
     }
@@ -1031,6 +1050,25 @@ pub fn load_config(overrides: &Overrides, env: &Env, home: &Path) -> Result<Daem
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn smscli_of_an_older_config_is_gmsgcli() {
+        let dir = std::env::temp_dir().join(format!("for-you-smscli-{}", crate::random::uuid()));
+        let path = dir.join(".config/for-you/config.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let env = Env::new();
+        std::fs::write(&path, json!({ "events": { "sms": ["smscli", "watch", "--include-mine"], "whatsapp": ["wacli", "watch"] } }).to_string())
+            .unwrap();
+        let events = read_events(&path).unwrap();
+        assert_eq!(events.keys().collect::<Vec<_>>(), ["google-messages", "whatsapp"]);
+        assert_eq!(events["google-messages"], ["gmsgcli", "watch", "--include-mine"]);
+        // Connecting it again adds no second one, and disconnecting it finds it.
+        let (added, _) = merge_events_and_sources(&env, &dir, &events, &Default::default(), false).unwrap();
+        assert!(added.is_empty(), "{added:?}");
+        assert_eq!(remove_events_and_sources(&env, &dir, &["google-messages"], &[]).unwrap().0, ["google-messages"]);
+        assert_eq!(read_events(&path).unwrap().keys().collect::<Vec<_>>(), ["whatsapp"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn loads_defaults_validates_agent_command_and_imports_ghost_config() {

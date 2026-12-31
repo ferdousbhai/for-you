@@ -368,11 +368,18 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .or_else(|| latest_message_field(object, &["date", "at", "internalDate"]).and_then(when_ms))
         .or_else(|| header("date").and_then(|d| crate::clock::parse_rfc3339(&d)))
         .filter(|t| *t > 0);
-    let raw_id = ID_KEYS.iter().find_map(|k| match object.get(*k) {
-        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Some(Value::Number(n)) => Some(n.to_string()),
-        _ => None,
-    });
+    let linux_icloud_notes =
+        ctx.app == Some("icloud") && ctx.subcommand == Some("notes") && !prefers_native_open_url(ctx.source, ctx.app, ctx.subcommand);
+    let raw_id = linux_icloud_notes
+        .then(|| object.get("path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+        .flatten()
+        .or_else(|| {
+            ID_KEYS.iter().find_map(|k| match object.get(*k) {
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Some(Value::Number(n)) => Some(n.to_string()),
+                _ => None,
+            })
+        });
     let native_url = extract_native_open_url(object);
     let gh_url = (ctx.app == Some("gh")
         || (object.get("subject").is_some_and(Value::is_object) && object.get("repository").is_some_and(Value::is_object)))
@@ -2689,9 +2696,17 @@ mod tests {
         assert_eq!(mail_items[0].open, Some(OpenTarget::Url("message://%3Cinvoice-42%40acme.example%3E".into())));
         assert_eq!(mail_items[1].open, Some(OpenTarget::Url("message://%3Cflight-102%40air.example%3E".into())));
 
-        // Same payload on Linux `icloud-mail` (without `deep_link`) opens via `icloud open mail:<id>`.
-        let linux_mail_items = extract_polled_items("icloud-mail", &mail_cmd, None, None, &mail_out);
-        assert_eq!(linux_mail_items[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:invoice-42@acme.example".into() }));
+        // Linux `icloud-mail` rejects macOS RFC-822 Message-IDs and opens valid `t<word>` / `draft:<word>` IDs.
+        let linux_mail_bad = extract_polled_items("icloud-mail", &mail_cmd, None, None, &mail_out);
+        assert_eq!(linux_mail_bad[0].open, None);
+        let linux_mail_ok = extract_polled_items(
+            "icloud-mail",
+            &mail_cmd,
+            None,
+            None,
+            &json!([{ "id": "tInvoice42_0", "subject": "December invoice", "from": "Billing", "last_at": 1_766_561_400_000i64 }]).to_string(),
+        );
+        assert_eq!(linux_mail_ok[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:tInvoice42_0".into() }));
 
         // 3. Apple Reminders (`icloud reminders list --quiet`): shared Linux/macOS schema; skips `done: true`, extracts `due`/`due_at` + `list`, opens `x-apple-reminderkit://`.
         let rem_cmd: Vec<String> = ["icloud", "reminders", "list", "--quiet"].map(str::to_string).to_vec();
@@ -3041,59 +3056,92 @@ mod tests {
         assert_eq!(hey_items[1].open, Some(OpenTarget::Url("https://app.hey.com/topics/222".into())));
         assert_eq!(hey_items[2].open, Some(OpenTarget::Url("https://app.hey.com/boxes/1".into())));
 
-        // 7. Cloudmail validates `t_*` / `d_*` and rejects message IDs or injection strings.
+        // 7. Cloudmail validates `t_<alnum>` / `d_<alnum>` (matching `cloudmail-api::open::own_id`) and rejects `_`/`-`, message IDs, or injection.
         let cm_cmd: Vec<String> = ["cloudmail", "inbox", "--unread", "--quiet"].map(str::to_string).to_vec();
         let cm = json!([
-            { "id": "t_ok_1", "subject": "Thread", "from": "a@example.com" },
-            { "id": "d_draft_2", "subject": "Draft", "from": "a@example.com" },
-            { "id": "m_msg_3", "subject": "Message not thread", "from": "a@example.com" },
+            { "id": "t_4f0c2a9be1d34c7a8b10", "subject": "Thread", "from": "a@example.com" },
+            { "id": "d_5c1f0e9a7b3d4c2e8f60", "subject": "Draft", "from": "a@example.com" },
+            { "id": "t_ok_1", "subject": "Extra underscore rejected by cloudmail open", "from": "a@example.com" },
+            { "id": "t_a-b", "subject": "Hyphen rejected by cloudmail open", "from": "a@example.com" },
+            { "id": "m_123", "subject": "Message not thread", "from": "a@example.com" },
             { "id": "t_bad;sh", "subject": "Injection", "from": "a@example.com" },
             { "id": "--exec", "subject": "Flag", "from": "a@example.com" }
         ])
         .to_string();
         let cm_items = extract_polled_items("cloudmail", &cm_cmd, None, None, &cm);
-        assert_eq!(cm_items[0].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "t_ok_1".into() }));
-        assert_eq!(cm_items[1].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "d_draft_2".into() }));
-        assert_eq!(cm_items[2].open, None);
-        assert_eq!(cm_items[3].open, None);
-        assert_eq!(cm_items[4].open, None);
+        assert_eq!(cm_items[0].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "t_4f0c2a9be1d34c7a8b10".into() }));
+        assert_eq!(cm_items[1].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "d_5c1f0e9a7b3d4c2e8f60".into() }));
+        for item in &cm_items[2..] {
+            assert_eq!(item.open, None, "cloudmail item {:?} should have no open target", item.raw_id);
+        }
 
-        // 8. Linux iCloud mail/calendar/reminders/notes: strips `Reminder/` prefix and keeps recurring `~<start>`.
+        // 8. Linux iCloud mail/calendar/reminders/notes: strict per-subcommand validators + real `icloud notes list` JSON (`path` + `id`).
         let ic_mail = extract_polled_items(
             "icloud-mail",
             &["icloud", "mail", "list", "--unread", "--quiet"].map(str::to_string),
             None,
             None,
-            &json!([{ "id": "tABC_123", "subject": "Flight gate", "from": "Airline" }]).to_string(),
+            &json!([
+                { "id": "tABC_123", "event": "not/a/mail", "subject": "Flight gate", "from": "Airline" },
+                { "id": "draft:77", "subject": "Draft reply", "from": "Me" },
+                { "id": "tABC/mDEF", "subject": "Message ID rejected by mail open", "from": "Airline" }
+            ])
+            .to_string(),
         );
         assert_eq!(ic_mail[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:tABC_123".into() }));
+        assert_eq!(ic_mail[1].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:draft:77".into() }));
+        assert_eq!(ic_mail[2].open, None);
 
         let ic_cal = extract_polled_items(
             "icloud-cal",
             &["icloud", "calendar", "list", "--range", "today", "--quiet"].map(str::to_string),
             None,
             None,
-            &json!([{ "id": "home/ev1~20990102T100000Z", "title": "Standup", "calendar": "Work", "start": "2099-01-02T10:00:00Z" }]).to_string(),
+            &json!([
+                { "id": "home/ev1~20990102T100000Z", "title": "Standup", "calendar": "Work", "start": "2099-01-02T10:00:00Z" },
+                { "id": "not-a-slash", "title": "Bad cal id", "calendar": "Work", "start": "2099-01-02T11:00:00Z" },
+                { "id": "../ev1", "title": "Traversal cal id", "calendar": "Work", "start": "2099-01-02T12:00:00Z" }
+            ])
+            .to_string(),
         );
         assert_eq!(ic_cal[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "calendar:home/ev1~20990102T100000Z".into() }));
+        assert_eq!(ic_cal[1].open, None);
+        assert_eq!(ic_cal[2].open, None);
 
         let ic_rem = extract_polled_items(
             "icloud-reminders",
             &["icloud", "reminders", "list", "--quiet"].map(str::to_string),
             None,
             None,
-            &json!([{ "id": "Reminder/550E8400-E29B-41D4-A716-446655440000", "title": "Pay rent", "list": "Home" }]).to_string(),
+            &json!([
+                { "id": "Reminder/550E8400-E29B-41D4-A716-446655440000", "event": "ignored/event", "title": "Pay rent", "list": "Home" },
+                { "id": "Personal/Pay rent", "title": "File-mode slash id", "list": "Personal" }
+            ])
+            .to_string(),
         );
         assert_eq!(ic_rem[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "reminders:550E8400-E29B-41D4-A716-446655440000".into() }));
+        assert_eq!(ic_rem[1].open, None);
 
+        // Real `icloud notes list --quiet` shape: `path` is vault `.md` path (required by `open`), `id` is Apple Note UUID or null.
         let ic_notes = extract_polled_items(
             "icloud-notes",
             &["icloud", "notes", "list", "--quiet"].map(str::to_string),
             None,
             None,
-            &json!([{ "id": "Work/Spec.md", "title": "Spec", "from": "Work" }]).to_string(),
+            &json!([
+                { "path": "Work/Spec.md", "folder": "Work", "file": "Spec.md", "title": "Spec", "id": "apple-note-uuid" },
+                { "path": "Groceries.md", "folder": "", "file": "Groceries.md", "title": "Groceries", "id": null },
+                { "path": "../secret.md", "folder": "", "file": "secret.md", "title": "Traversal", "id": "apple-note-uuid-2" },
+                { "path": "Work/.hidden.md", "folder": "Work", "file": ".hidden.md", "title": "Hidden", "id": null },
+                { "title": "Missing path UUID only", "id": "apple-note-uuid-3" }
+            ])
+            .to_string(),
         );
         assert_eq!(ic_notes[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "notes:Work/Spec.md".into() }));
+        assert_eq!(ic_notes[1].open, Some(OpenTarget::App { app: "icloud".into(), id: "notes:Groceries.md".into() }));
+        assert_eq!(ic_notes[2].open, None);
+        assert_eq!(ic_notes[3].open, None);
+        assert_eq!(ic_notes[4].open, None);
 
         // 9. macOS Apple Calendar / Notes with special chars (`:`) in EventKit IDs percent-encode cleanly.
         let mac_cal = extract_polled_items(

@@ -2557,12 +2557,12 @@ mod tests {
                 due: None,
                 at: clock::now_ms(),
                 fingerprint: "fp-auto1".into(),
-                open: Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait_99".into() }),
+                open: Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait99".into() }),
             }],
         );
         let _ = host.refresh_for_you(&Abort::new());
 
-        let want_open = Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait_99".into() });
+        let want_open = Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait99".into() });
         wait_until("wait rule fired and posted wait card with exact OpenTarget", || {
             host.list_waits(true).iter().any(|w| w.id == "beats-archive" && w.status == WaitStatus::Done)
                 && host

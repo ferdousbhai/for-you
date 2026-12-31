@@ -1501,6 +1501,13 @@ mod tests {
         assert_eq!(imsg_plan.args, vec!["messages://open?chat=%2B14155551212".to_string()]);
         assert_eq!(imsg_plan.focus_class, None);
 
+        for (bad_app, bad_id) in [("sh", "-c evil"), ("sh", "ok"), ("cloudmail", "--flag"), ("cloudmail", "bad\nid")] {
+            assert!(
+                for_you::resolve_open_plan(&crate::for_you::OpenTarget::App { app: bad_app.into(), id: bad_id.into() }, &env, &dir, false).is_err(),
+                "must refuse unsafe app target {bad_app}:{bad_id}"
+            );
+        }
+
         for bad_url in ["http://example.com", "javascript:alert(1)", "file:///etc/passwd", "https://example.com/a b"] {
             assert!(
                 for_you::resolve_open_plan(&crate::for_you::OpenTarget::Url(bad_url.into()), &env, &dir, false).is_err(),
@@ -1517,12 +1524,12 @@ mod tests {
                 Some(&json!({
                     "id": "api:open:ok",
                     "title": "API open target",
-                    "open": { "kind": "app", "app": "cloudmail", "id": "t_api_7" }
+                    "open": { "kind": "app", "app": "cloudmail", "id": "t_api7" }
                 })),
                 None,
             )
             .unwrap();
-        assert_eq!(ok_post["item"]["open"], json!({ "kind": "app", "app": "cloudmail", "id": "t_api_7" }));
+        assert_eq!(ok_post["item"]["open"], json!({ "kind": "app", "app": "cloudmail", "id": "t_api7" }));
 
         let bad_post = client.request(
             "POST",

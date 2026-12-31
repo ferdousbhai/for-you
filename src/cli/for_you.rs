@@ -1,7 +1,7 @@
 //! Top-level `for-you` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `log`, `dismiss`, `snooze`.
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
-use crate::for_you::{OpenTarget, percent_encode_uri_component, valid_native_open_url, valid_open_url};
+use crate::for_you::{OPEN_APPS, OpenTarget, percent_encode_uri_component, valid_native_open_url, valid_open_arg, valid_open_url};
 use serde_json::{Map, Value, json};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -291,6 +291,9 @@ fn macos_imsgcli_messages_url(open_id: &str) -> Option<String> {
 pub(crate) fn resolve_open_plan(target: &OpenTarget, env: &crate::env::Env, home: &Path, is_macos: bool) -> Result<OpenPlan, CliError> {
     match target {
         OpenTarget::App { app, id: open_id } => {
+            if !OPEN_APPS.contains(&app.as_str()) || !valid_open_arg(open_id) {
+                return Err(CliError::failure("Refusing to open an unsupported app target."));
+            }
             // `messages-for-omarchy`'s `messages` GTK app is Linux-only; on macOS, open `imsgcli` chats directly in Apple Messages.app.
             if is_macos
                 && app == "imsgcli"

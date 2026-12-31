@@ -1936,13 +1936,21 @@ mod tests {
             assert_eq!(parsed.app, None);
         }
 
-        // Cloudmail watch: exact `t_*` thread ID.
+        // A message ID containing `#` falls back to opening the exact chat (`<account>/<thread>`) so `open` never sees two `#`s.
+        let hash_msg = json!({
+            "account": "main", "thread": "u_42", "chat": "Alice", "id": "msg#123",
+            "at": now, "from": "Alice", "from_me": false, "kind": "text", "text": "Has hash in id"
+        });
+        let hash_parsed = item("telegram", &hash_msg, now, Some("tgcli"), Some("watch")).unwrap();
+        assert_eq!((hash_parsed.app.as_deref(), hash_parsed.open_id.as_deref()), (Some("tgcli"), Some("main/u_42")));
+
+        // Cloudmail watch: exact `t_<alnum>` thread ID.
         let cm_line = json!({
             "event": "thread",
-            "thread": { "id": "t_watch_42", "subject": "Server down", "from": { "name": "Ops" }, "last_at": now }
+            "thread": { "id": "t_4f0c2a9be1d34c7a8b10", "subject": "Server down", "from": { "name": "Ops" }, "last_at": now }
         });
         let cm = item("cloudmail", &cm_line, now, Some("cloudmail"), Some("watch")).unwrap();
-        assert_eq!((cm.app.as_deref(), cm.open_id.as_deref()), (Some("cloudmail"), Some("t_watch_42")));
+        assert_eq!((cm.app.as_deref(), cm.open_id.as_deref()), (Some("cloudmail"), Some("t_4f0c2a9be1d34c7a8b10")));
 
         // iCloud reminders watch: strips BOTH `Reminder/` prefix and `|<due_ms>` suffix.
         let rem_line = json!({

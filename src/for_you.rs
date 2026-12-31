@@ -400,13 +400,54 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
 const ICLOUD_OPEN_SUBCOMMANDS: [&str; 8] = ["mail", "calendar", "contacts", "notes", "reminders", "drive", "photos", "findmy"];
 const MESSAGES_MAX_PART: usize = 256;
 
+/// Matches `cloudmail/crates/cloudmail-api/src/open.rs::own_id`: `t_` or `d_` followed solely by ASCII alphanumerics.
 fn valid_cloudmail_open_id(raw: &str) -> bool {
     if matches!(raw, "cloudmail:screener" | "cloudmail:drafts") {
         return true;
     }
     raw.strip_prefix("t_")
         .or_else(|| raw.strip_prefix("d_"))
-        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 128 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 128 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn valid_icloud_word(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Matches `icloud-for-omarchy/mail/src/open.rs::Target::parse`: `t<word>` or `draft:<word>`.
+fn valid_icloud_mail_id(id: &str) -> bool {
+    match id.strip_prefix("draft:") {
+        Some(draft) => valid_icloud_word(draft),
+        None => id.strip_prefix('t').is_some_and(valid_icloud_word),
+    }
+}
+
+/// Matches `icloud-for-omarchy/calendar/src/ids.rs::event_parts`: `<pGuid>/<guid>[~<8|16 alnum>]`.
+fn valid_icloud_calendar_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 1_024 || id.starts_with('-') || id.chars().any(char::is_control) {
+        return false;
+    }
+    let base = match id.rsplit_once('~') {
+        Some((b, day)) if !b.is_empty() && (day.len() == 8 || day.len() == 16) && day.chars().all(|c| c.is_ascii_alphanumeric()) => b,
+        _ => id,
+    };
+    let seg = |s: &str| !s.trim().is_empty() && s != "." && s != "..";
+    base.split_once('/').is_some_and(|(p, g)| seg(p) && seg(g))
+}
+
+/// Matches `icloud-for-omarchy/reminders/src/shown.rs::valid_id`: UUID/word up to 64 chars, no leading `-`.
+fn valid_icloud_reminder_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && !id.starts_with('-') && valid_icloud_word(id)
+}
+
+/// Matches `icloud-for-omarchy/notes/src/cli.rs::note_id`: relative `.md` vault path, no `.` / `..` / hidden segments.
+fn valid_icloud_note_id(id: &str) -> bool {
+    id.len() <= 4_096
+        && id.len() > 3
+        && id.get(id.len() - 3..).is_some_and(|ext| ext.eq_ignore_ascii_case(".md"))
+        && !id.starts_with('-')
+        && !id.chars().any(char::is_control)
+        && id.split('/').all(|step| !step.is_empty() && !step.starts_with('.'))
 }
 
 fn valid_messages_part(part: &str) -> bool {
@@ -414,8 +455,8 @@ fn valid_messages_part(part: &str) -> bool {
 }
 
 /// Derive the native `<app> open <id>` argument for apps in `OPEN_APPS`, following each CLI's documented id format:
-/// - `cloudmail`: `t_<id>`, `d_<id>`, `cloudmail:screener`, `cloudmail:drafts`
-/// - `icloud`: `<subcommand>:<id>` (stripping `|<ms>` watch suffixes and `Reminder/` record prefixes)
+/// - `cloudmail`: `t_<alnum>`, `d_<alnum>`, `cloudmail:screener`, `cloudmail:drafts`
+/// - `icloud`: `<subcommand>:<id>` validated against each iCloud subcommand's own `open` rules
 /// - `wacli`/`tgcli`/`sigcli`/`gmsgcli`/`imsgcli`: `<account>/<chat>` or `<account>/<chat>#<msg>`
 pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &str, object: &Value) -> Option<String> {
     if !OPEN_APPS.contains(&app) || !valid_open_arg(raw_id) {
@@ -429,30 +470,63 @@ pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &s
             raw_id.to_string()
         }
         "icloud" => {
-            // Strip event/reminder occurrence suffixes like `|1761280800000` when opening base id,
-            // prefer calendar watch's `event` field, and strip `Reminder/` record prefix for reminders.
-            let base = raw_id.split('|').next().unwrap_or(raw_id);
-            let event_id = object.get("event").and_then(Value::as_str).filter(|s| valid_open_arg(s)).unwrap_or(base);
-            if let Some(sub) = subcommand.filter(|s| ICLOUD_OPEN_SUBCOMMANDS.contains(s)) {
+            let (sub, bare) = if let Some(sub) = subcommand.filter(|s| ICLOUD_OPEN_SUBCOMMANDS.contains(s)) {
                 let prefix = format!("{sub}:");
-                let bare = event_id.strip_prefix(&prefix).unwrap_or(event_id);
-                let normalized = if sub == "reminders" { bare.strip_prefix("Reminder/").unwrap_or(bare) } else { bare };
-                if normalized.is_empty() || normalized.starts_with('-') {
-                    return None;
-                }
-                format!("{prefix}{normalized}")
-            } else if let Some((sub, rest)) = event_id.split_once(':')
+                (sub, raw_id.strip_prefix(&prefix).unwrap_or(raw_id))
+            } else if let Some((sub, rest)) = raw_id.split_once(':')
                 && ICLOUD_OPEN_SUBCOMMANDS.contains(&sub)
                 && !rest.is_empty()
             {
-                let normalized = if sub == "reminders" { rest.strip_prefix("Reminder/").unwrap_or(rest) } else { rest };
-                if normalized.is_empty() || normalized.starts_with('-') {
-                    return None;
-                }
-                format!("{sub}:{normalized}")
+                (sub, rest)
             } else {
                 return None;
-            }
+            };
+            let normalized = match sub {
+                "mail" => {
+                    if !valid_icloud_mail_id(bare) {
+                        return None;
+                    }
+                    bare
+                }
+                "calendar" => {
+                    // Calendar watch emits `id: "<pGuid>/<guid>|<start>|<lead>"` alongside `event: "<pGuid>/<guid>"`.
+                    let base = bare.split('|').next().unwrap_or(bare);
+                    let cal_id = object.get("event").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(base);
+                    if !valid_icloud_calendar_id(cal_id) {
+                        return None;
+                    }
+                    cal_id
+                }
+                "reminders" => {
+                    // Reminders watch/list emit `Reminder/<UUID>[|<due_ms>]`; `icloud reminders open` takes `<UUID>`.
+                    let base = bare.split('|').next().unwrap_or(bare);
+                    let rem_id = base.strip_prefix("Reminder/").unwrap_or(base);
+                    if !valid_icloud_reminder_id(rem_id) {
+                        return None;
+                    }
+                    rem_id
+                }
+                "notes" => {
+                    // `icloud notes list` outputs `path: "Work/Spec.md"` (vault path required by `open`) alongside `id: "<uuid>" | null`.
+                    let note_path = match object.get("path").filter(|v| !v.is_null()) {
+                        Some(v) => v.as_str().map(str::trim).filter(|s| !s.is_empty())?,
+                        None => bare,
+                    };
+                    let note_path = note_path.strip_prefix("notes:").unwrap_or(note_path);
+                    if !valid_icloud_note_id(note_path) {
+                        return None;
+                    }
+                    note_path
+                }
+                _ => {
+                    let base = bare.split('|').next().unwrap_or(bare);
+                    if !valid_open_arg(base) {
+                        return None;
+                    }
+                    base
+                }
+            };
+            format!("{sub}:{normalized}")
         }
         "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli" => {
             if let Some(account) = object.get("account").and_then(Value::as_str).map(str::trim).filter(|s| valid_messages_part(s) && !s.contains('/'))
@@ -463,7 +537,9 @@ pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &s
                         if !valid_messages_part(raw_id) {
                             return None;
                         }
-                        format!("{account}/{thread}#{raw_id}")
+                        // `messages-for-omarchy/internal/open` splits on `LastIndex("#")` and rejects `#` in chat;
+                        // fall back to opening the exact chat when a message ID itself contains `#`.
+                        if raw_id.contains('#') { format!("{account}/{thread}") } else { format!("{account}/{thread}#{raw_id}") }
                     }
                     None => {
                         if valid_messages_part(raw_id) && !raw_id.contains('/') && !raw_id.contains('#') {

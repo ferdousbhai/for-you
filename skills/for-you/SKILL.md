@@ -30,8 +30,8 @@ Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI) for L
 
 1. Run `for-you --refresh --json` and inspect underlying source items read-only first.
 2. Ask the owner to confirm before sending, deleting, or archiving (show exact recipient/target).
-3. Execute approved actions only, mark handled with `for-you done <id>`, and run `for-you wake --app <cli>` after source mutations.
-4. Reversible by default: `for-you undo <action-id>` reverses logged actions; `for-you done --undo`, `snooze --undo`, `dismiss --undo` restore items.
+3. Separate true positives from false positives for the `ghost-decision-0.8b` flywheel: use `for-you done <id>` ONLY for true positives you actually handled; for false positives (auto-receipts, cold pitches, FYI noise, group chatter not for the owner), use `for-you dismiss <id>` (hide) or `for-you act <id> <archive|spam|trash|block>` (source action) so `for-you decide audit --overrides-only` records `owner_override` training targets. Run `for-you wake --app <cli>` after external CLI mutations.
+4. Reversible by default: `for-you undo <action-id>` reverses logged actions (and logs an `"undone"` false-negative override); `for-you done --undo`, `snooze --undo`, `dismiss --undo` restore items.
 
 ## Setup & Optional Apps
 

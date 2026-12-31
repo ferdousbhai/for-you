@@ -1211,25 +1211,107 @@ pub fn valid_id(id: &str) -> bool {
     !trimmed.is_empty() && trimmed.len() <= 200 && !trimmed.starts_with('-') && trimmed.chars().all(|c| !c.is_control())
 }
 
-/// Extract a `YYYY-MM-DD` due date following `📅` in a Markdown reminder line.
-fn extract_due(line: &str) -> Option<String> {
-    let after = line.split_once('📅')?.1.trim_start();
-    let token = after.split_whitespace().next()?;
-    if token.len() == 10
+fn is_ymd_date(token: &str) -> bool {
+    token.len() == 10
         && token.as_bytes()[4] == b'-'
         && token.as_bytes()[7] == b'-'
         && token.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
-    {
-        Some(token.to_string())
-    } else {
-        None
+}
+
+fn reminder_last_word(text: &str) -> (&str, &str) {
+    match text.rfind([' ', '\t']) {
+        Some(at) => (text[..at].trim_end(), &text[at + 1..]),
+        None => ("", text),
     }
 }
 
+fn is_reminder_tag(word: &str) -> bool {
+    word.strip_prefix('#').is_some_and(|name| {
+        !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/')) && !name.chars().all(|c| c.is_numeric())
+    })
+}
+
+fn is_reminder_symbol(word: &str) -> bool {
+    matches!(word.trim_end_matches('\u{FE0F}'), "🚩" | "🔺" | "⏫" | "🔼" | "🔽" | "⏬")
+}
+
+fn is_reminder_mark(word: &str) -> bool {
+    is_reminder_symbol(word) || is_reminder_tag(word)
+}
+
+/// Byte index where a trailing Obsidian Tasks repeat mark (`🔁 every [N] day|week|month|year(s)`) begins.
+fn reminder_repeat_at(text: &str) -> Option<usize> {
+    let at = text.rfind('🔁')?;
+    let after = text[at + '🔁'.len_utf8()..].trim_start_matches('\u{FE0F}');
+    let mut words = after.split_whitespace();
+    if words.next()? != "every" {
+        return None;
+    }
+    let mut unit = words.next()?;
+    if unit.parse::<u32>().is_ok() {
+        unit = words.next()?;
+    }
+    let singular = unit.strip_suffix('s').unwrap_or(unit);
+    (matches!(singular, "day" | "week" | "month" | "year") && words.next().is_none()).then_some(at)
+}
+
+/// Strip a trailing completion date (`✅ YYYY-MM-DD`) written on ticked Markdown reminders.
+fn strip_reminder_done(text: &str) -> &str {
+    let Some(at) = text.rfind('✅') else { return text };
+    let after = text[at + '✅'.len_utf8()..].trim_start_matches('\u{FE0F}').trim();
+    if !is_ymd_date(after) {
+        return text;
+    }
+    let before = &text[..at];
+    if before.is_empty() || before.ends_with([' ', '\t']) { before.trim_end() } else { text }
+}
+
+/// Split a trailing `📅 YYYY-MM-DD [HH:MM]` due marker from a Markdown reminder line, respecting `\📅` escapes.
+fn split_reminder_due(text: &str) -> (String, Option<String>) {
+    let Some(at) = text.rfind('📅') else { return (text.to_string(), None) };
+    if let Some(before) = text[..at].strip_suffix('\\') {
+        return (format!("{before}{}", &text[at..]), None);
+    }
+    let after = text[at + '📅'.len_utf8()..].trim_start_matches('\u{FE0F}').trim_start();
+    let Some(due) = after.split_whitespace().next().filter(|tok| is_ymd_date(tok)).map(str::to_string) else {
+        return (text.to_string(), None);
+    };
+    (text[..at].trim_end().to_string(), Some(due))
+}
+
+/// Strip trailing Obsidian Tasks / `icloud` reminder marks (`🔁 every ...`, `🚩`, `🔺`/`⏫`/`🔼`/`🔽`/`⏬`, `#tags`)
+/// and unescape a single leading `\` before a trailing literal mark or repeat.
+fn strip_reminder_marks(text: &str) -> String {
+    let no_repeat = match reminder_repeat_at(text) {
+        Some(at) if at == 0 || text[..at].ends_with([' ', '\t']) => text[..at].trim_end(),
+        _ => text.trim_end(),
+    };
+    let mut rest = no_repeat;
+    loop {
+        let (before, word) = reminder_last_word(rest);
+        if is_reminder_symbol(word) || (!before.is_empty() && is_reminder_tag(word)) {
+            rest = before;
+        } else {
+            break;
+        }
+    }
+    let word = reminder_last_word(rest).1;
+    let mut title = match word.strip_prefix('\\') {
+        Some(own) if is_reminder_mark(own.trim_start_matches('\\')) => format!("{}{own}", &rest[..rest.len() - word.len()]),
+        _ => rest.to_string(),
+    };
+    if let Some(at) = reminder_repeat_at(&title)
+        && title[..at].ends_with('\\')
+    {
+        title.remove(at - 1);
+    }
+    title
+}
+
 fn reminder_id_for_line(list: &str, rest: &str) -> Option<(String, String, Option<String>)> {
-    let due = extract_due(rest);
-    let title_raw = rest.split_once('📅').map_or(rest, |(before, _)| before).trim();
-    let title = clean_line(title_raw, MAX_TITLE);
+    let (before_due, due) = split_reminder_due(strip_reminder_done(rest.trim()));
+    let title_raw = strip_reminder_marks(&before_due);
+    let title = clean_line(&title_raw, MAX_TITLE);
     if title.is_empty() {
         return None;
     }
@@ -6616,6 +6698,134 @@ mod tests {
         assert_eq!(kadek_hits[0].kind, "reminder");
         assert!(!cands.iter().any(|c| c.title.contains("Already paid invoice")));
         assert!(cands.iter().any(|c| c.title.contains("Only in iCloud") && c.kind == "inbox"));
+    }
+
+    #[test]
+    fn reminder_parsing_and_dedup_strip_obsidian_tasks_marks_and_preserve_escapes() {
+        let scratch = Scratch::new();
+        let docs = scratch.docs();
+        let bills = docs.join("Reminders/Bills.md");
+        std::fs::write(
+            &bills,
+            concat!(
+                "- [ ] Call CIBC International to update address ⏫ 📅 2026-12-29 21:00\n",
+                "- [ ] Cancel Claude Team before renewal #subs 🚩 ⏫ 🔁 every month 📅 2026-12-30 09:00\n",
+                "- [x] Undated done task #home 🚩 🔼 ✅ 2026-12-29\n",
+                "- [x] Dated done task 🔽 📅 2026-12-28 10:00 ✅ 2026-12-29\n",
+                "- [ ] Review PR #123 📅 2026-12-30\n",
+                "- [ ] Raise the 🚩 high 📅 2026-12-30\n",
+                "- [ ] Up \\⏫ 📅 2026-12-30\n",
+                "- [ ] Loop \\🔁 every week ⏫ 📅 2026-12-30\n",
+                "- [ ] Call \\📅 Ann\n",
+            ),
+        )
+        .unwrap();
+
+        let inbox = vec![
+            InboxItem {
+                source: "reminders".into(),
+                id: "cibc|1798549200000".into(),
+                at: 1_000,
+                received_at: 1_000,
+                from: "Bills".into(),
+                line: "Call CIBC International to update address · due 20:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:cibc".into()),
+                url: None,
+                folder: None,
+                end_at: None,
+            },
+            InboxItem {
+                source: "reminders".into(),
+                id: "claude|1798592400000".into(),
+                at: 1_001,
+                received_at: 1_001,
+                from: "Bills".into(),
+                line: "Cancel Claude Team before renewal · due 09:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:claude".into()),
+                url: None,
+                folder: None,
+                end_at: None,
+            },
+            InboxItem {
+                source: "reminders".into(),
+                id: "undated-done|1798592400001".into(),
+                at: 1_002,
+                received_at: 1_002,
+                from: "Bills".into(),
+                line: "Undated done task · due 10:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:undated-done".into()),
+                url: None,
+                folder: None,
+                end_at: None,
+            },
+            InboxItem {
+                source: "reminders".into(),
+                id: "dated-done|1798592400002".into(),
+                at: 1_003,
+                received_at: 1_003,
+                from: "Bills".into(),
+                line: "Dated done task · due 10:00".into(),
+                app: Some("icloud".into()),
+                open_id: Some("reminders:dated-done".into()),
+                url: None,
+                folder: None,
+                end_at: None,
+            },
+        ];
+        let polled = vec![Candidate {
+            id: "source:apple-reminders:cibc".into(),
+            kind: "source".into(),
+            source: "apple-reminders".into(),
+            title: "Call CIBC International to update address".into(),
+            from: "Bills".into(),
+            from_address: None,
+            raw_id: Some("cibc".into()),
+            snippet: String::new(),
+            due: Some("2026-12-29".into()),
+            at: 2_000,
+            fingerprint: "fp-cibc".into(),
+            open: Some(OpenTarget::Url("x-apple-reminderkit://REMCDReminder/cibc".into())),
+        }];
+
+        let cands = collect_candidates(&docs, &inbox, &polled, &[]);
+        let cibc_hits: Vec<&Candidate> = cands.iter().filter(|c| c.title.contains("CIBC")).collect();
+        assert_eq!(cibc_hits.len(), 1, "{cibc_hits:?}");
+        assert_eq!(cibc_hits[0].kind, "reminder");
+        assert_eq!(cibc_hits[0].title, "Call CIBC International to update address");
+        assert_eq!(cibc_hits[0].due.as_deref(), Some("2026-12-29"));
+
+        let claude_hits: Vec<&Candidate> = cands.iter().filter(|c| c.title.contains("Claude Team")).collect();
+        assert_eq!(claude_hits.len(), 1, "{claude_hits:?}");
+        assert_eq!(claude_hits[0].kind, "reminder");
+        assert_eq!(claude_hits[0].title, "Cancel Claude Team before renewal");
+
+        assert!(!cands.iter().any(|c| c.title.contains("Undated done task")));
+        assert!(!cands.iter().any(|c| c.title.contains("Dated done task")));
+        assert!(cands.iter().any(|c| c.title == "Review PR #123"));
+        assert!(cands.iter().any(|c| c.title == "Raise the 🚩 high"));
+        assert!(cands.iter().any(|c| c.title == "Up ⏫"));
+        assert!(cands.iter().any(|c| c.title == "Loop 🔁 every week"));
+        assert!(cands.iter().any(|c| c.title == "Call 📅 Ann" && c.due.is_none()));
+
+        // Tick and untick preserve original marks on disk, and untick still works after `✅ YYYY-MM-DD` is appended.
+        let cibc_id = cibc_hits[0].id.clone();
+        assert!(tick_reminder(&docs, &cibc_id).unwrap());
+        let after_tick = std::fs::read_to_string(&bills).unwrap();
+        assert!(after_tick.contains("- [x] Call CIBC International to update address ⏫ 📅 2026-12-29 21:00\n"));
+        let with_done_date = after_tick.replace("2026-12-29 21:00\n", "2026-12-29 21:00 ✅ 2026-12-30\n");
+        std::fs::write(&bills, with_done_date).unwrap();
+        assert!(untick_reminder(&docs, &cibc_id).unwrap());
+        assert!(std::fs::read_to_string(&bills).unwrap().contains("- [ ] Call CIBC International to update address ⏫ 📅 2026-12-29 21:00"));
+
+        // Undated ticked reminder with trailing `✅ YYYY-MM-DD` also unticks cleanly.
+        let (undated_id, undated_title, undated_due) = reminder_id_for_line("Bills", "Undated done task").unwrap();
+        assert_eq!(undated_title, "Undated done task");
+        assert!(undated_due.is_none());
+        assert!(untick_reminder(&docs, &undated_id).unwrap());
+        assert!(std::fs::read_to_string(&bills).unwrap().contains("- [ ] Undated done task #home 🚩 🔼 ✅ 2026-12-29\n"));
     }
 
     #[test]

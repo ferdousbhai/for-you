@@ -23,6 +23,7 @@ pub mod random;
 pub mod server;
 pub mod setup;
 pub mod sources_poll;
+pub mod sqlite;
 mod text;
 pub mod token;
 pub mod turn;

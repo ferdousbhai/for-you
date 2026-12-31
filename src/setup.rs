@@ -416,7 +416,7 @@ pub fn default_sources_for(app_id: &str) -> BTreeMap<String, Value> {
         "cloudmail" => BTreeMap::from([(
             "cloudmail".into(),
             json!({
-                "command": ["cloudmail", "inbox", "--unread", "--quiet"],
+                "command": ["cloudmail", "thread", "list", "--unread", "--quiet"],
                 "every": "30m",
                 "on": "cloudmail",
                 "actions": {

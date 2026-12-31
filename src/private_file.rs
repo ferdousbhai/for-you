@@ -3,7 +3,6 @@
 //! read, high-volume daemon state stores (`for-you.json`, `inbox.json`) use
 //! compact JSON without the 1 MiB control-file ceiling, and all writes go
 //! private (0600) through a temporary file and one rename.
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -58,15 +57,6 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> io::Result<()> {
     write_text_atomic(path, &rendered)
 }
 
-/// Replace `path` with `value` as compact JSON (one line + newline), private (0600),
-/// through a per-writer temporary file and one rename. Used for daemon-owned state stores
-/// like `for-you.json` and `inbox.json`, which are not constrained by the 1 MiB control-file cap.
-pub fn write_json_compact_atomic(path: &Path, value: &Value) -> io::Result<()> {
-    let mut rendered = serde_json::to_string(value).expect("a JSON value serializes");
-    rendered.push('\n');
-    write_text_atomic(path, &rendered)
-}
-
 /// Stream-deserialize a typed JSON state file directly via `BufReader` (no intermediate `Value` DOM).
 /// Returns `Ok(None)` when absent.
 pub fn read_typed_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, String> {
@@ -76,39 +66,6 @@ pub fn read_typed_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, St
         Err(error) => return Err(error.to_string()),
     };
     serde_json::from_reader(BufReader::new(file)).map(Some).map_err(|error| error.to_string())
-}
-
-/// Replace `path` atomically with `value` serialized directly via `BufWriter` (mode `0600`, no intermediate `Value` DOM).
-pub fn write_typed_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
-    write_atomic_with(path, |writer| {
-        serde_json::to_writer(&mut *writer, value).map_err(io::Error::other)?;
-        writer.write_all(b"\n")
-    })
-}
-
-/// Replace `path` atomically with newline-delimited JSON entries serialized via `BufWriter` (mode `0600`).
-pub fn write_typed_jsonl_atomic<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
-    write_atomic_with(path, |writer| {
-        for item in items {
-            serde_json::to_writer(&mut *writer, item).map_err(io::Error::other)?;
-            writer.write_all(b"\n")?;
-        }
-        Ok(())
-    })
-}
-
-/// Append typed JSONL records to `path` via `BufWriter`, creating with mode `0600` if absent and refusing symlinks.
-pub fn append_typed_jsonl<T: Serialize>(path: &Path, items: &[T]) -> io::Result<()> {
-    if items.is_empty() {
-        return Ok(());
-    }
-    let file = std::fs::OpenOptions::new().create(true).append(true).custom_flags(libc::O_NOFOLLOW).mode(0o600).open(path)?;
-    let mut writer = BufWriter::new(file);
-    for item in items {
-        serde_json::to_writer(&mut writer, item).map_err(io::Error::other)?;
-        writer.write_all(b"\n")?;
-    }
-    writer.flush()
 }
 
 fn write_atomic_with(path: &Path, write_fn: impl FnOnce(&mut BufWriter<std::fs::File>) -> io::Result<()>) -> io::Result<()> {
@@ -151,23 +108,13 @@ mod tests {
         assert!(write_json_atomic(&control, &big).is_err());
 
         let state = dir.join("for-you.json");
-        write_json_compact_atomic(&state, &big).unwrap();
+        write_text_atomic(&state, &format!("{big}\n")).unwrap();
         assert!(read_text(&state).is_err(), "control-file reader still enforces 1 MiB cap");
         let loaded = read_state_text(&state).unwrap().expect("state text");
         let parsed: Value = serde_json::from_str(&loaded).unwrap();
         assert_eq!(parsed["payload"].as_str().unwrap().len(), 1_250_000);
-
-        // append_typed_jsonl creates mode 0600 and refuses symlinks via O_NOFOLLOW.
         use std::os::unix::fs::PermissionsExt;
-        let log = dir.join("audit.jsonl");
-        append_typed_jsonl(&log, &[json!({ "ok": true })]).unwrap();
-        assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
-        let outside = dir.join("outside.jsonl");
-        std::fs::write(&outside, "").unwrap();
-        let sym = dir.join("escape.jsonl");
-        std::os::unix::fs::symlink(&outside, &sym).unwrap();
-        assert!(append_typed_jsonl(&sym, &[json!({ "ok": true })]).is_err());
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "");
+        assert_eq!(std::fs::metadata(&state).unwrap().permissions().mode() & 0o777, 0o600);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

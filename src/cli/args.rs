@@ -37,7 +37,7 @@ fn suggest_flag(name: &str, verb: &str, boolean: &[&'static str], value: &[&'sta
     let all = || COMMON.iter().chain(boolean.iter()).chain(value.iter()).copied();
     let mapped = match (verb, name) {
         ("setup", "dry-run" | "preview") => Some("plan"),
-        ("list" | "log" | "inbox", "max" | "count" | "top" | "n") => Some("limit"),
+        ("list" | "inbox", "max" | "count" | "top" | "n") => Some("limit"),
         ("list", "force" | "sync" | "reload") => Some("refresh"),
         ("done" | "snooze" | "dismiss", "revert" | "restore") => Some("undo"),
         _ => None,
@@ -106,7 +106,7 @@ pub(crate) fn parse_args(argv: &[String], verb: &str, boolean: &[&'static str], 
             (None, None) if allow_short_limit && word == "-n" => ("limit", None),
             // A lone dash is a word: `say -` reads stdin.
             (None, None) if word.starts_with('-') && word.len() > 1 => {
-                return Err(CliError::usage(format!("Unknown option '{word}' for `for-you {verb}`. Try: for-you help {verb}")));
+                return Err(CliError::usage(format!("Unknown option '{word}' for `for-you {verb}`. Try: for-you {verb} --help")));
             }
             (None, None) => {
                 parsed.positionals.push(word.clone());
@@ -116,20 +116,20 @@ pub(crate) fn parse_args(argv: &[String], verb: &str, boolean: &[&'static str], 
         let known = |names: &[&'static str]| names.iter().copied().find(|known| *known == name);
         if let Some(name) = known(&COMMON).or_else(|| known(boolean)) {
             if inline.is_some() {
-                return Err(CliError::usage(format!("--{name} takes no value. Try: for-you help {verb}")));
+                return Err(CliError::usage(format!("--{name} takes no value. Try: for-you {verb} --help")));
             }
             parsed.flags.push((name, None));
         } else if let Some(name) = known(value) {
             match inline.map(str::to_string).or_else(|| words.next().cloned()).filter(|value| !value.is_empty()) {
                 Some(value) => parsed.flags.push((name, Some(value))),
-                None => return Err(CliError::usage(format!("--{name} needs a value. Try: for-you help {verb}"))),
+                None => return Err(CliError::usage(format!("--{name} needs a value. Try: for-you {verb} --help"))),
             }
         } else if let Some(cmd) = flag_replacement(verb, name) {
             return Err(CliError::usage(format!("Unknown option '--{name}' for `for-you {verb}`. Try: {cmd}")));
         } else {
             let hint = match suggest_flag(name, verb, boolean, value) {
-                Some(closest) => format!("Did you mean '--{closest}'? Try: for-you help {verb}"),
-                None => format!("Try: for-you help {verb}"),
+                Some(closest) => format!("Did you mean '--{closest}'? Try: for-you {verb} --help"),
+                None => format!("Try: for-you {verb} --help"),
             };
             return Err(CliError::usage(format!("Unknown option '--{name}' for `for-you {verb}`. {hint}")));
         }

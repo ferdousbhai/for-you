@@ -10,7 +10,7 @@ mod wait;
 use crate::client::{Client, ClientError};
 use crate::env::Env;
 use args::{ParsedArgs, parse_args};
-use output::{CommandDoc, Rendered, render_command_help, render_exit_codes, render_usage};
+use output::{CommandDoc, Rendered, render_command_help, render_usage};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -22,15 +22,6 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_UNREACHABLE: i32 = 3;
 pub const EXIT_UNAUTHORIZED: i32 = 4;
 pub const EXIT_NOT_FOUND: i32 = 5;
-
-const EXIT_CODES: &[(i32, &str)] = &[
-    (EXIT_SUCCESS, "Success."),
-    (EXIT_FAILURE, "General failure."),
-    (EXIT_USAGE, "Invalid command or flags."),
-    (EXIT_UNREACHABLE, "Cannot reach for-youd."),
-    (EXIT_UNAUTHORIZED, "Unauthorized (invalid or missing API token)."),
-    (EXIT_NOT_FOUND, "Requested item or resource not found."),
-];
 
 const EMBEDDED_SKILL: &str = include_str!("../../skills/for-you/SKILL.md");
 
@@ -136,6 +127,7 @@ struct Command {
     doc: CommandDoc,
     boolean: &'static [&'static str],
     value: &'static [&'static str],
+    hidden: bool,
     run: Run,
 }
 
@@ -148,7 +140,19 @@ fn command(
     value: &'static [&'static str],
     run: Run,
 ) -> Command {
-    Command { doc: CommandDoc { verb, usage, summary, example }, boolean, value, run }
+    Command { doc: CommandDoc { verb, usage, summary, example }, boolean, value, hidden: false, run }
+}
+
+fn hidden_command(
+    verb: &'static str,
+    usage: &'static str,
+    summary: &'static str,
+    example: &'static str,
+    boolean: &'static [&'static str],
+    value: &'static [&'static str],
+    run: Run,
+) -> Command {
+    Command { doc: CommandDoc { verb, usage, summary, example }, boolean, value, hidden: true, run }
 }
 
 fn commands() -> Vec<Command> {
@@ -209,15 +213,6 @@ fn commands() -> Vec<Command> {
             for_you::undo_command,
         ),
         command(
-            "log",
-            "log [--limit <n>] [--json] [-q]",
-            "Show the recent reversible action ledger (cap 20 in text).",
-            "for-you log --limit 20",
-            none,
-            &["limit"],
-            for_you::log_command,
-        ),
-        command(
             "dismiss",
             "dismiss <id> [--undo] [--json] [-q]",
             "Hide an item until its content changes.",
@@ -235,11 +230,11 @@ fn commands() -> Vec<Command> {
             &["hours"],
             for_you::snooze_command,
         ),
-        command(
+        hidden_command(
             "inbox",
             "inbox [--limit <n>] [--json] [-q]",
-            "List raw waiting event-watcher arrivals (cap 20 in text).",
-            "for-you inbox --limit 20",
+            "List raw waiting event-watcher arrivals (internal bar widget bridge).",
+            "for-you inbox --json",
             none,
             &["limit"],
             inbox_command,
@@ -264,19 +259,19 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "wait",
-            "wait [list [--all] | add <when> (--do <prompt> [--agent <name>] [--model <name>] | -- <cmd...>) [--source <csv>] [--match <csv>] [--cwd <dir>] [--confidence <0.5-1>] [--expires <days>] [--repeat] [--include-existing] [--id <id>] | remove <id> [--undo] | test <id>] [--json] [-q]",
+            "wait <add <when> (--do <prompt> [--agent <name>] [--model <name>] | -- <cmd...>) [--source <csv>] [--match <csv>] [--cwd <dir>] [--confidence <0.5-1>] [--expires <days>] [--repeat] [--include-existing] [--id <id>] | remove <id> [--undo] | test <id>> [--json] [-q]",
             "Wait for an incoming condition X via the decision model, then run Y.",
             "for-you wait add \"Shopify approved payouts\" --match shopify --expires 60 --do \"Wire SHOPIFY_CATALOG_ID\"",
-            &["all", "repeat", "include-existing", "undo"],
+            &["repeat", "include-existing", "undo"],
             &["do", "agent", "model", "cwd", "source", "match", "confidence", "expires", "id"],
             wait::wait_command,
         ),
         command(
             "decide",
-            "decide [model [local|<provider>/<model>|list] | audit [--teacher] [--teacher-model <m>] [--export <file.jsonl>] [--overrides-only] [--sample <n>] [--source <name>] [--redact] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
-            "Classify items, switch decision models, or audit and export feedback.",
+            "decide [model [local|<provider>/<model>] | audit [--teacher] [--teacher-model <m>] [--export <file.jsonl>] [--overrides-only] [--sample <n>] [--clear]] [--batch] [--spec <file>] [--question <text>] [--json] [-q]",
+            "Classify items, switch decision models, or run teacher shadow audit & export.",
             "for-you decide audit --teacher --export overrides.jsonl",
-            &["batch", "bool", "teacher", "clear", "redact", "overrides-only"],
+            &["batch", "bool", "teacher", "clear", "overrides-only"],
             &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source", "export"],
             decide::decide_command,
         ),
@@ -307,7 +302,6 @@ fn commands() -> Vec<Command> {
             none,
             status_command,
         ),
-        command("help", "help [command|exit-codes]", "Show command help or exit codes.", "for-you help decide", none, none, help_command),
     ]
 }
 
@@ -481,15 +475,18 @@ fn suggest_command(word: &str, cmds: &[Command]) -> String {
         "trash" | "delete" | "rm" | "remove" => Some("for-you act <id> trash"),
         "spam" => Some("for-you act <id> spam"),
         "block" => Some("for-you act <id> block"),
-        "history" | "actions" | "ledger" => Some("for-you log"),
+        "log" | "history" | "actions" | "ledger" => Some(
+            "sqlite3 -readonly -json ~/.local/share/for-you/state.sqlite \"SELECT id, source, action, from_who, title, dry_run, undone, at FROM actions ORDER BY pos ASC LIMIT 20\"",
+        ),
         "audit" => Some("for-you decide audit"),
-        "model" | "models" => Some("for-you decide model list"),
+        "model" | "models" => Some("for-you decide model"),
         "hide" | "ignore" | "mute" => Some("for-you dismiss <id>"),
         "post" | "create" | "new" | "push" => Some("for-you add \"<title>\""),
         "config" | "connect" | "install" | "init" | "apps" => Some("for-you setup --status --json"),
         "doctor" | "health" | "ping" => Some("for-you status --json"),
         "skills" => Some("for-you skill install"),
-        "watch" | "trigger" | "triggers" | "waits" | "when" | "await" => Some("for-you wait"),
+        "watch" | "trigger" | "triggers" | "waits" | "when" | "await" => Some("for-you wait add \"<when X>\" --do \"<do Y>\""),
+        "help" => Some("for-you --help"),
         _ => None,
     };
     if let Some(cmd) = mapped {
@@ -497,6 +494,7 @@ fn suggest_command(word: &str, cmds: &[Command]) -> String {
     }
     if let Some((_, best)) = cmds
         .iter()
+        .filter(|c| !c.hidden)
         .filter_map(|c| {
             let d = args::edit_distance(&lower, c.doc.verb);
             (d <= 2).then_some((d, c.doc.verb))
@@ -505,24 +503,7 @@ fn suggest_command(word: &str, cmds: &[Command]) -> String {
     {
         return format!("for-you {best}");
     }
-    "for-you help".to_string()
-}
-
-fn help_command(ctx: &mut Context) -> Result<i32, CliError> {
-    let cmds = commands();
-    let text = match ctx.parsed.positionals.first().map(String::as_str) {
-        None => render_usage(&cmds.iter().map(|c| &c.doc).collect::<Vec<_>>()),
-        Some("exit-codes") => render_exit_codes(EXIT_CODES),
-        Some(topic) => {
-            let cmd = cmds
-                .iter()
-                .find(|c| c.doc.verb == topic)
-                .ok_or_else(|| CliError::usage(format!("Unknown command '{topic}'. Try: {}", suggest_command(topic, &cmds))))?;
-            render_command_help(&cmd.doc)
-        }
-    };
-    ctx.out(&text);
-    Ok(EXIT_SUCCESS)
+    "for-you --help".to_string()
 }
 
 pub fn main(args: &[String], runtime: &mut Runtime<'_>) -> i32 {
@@ -533,7 +514,8 @@ pub fn main(args: &[String], runtime: &mut Runtime<'_>) -> i32 {
         return EXIT_SUCCESS;
     }
     if matches!(first, Some("-h" | "--help")) {
-        let text = render_usage(&cmds.iter().map(|c| &c.doc).collect::<Vec<_>>());
+        let visible_docs: Vec<&CommandDoc> = cmds.iter().filter(|c| !c.hidden).map(|c| &c.doc).collect();
+        let text = render_usage(&visible_docs);
         let _ = runtime.stdout.write_all(text.as_bytes());
         return EXIT_SUCCESS;
     }
@@ -928,11 +910,15 @@ mod tests {
 
         let (cf, _, ef) = run_cli(&env, &["list", "--refesh"]);
         assert_eq!(cf, EXIT_USAGE);
-        assert!(ef.contains("--refresh") && ef.contains("Try: for-you help list"), "{ef}");
+        assert!(ef.contains("--refresh") && ef.contains("Try: for-you list --help"), "{ef}");
 
         let (cd, _, ed) = run_cli(&env, &["setup", "--dry-run"]);
         assert_eq!(cd, EXIT_USAGE);
-        assert!(ed.contains("--plan") && ed.contains("Try: for-you help setup"), "{ed}");
+        assert!(ed.contains("--plan") && ed.contains("Try: for-you setup --help"), "{ed}");
+
+        let (clog, _, elog) = run_cli(&env, &["log"]);
+        assert_eq!(clog, EXIT_USAGE);
+        assert!(elog.contains("sqlite3 -readonly -json") && elog.contains("state.sqlite"), "{elog}");
 
         let (cz, _, ez) = run_cli(&env, &["list", "--limit", "0"]);
         assert_eq!(cz, EXIT_USAGE);
@@ -990,13 +976,18 @@ mod tests {
         .unwrap();
         env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
 
-        // Explicit empty states (zero silent empty stdout, zero ANSI escapes).
-        for (args, expected) in [(&[][..], "(0)"), (&["log"][..], "(0)"), (&["inbox"][..], "(0"), (&["context", "hello"][..], "(0 items)")] {
+        // Explicit empty states (zero silent empty stdout, zero ANSI escapes), and `--help` hides internal `inbox`.
+        for (args, expected) in [(&[][..], "(0)"), (&["inbox"][..], "(0"), (&["context", "hello"][..], "(0 items)")] {
             let (c, out, err) = run_cli(&env, args);
             assert_eq!(c, EXIT_SUCCESS, "args={args:?} stderr={err}");
             assert!(out.contains(expected), "args={args:?} stdout={out:?}");
             assert!(!out.contains('\x1b'), "must not emit ANSI escapes: {out:?}");
         }
+        let (c_help, out_help, _) = run_cli(&env, &["--help"]);
+        assert_eq!(c_help, EXIT_SUCCESS);
+        assert!(!out_help.contains("\n  inbox "), "hidden widget RPC `inbox` must not appear in --help:\n{out_help}");
+        assert!(!out_help.contains("\n  log "), "removed `log` must not appear in --help:\n{out_help}");
+        assert!(!out_help.contains("\n  help "), "removed `help` verb must not appear in --help:\n{out_help}");
 
         // Bounded default `--limit` (20) + explicit `-n 5` + JSON truncation only when `--limit` passed.
         for i in 0..25 {
@@ -1084,9 +1075,13 @@ mod tests {
         assert_eq!(c_live2, EXIT_SUCCESS, "stderr: {err_live2}");
         assert!(out_live2.contains("Ran archive on source:live-mail:2") && out_live2.contains("Undo: for-you undo "), "{out_live2}");
 
-        let (c_log1, out_log1, err_log1) = run_cli(&env, &["log", "--limit", "1"]);
-        assert_eq!(c_log1, EXIT_SUCCESS, "stderr: {err_log1}");
-        assert!(out_log1.contains("showing 1 of 2 (pass --limit 2 for all)"), "{out_log1}");
+        // Action ledger is persisted directly in WAL `state.sqlite` `actions` table.
+        let db = crate::sqlite::SqliteDb::open(dir.join("data/for-you/state.sqlite")).unwrap();
+        let act_rows = db.lock().query("SELECT item_id, action FROM actions ORDER BY pos ASC;", &[], |r| (r.text(0), r.text(1))).unwrap();
+        assert_eq!(
+            act_rows,
+            vec![("source:live-mail:2".to_string(), "archive".to_string()), ("source:live-mail:1".to_string(), "archive".to_string())]
+        );
 
         listening.close();
         host.shutdown();
@@ -1284,9 +1279,13 @@ mod tests {
         assert_eq!(c2, EXIT_SUCCESS, "stderr: {err2}");
         assert!(out2.contains("Armed wait pr-hook"), "{out2}");
 
-        let (c_list, out_list, err_list) = run_cli(&["wait"]);
-        assert_eq!(c_list, EXIT_SUCCESS, "stderr: {err_list}");
-        assert!(out_list.contains("shopify-payout") && out_list.contains("pr-hook"), "{out_list}");
+        let (c_list, _, err_list) = run_cli(&["wait"]);
+        assert_eq!(c_list, EXIT_USAGE);
+        assert!(err_list.contains("sqlite3 -readonly -json") && err_list.contains("FROM waits"), "{err_list}");
+
+        let db = crate::sqlite::SqliteDb::open(dir.join("data/for-you/state.sqlite")).unwrap();
+        let wait_ids = db.lock().query("SELECT id FROM waits ORDER BY pos ASC;", &[], |r| r.text(0)).unwrap();
+        assert_eq!(wait_ids, vec!["pr-hook".to_string(), "shopify-payout".to_string()]);
 
         let (c_st, out_st, _) = run_cli(&["status"]);
         assert_eq!(c_st, EXIT_SUCCESS);

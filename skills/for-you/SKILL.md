@@ -1,11 +1,11 @@
 ---
 name: for-you
-description: Set up and triage cross-app attention items (Gmail/Calendar, unified iCloud & macOS Apple apps, HEY, Cloudmail, WhatsApp, Telegram, Signal, Google Messages, iMessage, GitHub, optional local Reminders) using a local 0.8B or Google decision model via `for-you`. Use when checking what needs attention, reviewing open items, running reversible actions/undo, posting worker outcomes, classifying batches, or configuring optional apps and decision models.
+description: Set up and triage cross-app attention items (Gmail/Calendar, unified iCloud & macOS Apple apps, HEY, Cloudmail, WhatsApp, Telegram, Signal, Google Messages, iMessage, GitHub, optional local Reminders) using a local 0.8B or Google decision model via `for-you` and its WAL `~/.local/share/for-you/state.sqlite` database. Use when checking what needs attention, reviewing open items, running reversible actions/undo, posting worker outcomes, classifying batches, or configuring optional apps and decision models.
 ---
 
 # For you (`for-you`)
 
-Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI) for Linux/Omarchy and Apple Silicon macOS.
+Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI + WAL `~/.local/share/for-you/state.sqlite`) for Linux/Omarchy and Apple Silicon macOS.
 
 ## Quick Reference
 
@@ -16,21 +16,29 @@ Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI) for L
 | Open item locally | `for-you open <id>` | Opens native app, deep link, browser, or `Reminders/*.md` |
 | Mark handled | `for-you done <id> [--undo]` | Ticks `Reminders/*.md` checkbox or clears by fingerprint |
 | Snooze / dismiss | `for-you snooze <id> [--hours 24] [--undo]` / `for-you dismiss <id> [--undo]` | `1–720` h snooze; dismiss hides until content changes |
-| Source action | `for-you act <id> <archive\|spam\|trash\|block>` | Runs configured source action immediately; ask owner first |
-| Action ledger & undo | `for-you log [--limit 20] [--json]` / `for-you undo <action-id>` | Reverses action & protects sender |
-| Raw inbox / wake | `for-you inbox [--limit 20]` / `for-you wake [--source S] [--app A] [--subcommand C]` | Wake pollers after mutating mail/chats/issues |
+| Source action & undo | `for-you act <id> <archive\|spam\|trash\|block>` / `for-you undo <action-id>` | Reversible; `undo` reverses action & protects sender |
+| Wake pollers | `for-you wake [--source S] [--app A] [--subcommand C]` | Wake pollers after mutating mail/chats/issues |
 | Wait for X, do Y | `for-you wait add "<when X>" --do "<do Y>" [--agent agy\|claude\|codex\|ghost] [--model M] [--expires D] [--source S] [--match K] [--cwd D]` | Decision-gated trigger (`-- <cmd...>` for raw argv, `remove <id> [--undo]`, `test <id>`) |
 | Turn context | `for-you context "<prompt>" [--mark-reviewed]` | Bounded `<for-you>` / `<inbox>` block |
 | Health & setup | `for-you status [--json]` / `for-you setup --status --json` | Read-only status; never blocks off a TTY |
 | Classify / batch | `for-you decide --question "..." --choice a="desc" --choice b="desc" --state '{...}'` | Add `--batch --spec spec.json < items.jsonl` for streams |
-| Model & audit | `for-you decide model [list\|local\|google/gemini-decision-2]` / `for-you decide audit [--teacher] [--export f.jsonl]` | Supports `google/gemini-decision-*` & `--overrides-only` |
+| Model & teacher export | `for-you decide model [local\|google/gemini-decision-2]` / `for-you decide audit [--teacher] [--overrides-only] [--export f.jsonl]` | Supports `google/gemini-decision-*` & `--clear` |
 | Install skill | `for-you skill install` | Writes `~/.agents/skills/for-you/SKILL.md` + harness symlinks |
+
+## Read State Directly via SQLite (`~/.local/share/for-you/state.sqlite`)
+
+Instead of custom read/log/list wrappers, query the WAL database read-only with `sqlite3 -readonly -json ~/.local/share/for-you/state.sqlite`:
+
+- **Action ledger (for `for-you undo <id>`):** `SELECT id, source, action, from_who, title, dry_run, undone, at FROM actions ORDER BY pos ASC LIMIT 20`
+- **Raw watcher arrivals:** `SELECT source, id, from_who, line, at FROM inbox ORDER BY pos ASC LIMIT 20`
+- **Wait rules:** `SELECT id, status, when_cond, repeat, fire_count, expires_at FROM waits ORDER BY pos ASC`
+- **Decision audit & overrides:** `SELECT source, outcome, action, keep, title FROM decision_audit WHERE outcome IS NOT NULL ORDER BY seq DESC LIMIT 40`
 
 ## Review & Safety Workflow
 
 1. Run `for-you --refresh --json` and inspect underlying source items read-only first.
 2. Ask the owner to confirm before sending, deleting, or archiving (show exact recipient/target).
-3. Separate true positives from false positives for the `ghost-decision-0.8b` flywheel: use `for-you done <id>` ONLY for true positives you actually handled; for false positives (auto-receipts, cold pitches, FYI noise, group chatter not for the owner), use `for-you dismiss <id>` (hide) or `for-you act <id> <archive|spam|trash|block>` (source action) so `for-you decide audit --overrides-only` records `owner_override` training targets. Run `for-you wake --app <cli>` after external CLI mutations.
+3. Separate true positives from false positives for the `ghost-decision-0.8b` flywheel: use `for-you done <id>` ONLY for true positives you actually handled; for false positives (auto-receipts, cold pitches, FYI noise, group chatter not for the owner), use `for-you dismiss <id>` (hide) or `for-you act <id> <archive|spam|trash|block>` (source action) so `decision_audit` records `owner_override` training targets. Run `for-you wake --app <cli>` after external CLI mutations.
 4. Reversible by default: `for-you undo <action-id>` reverses logged actions (and logs an `"undone"` false-negative override); `for-you done --undo`, `snooze --undo`, `dismiss --undo` restore items.
 
 ## Setup & Optional Apps

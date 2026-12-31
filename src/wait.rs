@@ -32,9 +32,9 @@ pub const ALLOWED_AGENTS: [&str; 4] = ["agy", "claude", "codex", "ghost"];
 const MAX_WAIT_BATCH_ITEMS: usize = 16;
 const MS_PER_DAY: f64 = 86_400_000.0;
 
-/// Where wait rules live: `waits.json` in the `for-you` data dir.
+/// Where wait rules live: `state.sqlite` in the `for-you` data dir.
 pub fn path(data_dir: &Path) -> PathBuf {
-    data_dir.join("waits.json")
+    data_dir.join(crate::sqlite::STATE_DB_FILENAME)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,21 +430,58 @@ pub struct WaitEvalOutcome {
 
 pub struct WaitStore {
     file: PathBuf,
+    db: Option<crate::sqlite::SqliteDb>,
     logger: Option<Logger>,
     rules: Mutex<Vec<WaitRule>>,
 }
 
 impl WaitStore {
     pub fn open(file: PathBuf, logger: Option<Logger>) -> Self {
-        let mut loaded = match private_file::read_typed_json::<WaitsDisk>(&file) {
-            Ok(Some(disk)) => disk.waits,
-            Ok(None) => Vec::new(),
+        let db_path = crate::sqlite::db_path_for(&file);
+        let legacy_json = if file.extension().and_then(|e| e.to_str()) == Some("json") {
+            file.clone()
+        } else {
+            db_path.parent().unwrap_or_else(|| Path::new(".")).join("waits.json")
+        };
+        let db = match crate::sqlite::SqliteDb::open(db_path.clone()) {
+            Ok(db) => Some(db),
             Err(err) => {
                 if let Some(log) = &logger {
-                    log.warn("failed to load waits.json; starting empty", json!({ "path": file.display().to_string(), "error": err }));
+                    log.warn(
+                        "failed to open state.sqlite for waits; running in-memory",
+                        json!({ "path": db_path.display().to_string(), "error": err.to_string() }),
+                    );
                 }
-                Vec::new()
+                None
             }
+        };
+        let mut migrated_legacy = false;
+        let mut loaded = if let Some(ref db) = db {
+            let conn = db.lock();
+            if conn.get_kv("waits_v1").ok().flatten().is_some() {
+                conn.query("SELECT json FROM waits ORDER BY pos ASC;", &[], |r| r.text(0))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|raw| serde_json::from_str::<WaitRule>(&raw).ok())
+                    .collect()
+            } else {
+                migrated_legacy = true;
+                match private_file::read_typed_json::<WaitsDisk>(&legacy_json) {
+                    Ok(Some(disk)) => disk.waits,
+                    Ok(None) => Vec::new(),
+                    Err(err) => {
+                        if let Some(log) = &logger {
+                            log.warn(
+                                "failed to load legacy waits.json; starting empty",
+                                json!({ "path": legacy_json.display().to_string(), "error": err }),
+                            );
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+        } else {
+            Vec::new()
         };
         let mut recovered = false;
         let now = clock::now_ms();
@@ -460,24 +497,51 @@ impl WaitStore {
                 recovered = true;
             }
         }
-        let store = Self { file, logger, rules: Mutex::new(loaded) };
-        if recovered {
+        let store = Self { file: db_path, db, logger, rules: Mutex::new(loaded) };
+        if recovered || migrated_legacy {
             let guard = store.rules.lock().unwrap();
-            store.save_locked(&guard);
+            if store.save_locked(&guard) && migrated_legacy && legacy_json.is_file() {
+                let _ = std::fs::remove_file(&legacy_json);
+            }
         }
         store
     }
 
-    fn save_locked(&self, rules: &[WaitRule]) {
-        if let Some(parent) = self.file.parent() {
-            let _ = private_file::ensure_private_dir(parent);
+    fn save_locked(&self, rules: &[WaitRule]) -> bool {
+        use crate::sqlite::Param;
+        let Some(ref db) = self.db else {
+            return false;
+        };
+        let conn = db.lock();
+        let res = conn.with_tx(|tx| {
+            tx.execute("DELETE FROM waits;", &[])?;
+            for (pos, rule) in rules.iter().enumerate() {
+                let raw = serde_json::to_string(rule).map_err(std::io::Error::other)?;
+                let expires = rule.expires_at.map_or(Param::Null, Param::Int);
+                tx.execute(
+                    "INSERT INTO waits (pos, id, status, when_cond, repeat, fire_count, expires_at, updated_at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+                    &[
+                        Param::Int(pos as i64),
+                        Param::Text(&rule.id),
+                        Param::Text(rule.status.as_str()),
+                        Param::Text(&rule.when),
+                        Param::Int(i64::from(rule.repeat)),
+                        Param::Int(rule.fire_count as i64),
+                        expires,
+                        Param::Int(rule.updated_at),
+                        Param::Text(&raw),
+                    ],
+                )?;
+            }
+            tx.set_kv("waits_v1", "1")
+        });
+        if let Err(err) = res {
+            if let Some(log) = &self.logger {
+                log.warn("failed to persist waits to state.sqlite", json!({ "path": self.file.display().to_string(), "error": err.to_string() }));
+            }
+            return false;
         }
-        let disk = WaitsDisk { version: 1, waits: rules.to_vec() };
-        if let Err(err) = private_file::write_typed_json_atomic(&self.file, &disk)
-            && let Some(log) = &self.logger
-        {
-            log.warn("failed to persist waits.json", json!({ "path": self.file.display().to_string(), "error": err.to_string() }));
-        }
+        true
     }
 
     /// Transition any `Waiting` rules past `expires_at` to `Expired`; returns how many expired.

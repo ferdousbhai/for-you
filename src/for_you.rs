@@ -608,9 +608,9 @@ const MAX_DEDUP_BATCH: usize = 16;
 const SEMANTIC_DUP_MIN_PROB: f64 = 0.90;
 const SEMANTIC_DUP_MAX_RISK: f64 = 0.15;
 
-/// Where the For you state lives: `for-you.json` in the ghost home.
+/// Where the For you state lives: `state.sqlite` in the `for-you` data dir.
 pub fn path(ghost_home: &Path) -> PathBuf {
-    ghost_home.join("for-you.json")
+    ghost_home.join(crate::sqlite::STATE_DB_FILENAME)
 }
 
 /// One candidate gathered from inbox, polled sources, Reminders, or workers/sub-agents.
@@ -631,9 +631,7 @@ pub struct Candidate {
 }
 
 const CURRENT_SCORE_VERSION: u8 = 6;
-const CURRENT_STORAGE_VERSION: u32 = 2;
-const MAX_AUDIT_COMPACT_LINES: usize = MAX_AUDIT_ENTRIES * 2;
-const MAX_OUTBOUND_COMPACT_LINES: usize = 128;
+const CURRENT_STORAGE_VERSION: u32 = 3;
 const FAILED_ACTION_BACKOFF_MS: i64 = 15 * 60 * 1_000;
 
 fn default_score_version() -> u8 {
@@ -1165,6 +1163,8 @@ struct DupPairsCacheFile {
 
 #[derive(Clone)]
 struct StorePaths {
+    db_path: PathBuf,
+    db: Option<Arc<crate::sqlite::SqliteDb>>,
     core: PathBuf,
     scores: PathBuf,
     dup_pairs: PathBuf,
@@ -1173,9 +1173,27 @@ struct StorePaths {
 }
 
 impl StorePaths {
-    fn from_core(core: PathBuf) -> Self {
-        let dir = core.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fn from_path(path: PathBuf, logger: Option<&crate::log::Logger>) -> Self {
+        let db_path = crate::sqlite::db_path_for(&path);
+        let dir = db_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let core = if path.extension().and_then(|e| e.to_str()) == Some("json") { path } else { dir.join("for-you.json") };
+        let db = match crate::sqlite::SqliteDb::open(db_path.clone()) {
+            Ok(db) => Some(Arc::new(db)),
+            Err(err) => {
+                if let Some(log) = logger {
+                    log.error(
+                        "failed to open state.sqlite; running in-memory",
+                        json!({ "path": db_path.display().to_string(), "error": err.to_string() }),
+                    );
+                } else {
+                    eprintln!("for-youd: failed to open {}: {err}", db_path.display());
+                }
+                None
+            }
+        };
         Self {
+            db_path,
+            db,
             scores: dir.join("scores.json"),
             dup_pairs: dir.join("dup_pairs.json"),
             decision_audit: dir.join("decision_audit.jsonl"),
@@ -1208,13 +1226,13 @@ impl DirtyState {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct SaveCursor {
     core_gen: u64,
     scores_gen: u64,
     dup_pairs_gen: u64,
-    audit_lines: usize,
-    outbound_lines: usize,
+    audit_seq: i64,
+    outbound_seq: i64,
 }
 
 /// One curated entry exposed by `GET /api/for-you`, `ghost for-you`, widget, and phone page.
@@ -3180,13 +3198,67 @@ fn log_persist_error(logger: Option<&crate::log::Logger>, path: &Path, error: &s
     }
 }
 
-fn persist_core_generation(path: &Path, logger: Option<&crate::log::Logger>, cursor: &mut SaveCursor, generation: u64, core: &CoreStateFile) {
+fn write_core_tx(tx: &crate::sqlite::Conn<'_>, core: &CoreStateFile) -> std::io::Result<()> {
+    use crate::sqlite::Param;
+    let core_json = serde_json::to_string(core).map_err(std::io::Error::other)?;
+    tx.set_kv("core_v3", &core_json)?;
+    tx.execute("DELETE FROM items;", &[])?;
+    for (pos, item) in core.items.iter().enumerate() {
+        let raw = serde_json::to_string(item).map_err(std::io::Error::other)?;
+        let due = item.due.as_deref().map_or(Param::Null, Param::Text);
+        tx.execute(
+            "INSERT INTO items (pos, id, kind, source, action, from_who, title, snippet, due, at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11);",
+            &[
+                Param::Int(pos as i64),
+                Param::Text(&item.id),
+                Param::Text(&item.kind),
+                Param::Text(&item.source),
+                Param::Text(&item.action),
+                Param::Text(&item.from),
+                Param::Text(&item.title),
+                Param::Text(&item.snippet),
+                due,
+                Param::Int(item.at),
+                Param::Text(&raw),
+            ],
+        )?;
+    }
+    tx.execute("DELETE FROM actions;", &[])?;
+    for (pos, act) in core.action_log.iter().enumerate() {
+        let raw = serde_json::to_string(act).map_err(std::io::Error::other)?;
+        tx.execute(
+            "INSERT INTO actions (pos, id, item_id, source, action, from_who, title, confidence, dry_run, undone, at, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+            &[
+                Param::Int(pos as i64),
+                Param::Text(&act.id),
+                Param::Text(&act.item_id),
+                Param::Text(&act.source),
+                Param::Text(&act.action),
+                Param::Text(&act.from),
+                Param::Text(&act.title),
+                Param::Float(act.confidence),
+                Param::Int(i64::from(act.dry_run)),
+                Param::Int(i64::from(act.undone)),
+                Param::Int(act.at),
+                Param::Text(&raw),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn persist_core_generation(paths: &StorePaths, logger: Option<&crate::log::Logger>, cursor: &mut SaveCursor, generation: u64, core: &CoreStateFile) {
     if generation <= cursor.core_gen {
         return;
     }
-    match crate::private_file::write_typed_json_atomic(path, core) {
+    let Some(ref db) = paths.db else {
+        return;
+    };
+    let conn = db.lock();
+    match conn.with_tx(|tx| write_core_tx(tx, core)) {
         Ok(()) => cursor.core_gen = generation,
-        Err(error) => log_persist_error(logger, path, &error),
+        Err(error) => log_persist_error(logger, &paths.db_path, &error),
     }
 }
 
@@ -3297,7 +3369,48 @@ fn load_outbound_jsonl(path: &Path, logger: Option<&crate::log::Logger>) -> (Vec
     (ordered, total_lines)
 }
 
+fn upsert_audit_row(tx: &crate::sqlite::Conn<'_>, seq: i64, entry: &DecisionAuditEntry) -> std::io::Result<()> {
+    use crate::sqlite::Param;
+    let raw = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+    let outcome = entry.outcome.as_deref().map_or(Param::Null, Param::Text);
+    let outcome_at = entry.outcome_at.map_or(Param::Null, Param::Int);
+    tx.execute(
+        "INSERT INTO decision_audit (fingerprint, seq, source, kind, kept, keep, action, outcome, scored_at, outcome_at, title, json) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         ON CONFLICT(fingerprint) DO UPDATE SET \
+         seq = CASE WHEN decision_audit.scored_at = excluded.scored_at THEN decision_audit.seq ELSE excluded.seq END, \
+         source = excluded.source, kind = excluded.kind, kept = excluded.kept, keep = excluded.keep, \
+         action = excluded.action, outcome = excluded.outcome, scored_at = excluded.scored_at, \
+         outcome_at = excluded.outcome_at, title = excluded.title, json = excluded.json;",
+        &[
+            Param::Text(&entry.fingerprint),
+            Param::Int(seq),
+            Param::Text(&entry.source),
+            Param::Text(&entry.kind),
+            Param::Int(i64::from(entry.kept)),
+            Param::Float(entry.keep),
+            Param::Text(&entry.action),
+            outcome,
+            Param::Int(entry.scored_at),
+            outcome_at,
+            Param::Text(&entry.title),
+            Param::Text(&raw),
+        ],
+    )
+}
+
+fn upsert_outbound_row(tx: &crate::sqlite::Conn<'_>, seq: i64, ev: &OutboundEvidence) -> std::io::Result<()> {
+    use crate::sqlite::Param;
+    let raw = serde_json::to_string(ev).map_err(std::io::Error::other)?;
+    tx.execute(
+        "INSERT INTO outbound (id, seq, source, at, json) VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(id) DO UPDATE SET source = excluded.source, at = excluded.at, json = excluded.json;",
+        &[Param::Text(&ev.id), Param::Int(seq), Param::Text(&ev.source), Param::Int(ev.at), Param::Text(&raw)],
+    )
+}
+
 fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, state: &Mutex<State>, save_lock: &Mutex<SaveCursor>) {
+    use crate::sqlite::Param;
     enum AuditWrite {
         None,
         Append(Vec<DecisionAuditEntry>),
@@ -3319,20 +3432,16 @@ fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, st
         let generation = st.save_gen;
         let dirty = std::mem::take(&mut st.dirty);
         let core = dirty.core.then(|| build_core_file(&st));
-        let scores = dirty.scores.then(|| ScoresCacheFile { schema_version: CURRENT_STORAGE_VERSION, scores: st.scores.clone() });
-        let dup_pairs = dirty.dup_pairs.then(|| DupPairsCacheFile { schema_version: CURRENT_STORAGE_VERSION, dup_pairs: st.dup_pairs.clone() });
-        let audit_op =
-            if dirty.audit_rewrite || (!dirty.audit_append.is_empty() && cursor.audit_lines + dirty.audit_append.len() > MAX_AUDIT_COMPACT_LINES) {
-                AuditWrite::Rewrite(st.decision_audit.iter().rev().cloned().collect())
-            } else if !dirty.audit_append.is_empty() {
-                AuditWrite::Append(dirty.audit_append)
-            } else {
-                AuditWrite::None
-            };
-        let outbound_compact_cap = (st.outbound.len().saturating_mul(2)).max(MAX_OUTBOUND_COMPACT_LINES);
-        let outbound_op = if dirty.outbound_rewrite
-            || (!dirty.outbound_append.is_empty() && cursor.outbound_lines + dirty.outbound_append.len() > outbound_compact_cap)
-        {
+        let scores = dirty.scores.then(|| st.scores.clone());
+        let dup_pairs = dirty.dup_pairs.then(|| st.dup_pairs.clone());
+        let audit_op = if dirty.audit_rewrite {
+            AuditWrite::Rewrite(st.decision_audit.iter().rev().cloned().collect())
+        } else if !dirty.audit_append.is_empty() {
+            AuditWrite::Append(dirty.audit_append)
+        } else {
+            AuditWrite::None
+        };
+        let outbound_op = if dirty.outbound_rewrite {
             OutboundWrite::Rewrite(st.outbound.iter().rev().cloned().collect())
         } else if !dirty.outbound_append.is_empty() {
             OutboundWrite::Append(dirty.outbound_append)
@@ -3342,176 +3451,252 @@ fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, st
         (generation, core, scores, dup_pairs, audit_op, outbound_op)
     };
 
-    if let Some(dir) = paths.core.parent()
-        && !dir.as_os_str().is_empty()
-        && !dir.exists()
-    {
-        let _ = crate::private_file::ensure_private_dir(dir);
-    }
-
-    if let Some(ref scores_file) = scores
-        && generation > cursor.scores_gen
-    {
-        match crate::private_file::write_typed_json_atomic(&paths.scores, scores_file) {
-            Ok(()) => cursor.scores_gen = generation,
-            Err(error) => log_persist_error(logger, &paths.scores, &error),
+    let Some(ref db) = paths.db else {
+        return;
+    };
+    let conn = db.lock();
+    let next_cursor = *cursor;
+    let mut updated = next_cursor;
+    let res = conn.with_tx(|tx| {
+        if let Some(ref scores_map) = scores
+            && generation > updated.scores_gen
+        {
+            tx.execute("DELETE FROM scores;", &[])?;
+            for (fp, score) in scores_map {
+                let raw = serde_json::to_string(score).map_err(std::io::Error::other)?;
+                tx.execute(
+                    "INSERT INTO scores (fingerprint, keep, action, scored_at, json) VALUES (?1, ?2, ?3, ?4, ?5);",
+                    &[Param::Text(fp), Param::Float(score.keep), Param::Text(&score.action), Param::Int(score.scored_at), Param::Text(&raw)],
+                )?;
+            }
+            updated.scores_gen = generation;
         }
-    }
-    if let Some(ref dup_file) = dup_pairs
-        && generation > cursor.dup_pairs_gen
-    {
-        match crate::private_file::write_typed_json_atomic(&paths.dup_pairs, dup_file) {
-            Ok(()) => cursor.dup_pairs_gen = generation,
-            Err(error) => log_persist_error(logger, &paths.dup_pairs, &error),
+        if let Some(ref dup_map) = dup_pairs
+            && generation > updated.dup_pairs_gen
+        {
+            tx.execute("DELETE FROM dup_pairs;", &[])?;
+            for (pair, &is_dup) in dup_map {
+                tx.execute("INSERT INTO dup_pairs (pair_key, is_dup) VALUES (?1, ?2);", &[Param::Text(pair), Param::Int(i64::from(is_dup))])?;
+            }
+            updated.dup_pairs_gen = generation;
         }
-    }
-    match audit_op {
-        AuditWrite::None => {}
-        AuditWrite::Append(entries) => match crate::private_file::append_typed_jsonl(&paths.decision_audit, &entries) {
-            Ok(()) => cursor.audit_lines += entries.len(),
-            Err(error) => log_persist_error(logger, &paths.decision_audit, &error),
-        },
-        AuditWrite::Rewrite(entries) => match crate::private_file::write_typed_jsonl_atomic(&paths.decision_audit, &entries) {
-            Ok(()) => cursor.audit_lines = entries.len(),
-            Err(error) => log_persist_error(logger, &paths.decision_audit, &error),
-        },
-    }
-    match outbound_op {
-        OutboundWrite::None => {}
-        OutboundWrite::Append(entries) => match crate::private_file::append_typed_jsonl(&paths.outbound, &entries) {
-            Ok(()) => cursor.outbound_lines += entries.len(),
-            Err(error) => log_persist_error(logger, &paths.outbound, &error),
-        },
-        OutboundWrite::Rewrite(entries) => match crate::private_file::write_typed_jsonl_atomic(&paths.outbound, &entries) {
-            Ok(()) => cursor.outbound_lines = entries.len(),
-            Err(error) => log_persist_error(logger, &paths.outbound, &error),
-        },
-    }
-    if let Some(ref core_file) = core {
-        persist_core_generation(&paths.core, logger, &mut cursor, generation, core_file);
+        match &audit_op {
+            AuditWrite::None => {}
+            AuditWrite::Append(entries) => {
+                for entry in entries {
+                    updated.audit_seq += 1;
+                    upsert_audit_row(tx, updated.audit_seq, entry)?;
+                }
+                tx.execute(
+                    "DELETE FROM decision_audit WHERE fingerprint NOT IN (SELECT fingerprint FROM decision_audit ORDER BY seq DESC LIMIT ?1);",
+                    &[Param::Int(MAX_AUDIT_ENTRIES as i64)],
+                )?;
+            }
+            AuditWrite::Rewrite(entries) => {
+                tx.execute("DELETE FROM decision_audit;", &[])?;
+                updated.audit_seq = 0;
+                for entry in entries {
+                    updated.audit_seq += 1;
+                    upsert_audit_row(tx, updated.audit_seq, entry)?;
+                }
+            }
+        }
+        match &outbound_op {
+            OutboundWrite::None => {}
+            OutboundWrite::Append(entries) => {
+                for ev in entries {
+                    updated.outbound_seq += 1;
+                    upsert_outbound_row(tx, updated.outbound_seq, ev)?;
+                }
+            }
+            OutboundWrite::Rewrite(entries) => {
+                tx.execute("DELETE FROM outbound;", &[])?;
+                updated.outbound_seq = 0;
+                for ev in entries {
+                    updated.outbound_seq += 1;
+                    upsert_outbound_row(tx, updated.outbound_seq, ev)?;
+                }
+            }
+        }
+        if let Some(ref core_file) = core
+            && generation > updated.core_gen
+        {
+            write_core_tx(tx, core_file)?;
+            updated.core_gen = generation;
+        }
+        Ok(())
+    });
+    match res {
+        Ok(()) => *cursor = updated,
+        Err(error) => log_persist_error(logger, &paths.db_path, &error),
     }
 }
 
+fn populate_state_from_core(state: &mut State, core: CoreStateFile) -> bool {
+    let legacy_monolithic = !core.scores.is_empty() || !core.dup_pairs.is_empty() || !core.decision_audit.is_empty() || !core.outbound.is_empty();
+    for (id, entry) in core.dismissed {
+        state.dismissed.insert(id, (entry.fp, entry.at));
+    }
+    for (id, entry) in core.done {
+        state.done.insert(id, (entry.fp, entry.at));
+    }
+    for (id, until) in core.snoozed {
+        if until > 0 {
+            state.snoozed.insert(id, until);
+        }
+    }
+    for (id, ts) in core.first_seen {
+        if ts > 0 {
+            state.first_seen.insert(id, ts);
+        }
+    }
+    state.posted = core.posted.into_iter().filter_map(PostedItem::sanitized).collect();
+    state.action_log = core.action_log.into_iter().take(MAX_ACTION_LOG).collect();
+    state.acted_fingerprints = core.acted_fingerprints;
+    state.protected_senders = core.protected_senders.into_iter().collect();
+    state.checked_outbound_pairs = core.checked_outbound_pairs.into_iter().collect();
+    state.no_auto_complete = core.no_auto_complete.into_iter().collect();
+    state.auto_review_last_at = core.auto_review.last_at.max(0);
+    state.auto_review_seen = core.auto_review.seen;
+    state.snapshot.items = core.items.into_iter().map(ForYouItemDisk::into_item).collect();
+    state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
+    state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
+    state.snapshot.filtered = core.filtered;
+    state.snapshot.filtered_count = core.filtered_count;
+    state.snapshot.model = core.model;
+    state.snapshot.updated_at = core.updated_at;
+    if legacy_monolithic {
+        state.scores = core.scores;
+        state.dup_pairs = core.dup_pairs;
+        state.decision_audit = core.decision_audit.into_iter().take(MAX_AUDIT_ENTRIES).collect();
+        state.outbound = core.outbound;
+    }
+    legacy_monolithic
+}
+
 impl ForYou {
-    /// Load split For you state from `path` (transparently migrating any legacy monolithic `for-you.json`).
+    /// Load For you state from `state.sqlite` (transparently importing legacy JSON/JSONL files on first open).
     #[cfg(test)]
     pub fn open(path: PathBuf) -> Self {
         Self::open_with_logger(path, None)
     }
 
-    /// Load split For you state from `path`, logging any read, parse, or persistence error via `logger`.
+    /// Load For you state from `state.sqlite`, logging any read, parse, or persistence error via `logger`.
     pub fn open_with_logger(path: PathBuf, logger: Option<crate::log::Logger>) -> Self {
-        let paths = StorePaths::from_core(path);
+        let paths = StorePaths::from_path(path, logger.as_ref());
         let mut state = State::default();
         let mut cursor = SaveCursor::default();
-        let mut needs_migration = false;
+        let mut migrated_legacy = false;
 
-        let loaded_core: Option<CoreStateFile> = match crate::private_file::read_typed_json(&paths.core) {
-            Ok(core) => core,
-            Err(error) => {
-                if let Some(log) = &logger {
-                    log.warn("for-you state is invalid JSON; starting empty", json!({ "path": paths.core.display().to_string(), "error": error }));
+        let loaded_from_sqlite = if let Some(ref db) = paths.db {
+            let conn = db.lock();
+            if let Some(core_raw) = conn.get_kv("core_v3").ok().flatten() {
+                if let Ok(core) = serde_json::from_str::<CoreStateFile>(&core_raw) {
+                    populate_state_from_core(&mut state, core);
                 }
-                None
+                for (fp, raw) in conn.query("SELECT fingerprint, json FROM scores;", &[], |r| (r.text(0), r.text(1))).unwrap_or_default() {
+                    if let Ok(score) = serde_json::from_str::<CachedScore>(&raw) {
+                        state.scores.insert(fp, score);
+                    }
+                }
+                for (pair, flag) in conn.query("SELECT pair_key, is_dup FROM dup_pairs;", &[], |r| (r.text(0), r.int(1) != 0)).unwrap_or_default() {
+                    state.dup_pairs.insert(pair, flag);
+                }
+                let audit_rows = conn
+                    .query(
+                        "SELECT seq, json FROM decision_audit ORDER BY seq DESC LIMIT ?1;",
+                        &[crate::sqlite::Param::Int(MAX_AUDIT_ENTRIES as i64)],
+                        |r| (r.int(0), r.text(1)),
+                    )
+                    .unwrap_or_default();
+                for (seq, raw) in audit_rows {
+                    cursor.audit_seq = cursor.audit_seq.max(seq);
+                    if let Ok(entry) = serde_json::from_str::<DecisionAuditEntry>(&raw) {
+                        state.decision_audit.push_back(entry);
+                    }
+                }
+                let outbound_rows =
+                    conn.query("SELECT seq, json FROM outbound ORDER BY seq DESC;", &[], |r| (r.int(0), r.text(1))).unwrap_or_default();
+                for (seq, raw) in outbound_rows {
+                    cursor.outbound_seq = cursor.outbound_seq.max(seq);
+                    if let Ok(ev) = serde_json::from_str::<OutboundEvidence>(&raw) {
+                        state.outbound.push(ev);
+                    }
+                }
+                true
+            } else {
+                false
             }
+        } else {
+            false
         };
 
-        if let Some(core) = loaded_core {
-            if core.schema_version < CURRENT_STORAGE_VERSION {
-                needs_migration = true;
+        if !loaded_from_sqlite {
+            let any_legacy = [&paths.core, &paths.scores, &paths.dup_pairs, &paths.decision_audit, &paths.outbound].into_iter().any(|p| p.is_file());
+            let loaded_core: Option<CoreStateFile> = match crate::private_file::read_typed_json(&paths.core) {
+                Ok(core) => core,
+                Err(error) => {
+                    if let Some(log) = &logger {
+                        log.warn(
+                            "for-you legacy state is invalid JSON; starting empty",
+                            json!({ "path": paths.core.display().to_string(), "error": error }),
+                        );
+                    }
+                    None
+                }
+            };
+            let mut from_monolithic = false;
+            if let Some(core) = loaded_core {
+                from_monolithic = populate_state_from_core(&mut state, core);
             }
-            for (id, entry) in core.dismissed {
-                state.dismissed.insert(id, (entry.fp, entry.at));
-            }
-            for (id, entry) in core.done {
-                state.done.insert(id, (entry.fp, entry.at));
-            }
-            for (id, until) in core.snoozed {
-                if until > 0 {
-                    state.snoozed.insert(id, until);
+            match crate::private_file::read_typed_json::<ScoresCacheFile>(&paths.scores) {
+                Ok(Some(file)) => {
+                    if !from_monolithic || state.scores.is_empty() {
+                        state.scores = file.scores;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(log) = &logger {
+                        log.warn(
+                            "for-you scores cache is invalid; rebuilding cleanly",
+                            json!({ "path": paths.scores.display().to_string(), "error": error }),
+                        );
+                    }
                 }
             }
-            for (id, ts) in core.first_seen {
-                if ts > 0 {
-                    state.first_seen.insert(id, ts);
+            match crate::private_file::read_typed_json::<DupPairsCacheFile>(&paths.dup_pairs) {
+                Ok(Some(file)) => {
+                    if !from_monolithic || state.dup_pairs.is_empty() {
+                        state.dup_pairs = file.dup_pairs;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if let Some(log) = &logger {
+                        log.warn(
+                            "for-you dup_pairs cache is invalid; rebuilding cleanly",
+                            json!({ "path": paths.dup_pairs.display().to_string(), "error": error }),
+                        );
+                    }
                 }
             }
-            state.posted = core.posted.into_iter().filter_map(PostedItem::sanitized).collect();
-            state.action_log = core.action_log.into_iter().take(MAX_ACTION_LOG).collect();
-            state.acted_fingerprints = core.acted_fingerprints;
-            state.protected_senders = core.protected_senders.into_iter().collect();
-            state.checked_outbound_pairs = core.checked_outbound_pairs.into_iter().collect();
-            state.no_auto_complete = core.no_auto_complete.into_iter().collect();
-            state.auto_review_last_at = core.auto_review.last_at.max(0);
-            state.auto_review_seen = core.auto_review.seen;
-            state.snapshot.items = core.items.into_iter().map(ForYouItemDisk::into_item).collect();
-            state.snapshot.recent_actions = state.action_log.iter().take(MAX_RECENT_ACTIONS).cloned().collect();
-            state.snapshot.snoozed = active_snoozes(&state.snoozed, clock::now_ms());
-            state.snapshot.filtered = core.filtered;
-            state.snapshot.filtered_count = core.filtered_count;
-            state.snapshot.model = core.model;
-            state.snapshot.updated_at = core.updated_at;
-
-            if needs_migration {
-                state.scores = core.scores;
-                state.dup_pairs = core.dup_pairs;
-                state.decision_audit = core.decision_audit.into_iter().take(MAX_AUDIT_ENTRIES).collect();
-                state.outbound = core.outbound;
+            let (audit_from_jsonl, _) = load_audit_jsonl(&paths.decision_audit, logger.as_ref());
+            if !from_monolithic || !audit_from_jsonl.is_empty() {
+                state.decision_audit = audit_from_jsonl;
             }
-        }
-
-        // Load sibling volatile caches & append-only JSONL logs (tolerating corrupt/missing caches).
-        match crate::private_file::read_typed_json::<ScoresCacheFile>(&paths.scores) {
-            Ok(Some(file)) => {
-                if !needs_migration || state.scores.is_empty() {
-                    state.scores = file.scores;
-                }
+            let (outbound_from_jsonl, _) = load_outbound_jsonl(&paths.outbound, logger.as_ref());
+            if !from_monolithic || !outbound_from_jsonl.is_empty() {
+                state.outbound = outbound_from_jsonl;
             }
-            Ok(None) => {}
-            Err(error) => {
-                if let Some(log) = &logger {
-                    log.warn(
-                        "for-you scores cache is invalid; rebuilding cleanly",
-                        json!({ "path": paths.scores.display().to_string(), "error": error }),
-                    );
-                }
+            if any_legacy {
+                migrated_legacy = true;
+                state.dirty.core = true;
+                state.dirty.scores = !state.scores.is_empty();
+                state.dirty.dup_pairs = !state.dup_pairs.is_empty();
+                state.dirty.audit_rewrite = !state.decision_audit.is_empty();
+                state.dirty.outbound_rewrite = !state.outbound.is_empty();
             }
-        }
-        match crate::private_file::read_typed_json::<DupPairsCacheFile>(&paths.dup_pairs) {
-            Ok(Some(file)) => {
-                if !needs_migration || state.dup_pairs.is_empty() {
-                    state.dup_pairs = file.dup_pairs;
-                }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if let Some(log) = &logger {
-                    log.warn(
-                        "for-you dup_pairs cache is invalid; rebuilding cleanly",
-                        json!({ "path": paths.dup_pairs.display().to_string(), "error": error }),
-                    );
-                }
-            }
-        }
-        let (audit_from_jsonl, audit_lines) = load_audit_jsonl(&paths.decision_audit, logger.as_ref());
-        if !needs_migration || !audit_from_jsonl.is_empty() {
-            state.decision_audit = audit_from_jsonl;
-            cursor.audit_lines = audit_lines;
-        }
-        let (outbound_from_jsonl, outbound_lines) = load_outbound_jsonl(&paths.outbound, logger.as_ref());
-        if !needs_migration || !outbound_from_jsonl.is_empty() {
-            state.outbound = outbound_from_jsonl;
-            cursor.outbound_lines = outbound_lines;
-        }
-
-        if needs_migration {
-            // Write split caches/logs first, then atomically rewrite `for-you.json` at schemaVersion 2
-            // so a crash midway never loses legacy data.
-            state.dirty.core = true;
-            state.dirty.scores = !state.scores.is_empty();
-            state.dirty.dup_pairs = !state.dup_pairs.is_empty();
-            state.dirty.audit_rewrite = !state.decision_audit.is_empty();
-            state.dirty.outbound_rewrite = !state.outbound.is_empty();
         }
 
         let store = Self {
@@ -3524,8 +3709,15 @@ impl ForYou {
             ocr: Arc::new(OcrCoordinator::new()),
             ocr_thread: Mutex::new(None),
         };
-        if needs_migration {
+        if migrated_legacy {
             store.flush_dirty();
+            if store.save_lock.lock().unwrap().core_gen > 0 {
+                for legacy in [&store.paths.core, &store.paths.scores, &store.paths.dup_pairs, &store.paths.decision_audit, &store.paths.outbound] {
+                    if legacy.is_file() {
+                        let _ = std::fs::remove_file(legacy);
+                    }
+                }
+            }
         }
         store
     }
@@ -3719,7 +3911,7 @@ impl ForYou {
     #[cfg(test)]
     fn persist_core_for_test(&self, generation: u64, core: &CoreStateFile) {
         let mut cursor = self.save_lock.lock().unwrap();
-        persist_core_generation(&self.paths.core, self.logger.as_ref(), &mut cursor, generation, core);
+        persist_core_generation(&self.paths, self.logger.as_ref(), &mut cursor, generation, core);
     }
 
     fn trim_caches(state: &mut State) {
@@ -7577,11 +7769,10 @@ mod tests {
             }));
         }
 
-        let core_bytes = std::fs::metadata(&store_path).unwrap().len();
-        let audit_bytes = std::fs::metadata(scratch.0.join("decision_audit.jsonl")).unwrap().len();
-        let outbound_bytes = std::fs::metadata(scratch.0.join("outbound.jsonl")).unwrap().len();
-        assert!(core_bytes + audit_bytes + outbound_bytes > 1_048_576, "expected total persisted state > 1 MiB");
-        assert!(core_bytes < audit_bytes, "durable for-you.json ({core_bytes}B) should stay smaller than decision_audit.jsonl ({audit_bytes}B)");
+        let db_path = crate::sqlite::db_path_for(&store_path);
+        let db_bytes = std::fs::metadata(&db_path).unwrap().len();
+        let wal_bytes = std::fs::metadata(format!("{}-wal", db_path.display())).map(|m| m.len()).unwrap_or(0);
+        assert!(db_bytes + wal_bytes > 500_000, "expected persisted WAL state.sqlite > 500 KB (got {}B)", db_bytes + wal_bytes);
 
         let reloaded = ForYou::open(store_path);
         let st = reloaded.state.lock().unwrap();
@@ -7836,17 +8027,18 @@ mod tests {
         store.persist_core_for_test(gen2, &body2);
         store.persist_core_for_test(gen1, &body1);
 
-        let on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let raw_core = store.paths.db.as_ref().unwrap().lock().get_kv("core_v3").unwrap().unwrap();
+        let on_disk: Value = serde_json::from_str(&raw_core).unwrap();
         let ids: Vec<&str> = on_disk["posted"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
         assert_eq!(ids, vec!["worker:one", "worker:two"]);
     }
 
     #[test]
-    fn migrates_legacy_monolithic_state_to_split_0600_files_and_tolerates_corrupt_caches() {
+    fn migrates_legacy_monolithic_and_split_files_to_wal_0600_sqlite_and_tolerates_corrupt_legacy_caches() {
         use std::os::unix::fs::PermissionsExt;
 
         let scratch = Scratch::new();
-        let store_path = path(&scratch.0);
+        let legacy_core_path = scratch.0.join("for-you.json");
         let now = clock::now_ms();
         let future_snooze = now + 3_600_000;
         let legacy = json!({
@@ -7885,26 +8077,19 @@ mod tests {
             "model": "llama.cpp/test",
             "updatedAt": "2026-12-18T00:00:00.000Z"
         });
-        std::fs::write(&store_path, legacy.to_string()).unwrap();
+        std::fs::write(&legacy_core_path, legacy.to_string()).unwrap();
 
-        // Opening migrates transparently into split files with 0600 permissions.
-        let migrated = ForYou::open(store_path.clone());
+        // Opening migrates transparently into mode-0600 WAL `state.sqlite` and removes legacy JSON files.
+        let migrated = ForYou::open(path(&scratch.0));
         drop(migrated);
 
-        for name in ["for-you.json", "scores.json", "dup_pairs.json", "decision_audit.jsonl", "outbound.jsonl"] {
-            let file_path = scratch.0.join(name);
-            let mode = std::fs::metadata(&file_path).unwrap_or_else(|e| panic!("missing {name}: {e}")).permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "{name} expected mode 0600, got {mode:o}");
-        }
-        let rewritten_core: Value = serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
-        assert_eq!(rewritten_core["schemaVersion"], CURRENT_STORAGE_VERSION);
-        assert!(rewritten_core.get("scores").is_none());
-        assert!(rewritten_core.get("dupPairs").is_none());
-        assert!(rewritten_core.get("decisionAudit").is_none());
-        assert!(rewritten_core.get("outbound").is_none());
+        let sqlite_path = path(&scratch.0);
+        let mode = std::fs::metadata(&sqlite_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "state.sqlite expected mode 0600, got {mode:o}");
+        assert!(!legacy_core_path.exists(), "migrated legacy for-you.json should be removed");
 
-        // Reopening round-trips every durable, cache, and log field cleanly.
-        let reopened = ForYou::open(store_path.clone());
+        // Reopening round-trips every durable, cache, and log table cleanly, and tables are SQL-queryable.
+        let reopened = ForYou::open(sqlite_path.clone());
         {
             let st = reopened.state.lock().unwrap();
             assert!(st.dismissed.contains_key("source:mail:dis1"));
@@ -7921,28 +8106,57 @@ mod tests {
             assert_eq!(st.outbound.len(), 1);
             assert_eq!(st.snapshot.items.len(), 1);
             assert_eq!(st.snapshot.filtered_count, 4);
+
+            let conn = reopened.paths.db.as_ref().unwrap().lock();
+            let journal = conn.query("PRAGMA journal_mode;", &[], |r| r.text(0)).unwrap();
+            assert_eq!(journal[0].to_ascii_lowercase(), "wal");
+            let actions = conn.query("SELECT id, action FROM actions;", &[], |r| (r.text(0), r.text(1))).unwrap();
+            assert_eq!(actions, vec![("act-1234".to_string(), "archive".to_string())]);
+            let audits = conn.query("SELECT fingerprint, title FROM decision_audit;", &[], |r| (r.text(0), r.text(1))).unwrap();
+            assert_eq!(audits, vec![("fp-1".to_string(), "Invoice".to_string())]);
         }
         drop(reopened);
 
-        // Corrupt volatile caches + truncated trailing JSONL lines recover cleanly without losing durable state.
-        std::fs::write(scratch.0.join("scores.json"), "{corrupt").unwrap();
-        std::fs::remove_file(scratch.0.join("dup_pairs.json")).unwrap();
-        std::fs::OpenOptions::new().append(true).open(scratch.0.join("decision_audit.jsonl")).unwrap().write_all(b"{\"broken\n").unwrap();
-        std::fs::OpenOptions::new().append(true).open(scratch.0.join("outbound.jsonl")).unwrap().write_all(b"{\"half").unwrap();
+        // Corrupt legacy split caches + truncated trailing JSONL lines also migrate cleanly into a fresh `state.sqlite`.
+        let scratch2 = Scratch::new();
+        std::fs::write(
+            scratch2.0.join("for-you.json"),
+            json!({ "schemaVersion": 2, "dismissed": { "source:mail:dis1": { "fp": "fp-dis", "at": now } } }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(scratch2.0.join("scores.json"), "{corrupt").unwrap();
+        std::fs::write(
+            scratch2.0.join("decision_audit.jsonl"),
+            format!(
+                "{}\n{{\"broken\n",
+                json!({
+                    "fingerprint": "fp-1", "itemId": "source:mail:m1", "kind": "source", "source": "mail",
+                    "title": "Invoice", "from": "billing@example.com", "snippet": "Due", "model": "llama.cpp/test",
+                    "scoredAt": now, "state": {}, "keep": 0.91, "action": "handle",
+                    "confidence": 0.92, "priority": 3.0, "safetyRisk": 0.85, "blockProb": 0.01, "kept": true
+                })
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            scratch2.0.join("outbound.jsonl"),
+            format!(
+                "{}\n{{\"half",
+                json!({ "id": "wa:out1", "source": "whatsapp", "chat": "Team", "text": "Sent", "at": now, "ocrDone": false, "ocrText": "" })
+            ),
+        )
+        .unwrap();
 
-        let recovered = ForYou::open(store_path);
+        let recovered = ForYou::open(path(&scratch2.0));
         let st = recovered.state.lock().unwrap();
         assert!(st.scores.is_empty());
-        assert!(st.dup_pairs.is_empty());
         assert_eq!(st.dismissed.len(), 1);
-        assert_eq!(st.done.len(), 1);
-        assert_eq!(st.action_log.len(), 1);
         assert_eq!(st.decision_audit.len(), 1);
         assert_eq!(st.outbound.len(), 1);
     }
 
     #[test]
-    fn compacts_append_only_jsonl_logs_and_survives_concurrent_mutations() {
+    fn upserts_decision_audit_in_place_and_survives_concurrent_mutations() {
         use std::os::unix::fs::PermissionsExt;
 
         let scratch = Scratch::new();
@@ -7950,7 +8164,6 @@ mod tests {
         let store = Arc::new(ForYou::open(store_path.clone()));
         let now = clock::now_ms();
 
-        // Exceed outbound compaction threshold with >140 append records -> compacts cleanly on disk.
         for i in 0..140 {
             assert!(store.record_outbound(crate::inbox::OutboundActivity {
                 id: format!("wa:c-{i:03}"),
@@ -7961,7 +8174,6 @@ mod tests {
                 media_path: None,
             }));
         }
-        // Seed one audit entry and repeatedly dismiss/undismiss past MAX_AUDIT_COMPACT_LINES to trigger compaction.
         {
             let mut st = store.state.lock().unwrap();
             st.decision_audit.push_front(DecisionAuditEntry {
@@ -7991,14 +8203,21 @@ mod tests {
             st.dirty.audit_rewrite = true;
             store.save_and_unlock(st);
         }
-        {
-            // Simulate a large pre-compaction line count so the next append compacts back to 1 live line.
-            store.save_lock.lock().unwrap().audit_lines = MAX_AUDIT_COMPACT_LINES;
-        }
+        store.post_item(PostedItem {
+            id: "worker:compact".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Compact test".into(),
+            from: String::new(),
+            snippet: String::new(),
+            at: now,
+            url: None,
+            open: None,
+        });
         assert!(store.dismiss("worker:compact", false));
-        let audit_lines = std::fs::read_to_string(scratch.0.join("decision_audit.jsonl")).unwrap().lines().count();
-        assert_eq!(audit_lines, 1, "expected compacted decision_audit.jsonl to shrink to 1 live line");
-        assert_eq!(std::fs::metadata(scratch.0.join("decision_audit.jsonl")).unwrap().permissions().mode() & 0o777, 0o600);
+        let audit_rows = store.paths.db.as_ref().unwrap().lock().query("SELECT COUNT(*) FROM decision_audit;", &[], |r| r.int(0)).unwrap();
+        assert_eq!(audit_rows, vec![1], "expected decision_audit UPSERT to keep 1 row per fingerprint");
+        assert_eq!(std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777, 0o600);
 
         // Concurrent multi-threaded mutations never corrupt files or drop durable posts.
         let mut threads = Vec::new();
@@ -8024,7 +8243,7 @@ mod tests {
             th.join().unwrap();
         }
         let reloaded = ForYou::open(store_path);
-        assert_eq!(reloaded.posted().len(), 48);
+        assert_eq!(reloaded.posted().len(), 49);
         assert_eq!(reloaded.decision_audit()[0].outcome.as_deref(), Some("dismissed"));
         assert_eq!(reloaded.state.lock().unwrap().outbound.len(), 140);
     }

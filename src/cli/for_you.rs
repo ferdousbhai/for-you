@@ -1,4 +1,4 @@
-//! Top-level `for-you` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `log`, `dismiss`, `snooze`.
+//! Top-level `for-you` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `dismiss`, `snooze`.
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
 use crate::for_you::{OPEN_APPS, OpenTarget, percent_encode_uri_component, valid_native_open_url, valid_open_arg, valid_open_url};
@@ -163,76 +163,13 @@ pub fn act_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 pub fn undo_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.len() != 1 {
-        return Err(CliError::usage("Expected one action id. Try: for-you undo <action-id> (list ids: for-you log)"));
+        return Err(CliError::usage(
+            "Expected one action id. Try: for-you undo <action-id> (inspect ids: sqlite3 -readonly -json ~/.local/share/for-you/state.sqlite \"SELECT id, source, action, title FROM actions ORDER BY pos ASC LIMIT 20\")",
+        ));
     }
     let id = ctx.parsed.positionals[0].clone();
     let body = ctx.request("POST", "/api/for-you/undo", Some(&json!({ "id": id })))?;
     ctx.emit(&body, || Rendered::Secondary(format!("Undid {id}.\n")));
-    Ok(EXIT_SUCCESS)
-}
-
-fn format_action_line(entry: &Value) -> String {
-    let dry = entry["dryRun"].as_bool().unwrap_or(false);
-    let undone = entry["undone"].as_bool().unwrap_or(false);
-    let action = entry["action"].as_str().unwrap_or("");
-    let state = if undone {
-        format!("undone {action}")
-    } else if dry {
-        format!("would {action}")
-    } else {
-        action.to_string()
-    };
-    let source = entry["source"].as_str().unwrap_or("");
-    let from = entry["from"].as_str().unwrap_or("");
-    let who = if from.is_empty() { String::new() } else { format!("{from}: ") };
-    let title = entry["title"].as_str().unwrap_or("");
-    let id = entry["id"].as_str().unwrap_or("");
-    let evidence = entry["evidence"].as_str().filter(|s| !s.is_empty());
-    if action == "done" && !dry {
-        if let Some(ev) = evidence {
-            let head = if undone {
-                format!("undone auto-done · {source}")
-            } else {
-                let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
-                format!("auto-done · {source} · {conf}%")
-            };
-            return format!("[{head}] {who}{title} (via {ev})  ({id})");
-        }
-        return format!("[{state} · {source}] {who}{title}  ({id})");
-    }
-    let conf = (entry["confidence"].as_f64().unwrap_or(0.0) * 100.0).round() as u64;
-    format!("[{state} · {source} · {conf}%] {who}{title}  ({id})")
-}
-
-pub fn log_command(ctx: &mut Context) -> Result<i32, CliError> {
-    if !ctx.parsed.positionals.is_empty() {
-        return Err(CliError::usage("for-you log takes no positional arguments. Try: for-you log --limit 20"));
-    }
-    let explicit_limit = parse_limit(ctx, "log")?;
-    let mut body = ctx.request("GET", "/api/for-you/actions", None)?;
-    let all_actions = body["actions"].as_array().cloned().unwrap_or_default();
-    let total = all_actions.len();
-    let display_limit = explicit_limit.unwrap_or(DEFAULT_LIST_LIMIT);
-    let shown = total.min(display_limit);
-    if let Some(lim) = explicit_limit
-        && ctx.parsed.boolean("json")
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.insert("actions".to_string(), Value::Array(all_actions.iter().take(lim).cloned().collect()));
-        obj.insert("total".to_string(), json!(total));
-        obj.insert("truncated".to_string(), json!(total > lim));
-    }
-    ctx.emit(&body, || {
-        if total == 0 {
-            return Rendered::Both { human: "No For you actions logged (0).\n".to_string(), quiet: String::new() };
-        }
-        let mut lines: Vec<String> = all_actions.iter().take(display_limit).map(format_action_line).collect();
-        let quiet = format!("{}\n", lines.join("\n"));
-        if shown < total {
-            lines.push(format!("showing {shown} of {total} (pass --limit {total} for all)"));
-        }
-        Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet }
-    });
     Ok(EXIT_SUCCESS)
 }
 

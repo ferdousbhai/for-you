@@ -50,7 +50,7 @@ impl DecisionChoice {
             "remove" => Ok(Self::Remove),
             other if crate::decision_client::parse_google_decision_model(other).is_some() => Ok(Self::Google(other.to_string())),
             other => Err(CliError::usage(format!(
-                "Unknown --decision \"{other}\". Allowed: local, google, google/gemini-decision-*, none, update, remove. Try: for-you help setup"
+                "Unknown --decision \"{other}\". Allowed: local, google, google/gemini-decision-*, none, update, remove. Try: for-you setup --help"
             ))),
         }
     }

@@ -172,7 +172,6 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         "sample",
         "source",
         "clear",
-        "redact",
         "export",
         "overrides-only",
     ] {
@@ -186,7 +185,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         return list_decision_models(ctx, &search);
     }
     if rest.len() > 1 {
-        return Err(CliError::usage("for-you decide model takes at most one model argument, or `list [search...]`."));
+        return Err(CliError::usage("for-you decide model takes at most one model argument (`local` or `google/gemini-decision-2`)."));
     }
     let chosen = rest.first().cloned();
     let body = match chosen.as_deref() {
@@ -197,7 +196,7 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         }
         Some(other) => {
             return Err(CliError::usage(format!(
-                "for-you decide model does not know \"{other}\". Try: for-you decide model list (or `for-you decide model local` / `google/gemini-decision-2`)"
+                "for-you decide model does not know \"{other}\". Try: for-you decide model local (or `for-you decide model google/gemini-decision-2`)"
             )));
         }
     };
@@ -415,7 +414,6 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     }
 
     let source_filter = ctx.parsed.string("source").map(str::to_string);
-    let redact = ctx.parsed.boolean("redact");
     let export_path = ctx.parsed.string("export").map(str::to_string);
     let overrides_only = ctx.parsed.boolean("overrides-only");
     let run_teacher = ctx.parsed.boolean("teacher") || ctx.parsed.string("teacher-model").is_some();
@@ -563,18 +561,16 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
                         "safetyRisk": t_score.safety_risk,
                     },
                 });
-                if !redact {
-                    diff_obj["title"] = json!(entry.title);
-                    diff_obj["from"] = json!(entry.from);
-                    diff_obj["snippet"] = json!(entry.snippet);
-                }
+                diff_obj["title"] = json!(entry.title);
+                diff_obj["from"] = json!(entry.from);
+                diff_obj["snippet"] = json!(entry.snippet);
                 diffs_json.push(diff_obj);
                 teacher_disagreement_rows.push(vec![
                     entry.source.clone(),
                     flags.join(","),
                     format!("{} ({:.2})", entry.action, entry.keep),
                     format!("{} ({:.2})", t_score.action, t_score.keep),
-                    if redact { entry.fingerprint[..8.min(entry.fingerprint.len())].to_string() } else { truncate_cell(&entry.title, 44) },
+                    truncate_cell(&entry.title, 44),
                 ]);
             }
         }
@@ -616,8 +612,8 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         })
         .collect();
 
-    let serialized_entries: Vec<Value> = entries.iter().map(|e| if redact { e.to_redacted_json() } else { e.to_json() }).collect();
-    let serialized_corrections: Vec<Value> = corrections.iter().map(|e| if redact { e.to_redacted_json() } else { e.to_json() }).collect();
+    let serialized_entries: Vec<Value> = entries.iter().map(DecisionAuditEntry::to_json).collect();
+    let serialized_corrections: Vec<Value> = corrections.iter().map(|e| e.to_json()).collect();
 
     let mut payload = json!({
         "total": total_stats.total,
@@ -689,7 +685,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
                         e.source.clone(),
                         e.outcome.clone().unwrap_or_default(),
                         format!("{} ({:.2})", e.action, e.keep),
-                        if redact { e.fingerprint[..8.min(e.fingerprint.len())].to_string() } else { truncate_cell(&e.title, 48) },
+                        truncate_cell(&e.title, 48),
                     ]
                 })
                 .collect();
@@ -874,14 +870,14 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.first().map(String::as_str) == Some("audit") {
         return decision_audit_subcommand(ctx);
     }
-    for flag in ["teacher", "teacher-model", "sample", "source", "clear", "redact", "export", "overrides-only"] {
+    for flag in ["teacher", "teacher-model", "sample", "source", "clear", "export", "overrides-only"] {
         if ctx.parsed.boolean(flag) || ctx.parsed.string(flag).is_some() {
             return Err(CliError::usage(format!("--{flag} is only valid with `for-you decide audit`.")));
         }
     }
     if !ctx.parsed.positionals.is_empty() {
         return Err(CliError::usage(format!(
-            "for-you decide does not take positional \"{}\". Try: for-you decide model list, for-you decide audit, or for-you decide --question \"...\" --bool --state '{{\"title\":\"...\"}}'",
+            "for-you decide does not take positional \"{}\". Try: for-you decide model, for-you decide audit, or for-you decide --question \"...\" --bool --state '{{\"title\":\"...\"}}'",
             ctx.parsed.positionals[0]
         )));
     }
@@ -944,7 +940,7 @@ pub fn decide_command(ctx: &mut Context) -> Result<i32, CliError> {
         // Raw JSON request on stdin: `{ state|items, questions, images? }`.
         let raw = read_stdin(ctx)?.ok_or_else(|| {
             CliError::usage(
-                "Missing input for `for-you decide`. Try: for-you decide --question \"...\" --bool --state '{\"title\":\"...\"}' (or `for-you decide model list` / `for-you decide audit`).",
+                "Missing input for `for-you decide`. Try: for-you decide --question \"...\" --bool --state '{\"title\":\"...\"}' (or `for-you decide model` / `for-you decide audit`).",
             )
         })?;
         let parsed: Value = serde_json::from_str(&raw)

@@ -14,7 +14,7 @@ One unified inbox and AI inbox triage daemon (`for-youd`) with an Omarchy bar no
   - Local `ghost-decision-0.8b` (`774 MiB` CPU via `omarchy-local-ai`, or any local `llama-server` via `LLAMA_DECISION_BASE_URL` / `127.0.0.1:9932`; private and offline).
   - Cloud Google decision models (`google/gemini-decision-2`, or any newer `google/gemini-decision-*`; zero download, zero local RAM, works without `omarchy-local-ai`, ~$0.10/1M input tokens with a free AI Studio tier).
   - None (unfiltered feed).
-- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you log`, `for-you undo <id>`).
+- Runs reversible actions (`done`, `snooze`, `dismiss`, `archive`, `spam`, `trash`, `block`) with a full Undo ledger (`for-you undo <id>`, persisted in `~/.local/share/for-you/state.sqlite`).
 - Exposes a general-purpose `for-you decide` classifier CLI and `POST /api/decide` HTTP API for any script or agent.
 - Supports generalizable decision-gated triggers (`for-you wait add "<when X>" --do "<do Y>"`): tell `for-you` what you are waiting for, and when an incoming item matches with high confidence and low false-trigger risk, `for-youd` launches your headless agent (`agy`, `claude`, `codex`, `ghost`) or an explicit command (`-- <cmd...>`) and posts the outcome back to your feed.
 
@@ -95,9 +95,9 @@ for-you done <id> [--undo]       # mark handled (ticks Reminders checkbox or cle
 for-you snooze <id> [--hours 24] # hide for 1-720 h (--undo reverses)
 for-you dismiss <id> [--undo]    # hide until content changes
 for-you act <id> <action>        # archive, spam, trash, or block
-for-you log                      # recent reversible actions (--limit N, --json); for-you undo <id> reverses
+for-you undo <action-id>         # reverse a logged action (query ledger via sqlite3 -readonly -json ~/.local/share/for-you/state.sqlite)
 for-you add <title>              # surface a script or subagent outcome in the bar card
-for-you wait add "<X>" --do "<Y>" # trigger a headless agent or command when X happens (list, test, remove --undo)
+for-you wait add "<X>" --do "<Y>" # trigger a headless agent or command when X happens (test, remove --undo)
 for-you decide --question ...    # calibrated classifier (--batch for large JSONL streams)
 for-you skill install            # install/link SKILL.md for agy, Claude Code, Codex, and Ghost
 for-you status                   # check daemon, active decision model, and item counts
@@ -108,7 +108,7 @@ for-you status                   # check daemon, active decision model, and item
 Switch or inspect decision models at any time via CLI or `for-you setup`:
 
 ```sh
-for-you decide model list                       # list reachable local and Google decision models
+for-you decide model                            # show active decision model
 for-you decide model local                      # use local ghost-decision-0.8b / llama.cpp decision server
 for-you decide model google/gemini-decision-2   # use Google's decision model (supports google/gemini-decision-*)
 ```

@@ -127,9 +127,9 @@ struct State {
     seen_set: HashSet<String>,
 }
 
-/// The inbox, kept in one private file of the ghost home.
+/// The inbox, kept in `state.sqlite` inside the `for-you` data dir.
 pub struct Inbox {
-    path: PathBuf,
+    db: Option<crate::sqlite::SqliteDb>,
     state: Mutex<State>,
     /// A watcher runs: the config names one.
     watching: std::sync::atomic::AtomicBool,
@@ -408,34 +408,70 @@ fn told(items: &[Item], more: usize) -> String {
 }
 
 impl Inbox {
-    /// The inbox kept at `path`, as it was left; a file that does not read is an empty inbox.
+    /// The inbox kept at `path` (`state.sqlite`, transparently importing any legacy `inbox.json`).
     pub fn open(path: PathBuf) -> Self {
+        let db_path = crate::sqlite::db_path_for(&path);
+        let legacy_json = if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            path
+        } else {
+            db_path.parent().unwrap_or_else(|| Path::new(".")).join("inbox.json")
+        };
+        let db = crate::sqlite::SqliteDb::open(db_path).ok();
         let mut state = State::default();
-        if let Some(stored) = crate::private_file::read_state_text(&path).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
-            state.waiting = stored["waiting"].as_array().into_iter().flatten().filter_map(Item::from_json).collect();
-            if state.waiting.len() > MAX_WAITING {
-                let extra = state.waiting.len() - MAX_WAITING;
-                state.waiting.drain(..extra);
-            }
-            state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
-            state.since = stored["since"]
+        let mut migrated = false;
+
+        let load_meta_into = |stored: &Value, st: &mut State| {
+            st.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
+            st.since = stored["since"]
                 .as_object()
                 .into_iter()
                 .flatten()
                 .filter_map(|(source, at)| Some((if source == "sms" { "google-messages".into() } else { source.clone() }, at.as_i64()?)))
                 .collect();
             for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                if state.seen_set.insert(id.to_string()) {
-                    state.seen.push_back(id.to_string());
+                if st.seen_set.insert(id.to_string()) {
+                    st.seen.push_back(id.to_string());
                 }
             }
-            while state.seen.len() > MAX_SEEN {
-                if let Some(oldest) = state.seen.pop_front() {
-                    state.seen_set.remove(&oldest);
+            while st.seen.len() > MAX_SEEN {
+                if let Some(oldest) = st.seen.pop_front() {
+                    st.seen_set.remove(&oldest);
                 }
+            }
+        };
+
+        if let Some(ref db) = db {
+            let conn = db.lock();
+            if let Some(meta_raw) = conn.get_kv("inbox_meta").ok().flatten() {
+                if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
+                    load_meta_into(&meta, &mut state);
+                }
+                state.waiting = conn
+                    .query("SELECT json FROM inbox ORDER BY pos ASC;", &[], |r| r.text(0))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok().and_then(|v| Item::from_json(&v)))
+                    .collect();
+            } else if let Some(stored) =
+                crate::private_file::read_state_text(&legacy_json).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            {
+                state.waiting = stored["waiting"].as_array().into_iter().flatten().filter_map(Item::from_json).collect();
+                load_meta_into(&stored, &mut state);
+                migrated = true;
             }
         }
-        Self { path, state: Mutex::new(state), watching: Default::default() }
+        if state.waiting.len() > MAX_WAITING {
+            let extra = state.waiting.len() - MAX_WAITING;
+            state.waiting.drain(..extra);
+        }
+        let inbox = Self { db, state: Mutex::new(state), watching: Default::default() };
+        if migrated {
+            let guard = inbox.state.lock().unwrap();
+            if inbox.save(&guard) && legacy_json.is_file() {
+                let _ = std::fs::remove_file(&legacy_json);
+            }
+        }
+        inbox
     }
 
     /// Whether a watcher runs.
@@ -447,14 +483,38 @@ impl Inbox {
         self.watching.store(watching, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn save(&self, state: &State) {
-        let stored = json!({
-            "waiting": state.waiting.iter().map(Item::to_json).collect::<Vec<_>>(),
+    fn save(&self, state: &State) -> bool {
+        use crate::sqlite::Param;
+        let Some(ref db) = self.db else {
+            return false;
+        };
+        let meta = json!({
             "dropped": state.dropped,
             "since": state.since,
             "seen": state.seen,
-        });
-        let _ = crate::private_file::write_json_compact_atomic(&self.path, &stored);
+        })
+        .to_string();
+        let conn = db.lock();
+        conn.with_tx(|tx| {
+            tx.execute("DELETE FROM inbox;", &[])?;
+            for (pos, item) in state.waiting.iter().enumerate() {
+                let raw = item.to_json().to_string();
+                tx.execute(
+                    "INSERT INTO inbox (pos, source, id, at, from_who, line, json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+                    &[
+                        Param::Int(pos as i64),
+                        Param::Text(&item.source),
+                        Param::Text(&item.id),
+                        Param::Int(item.at),
+                        Param::Text(&item.from),
+                        Param::Text(&item.line),
+                        Param::Text(&raw),
+                    ],
+                )?;
+            }
+            tx.set_kv("inbox_meta", &meta)
+        })
+        .is_ok()
     }
 
     /// Take in one line a source's watcher printed; true when waiting items changed.
@@ -1167,9 +1227,9 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
     });
 }
 
-/// Where the inbox is kept: `inbox.json` in the ghost home, beside the conversation it outlives.
+/// Where the inbox is kept: `state.sqlite` in the `for-you` data dir.
 pub fn path(ghost_home: &Path) -> PathBuf {
-    ghost_home.join("inbox.json")
+    ghost_home.join(crate::sqlite::STATE_DB_FILENAME)
 }
 
 #[cfg(test)]

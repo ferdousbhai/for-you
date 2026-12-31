@@ -789,6 +789,7 @@ mod tests {
                 snippet: String::new(),
                 at: crate::clock::now_ms(),
                 url: Some(url.into()),
+                open: None,
             });
         }
 
@@ -1008,6 +1009,7 @@ mod tests {
                 snippet: String::new(),
                 at: crate::clock::now_ms() - i as i64 * 1_000,
                 url: None,
+                open: None,
             });
         }
         let (c_def, out_def, _) = run_cli(&env, &[]);
@@ -1301,6 +1303,238 @@ mod tests {
         let (c_bad, _, err_bad) = run_cli(&["wait", "add", "Missing action"]);
         assert_eq!(c_bad, EXIT_USAGE);
         assert!(err_bad.contains("--do"), "{err_bad}");
+
+        listening.close();
+        host.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn for_you_open_launches_exact_native_apps_strips_malloc_conf_focuses_hyprland_and_blocks_injection() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("for-you-open-apps-{}", crate::random::uuid()));
+        let docs = dir.join("Documents");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let launch_log = dir.join("launched.log");
+        for app in ["cloudmail", "icloud", "wacli", "tgcli", "sigcli", "gmsgcli", "imsgcli", "lastbook", "open"] {
+            let stub = bin.join(app);
+            std::fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\nprintf '%s|%s|%s|malloc=%s\\n' '{app}' \"$1\" \"$2\" \"${{MALLOC_CONF:-unset}}\" >> '{}'\n",
+                    launch_log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Fake `hyprctl` strictly inside scratch PATH + scratch env (never touches real desktop compositor).
+        #[cfg(target_os = "linux")]
+        let hypr_log = {
+            let log = dir.join("hyprctl.log");
+            let hypr_stub = bin.join("hyprctl");
+            std::fs::write(
+                &hypr_stub,
+                format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"clients\" ]; then\n  printf '[{{\"class\":\"cloudmail\",\"address\":\"0x55a1\"}},{{\"class\":\"icloud-mail\",\"address\":\"0xdeadbeef\"}},{{\"class\":\"icloud-notes\",\"address\":\"bad;addr\"}}]\\n'\n  exit 0\nfi\nprintf '%s|%s\\n' \"$1\" \"$2\" >> '{}'\nexit 0\n",
+                    log.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&hypr_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            log
+        };
+
+        let mut env = Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("PATH".into(), format!("{}:/usr/bin:/bin", bin.display())),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned()),
+            ("XDG_DOCUMENTS_DIR".into(), docs.to_string_lossy().into_owned()),
+            ("MALLOC_CONF".into(), "background_thread:false".into()),
+            ("HYPRLAND_INSTANCE_SIGNATURE".into(), "test-instance-sig".into()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+        ]);
+
+        let host = crate::host::ForYouHost::new(crate::host::ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: dir.join("config/for-you/config.json"),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            decision_model: None,
+        });
+        let listening = crate::server::start_server(crate::server::ServerOptions {
+            host: host.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            port: 0,
+            env: env.clone(),
+            home: dir.clone(),
+        })
+        .unwrap();
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
+
+        let app_targets = [
+            ("item:cm", "cloudmail", "t_9988"),
+            ("item:ic-mail", "icloud", "mail:tABC123"),
+            ("item:ic-cal", "icloud", "calendar:home/ev1~20990102T100000Z"),
+            ("item:ic-rem", "icloud", "reminders:550E8400-E29B-41D4-A716-446655440000"),
+            ("item:ic-notes", "icloud", "notes:Work/Spec.md"),
+            ("item:wa", "wacli", "+1437/1555@s.whatsapp.net#3EB0"),
+            ("item:tg", "tgcli", "main/u_42#991"),
+            ("item:sig", "sigcli", "+1437/alice-uuid#1766564100000"),
+            ("item:gmsg", "gmsgcli", "pixel/+15550142#3-2"),
+            ("item:imsg", "imsgcli", "mac/+14155551212#p:0/GUID-99"),
+            ("item:lb", "lastbook", "guide:first-aid"),
+        ];
+        for (id, app, oid) in app_targets {
+            host.post_for_you(crate::for_you::PostedItem {
+                id: id.into(),
+                kind: "source".into(),
+                source: app.into(),
+                title: format!("Open {id}"),
+                from: "tester".into(),
+                snippet: String::new(),
+                at: crate::clock::now_ms(),
+                url: None,
+                open: Some(crate::for_you::OpenTarget::App { app: app.into(), id: oid.into() }),
+            });
+        }
+
+        // Symlink inside Documents pointing outside must be refused at open time.
+        let secret = dir.join("outside.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+        let escape_link = docs.join("escape.md");
+        std::os::unix::fs::symlink(&secret, &escape_link).unwrap();
+        host.post_for_you(crate::for_you::PostedItem {
+            id: "item:escape".into(),
+            kind: "worker".into(),
+            source: "Reminders".into(),
+            title: "Escape symlink".into(),
+            from: String::new(),
+            snippet: String::new(),
+            at: crate::clock::now_ms(),
+            url: None,
+            open: Some(crate::for_you::OpenTarget::File(escape_link.to_string_lossy().into_owned())),
+        });
+
+        let run_cli = |args: &[&str]| -> (i32, String, String) {
+            let mut stdin = std::io::empty();
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            let mut runtime = Runtime {
+                env: &env,
+                home: &dir,
+                stdin: &mut stdin,
+                stdin_is_tty: false,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                stdout_is_tty: false,
+                timeout: None,
+            };
+            let code = main(&owned, &mut runtime);
+            (code, String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+        };
+
+        for (id, _, _) in app_targets {
+            let (code, _, err) = run_cli(&["open", id, "--json"]);
+            assert_eq!(code, EXIT_SUCCESS, "open {id} failed: {err}");
+        }
+
+        // Symlink escape and missing item id fail cleanly.
+        let (esc_code, _, esc_err) = run_cli(&["open", "item:escape"]);
+        assert_eq!(esc_code, EXIT_FAILURE);
+        assert!(esc_err.contains("outside the Documents directory"), "{esc_err}");
+
+        let (miss_code, _, _) = run_cli(&["open", "item:does-not-exist"]);
+        assert_eq!(miss_code, EXIT_NOT_FOUND);
+
+        let expected_count = app_targets.len();
+        let ready = (0..60).any(|_| {
+            std::fs::read_to_string(&launch_log).map(|s| s.lines().count() >= expected_count).unwrap_or(false)
+                || (std::thread::sleep(Duration::from_millis(25)), false).1
+        });
+        assert!(ready, "launch stub log did not collect all {expected_count} entries");
+
+        let logged = std::fs::read_to_string(&launch_log).unwrap();
+        for (_, app, oid) in app_targets {
+            let want = if cfg!(target_os = "macos") && app == "imsgcli" {
+                "open|messages://open?chat=%2B14155551212||malloc=unset".to_string()
+            } else {
+                format!("{app}|open|{oid}|malloc=unset")
+            };
+            assert!(logged.lines().any(|l| l == want), "missing {want} in:\n{logged}");
+        }
+
+        // On Linux, Hyprland focus ran for valid `0x...` addresses (`cloudmail`, `icloud-mail`) and skipped invalid `bad;addr`.
+        #[cfg(target_os = "linux")]
+        {
+            let focused = std::fs::read_to_string(&hypr_log).unwrap_or_default();
+            assert!(focused.contains("dispatch|hl.dsp.focus({ window = \"address:0x55a1\" })"), "{focused}");
+            assert!(focused.contains("dispatch|hl.dsp.focus({ window = \"address:0xdeadbeef\" })"), "{focused}");
+            assert!(!focused.contains("bad;addr"), "invalid hyprland address must never be dispatched: {focused}");
+        }
+
+        // Pure plan resolution checks: macOS `imsgcli` fallback to Apple Messages.app when `messages` GTK app is absent,
+        // and strict rejection of unsafe URLs / non-allowlisted apps.
+        let mac_bin = dir.join("mac-bin");
+        std::fs::create_dir_all(&mac_bin).unwrap();
+        let fake_open = mac_bin.join("open");
+        std::fs::write(&fake_open, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mac_env = Env::from([("PATH".into(), mac_bin.to_string_lossy().into_owned())]);
+        let imsg_plan = for_you::resolve_open_plan(
+            &crate::for_you::OpenTarget::App { app: "imsgcli".into(), id: "mac/+14155551212#p:0/GUID-99".into() },
+            &mac_env,
+            &dir,
+            true,
+        )
+        .unwrap();
+        assert_eq!(imsg_plan.args, vec!["messages://open?chat=%2B14155551212".to_string()]);
+        assert_eq!(imsg_plan.focus_class, None);
+
+        for bad_url in ["http://example.com", "javascript:alert(1)", "file:///etc/passwd", "https://example.com/a b"] {
+            assert!(
+                for_you::resolve_open_plan(&crate::for_you::OpenTarget::Url(bad_url.into()), &env, &dir, false).is_err(),
+                "must refuse unsafe url {bad_url}"
+            );
+        }
+
+        // `POST /api/for-you` accepts validated `open` objects and ignores malicious ones.
+        let mut client = crate::client::Client::local(&env, &dir).unwrap();
+        let ok_post = client
+            .request(
+                "POST",
+                "/api/for-you",
+                Some(&json!({
+                    "id": "api:open:ok",
+                    "title": "API open target",
+                    "open": { "kind": "app", "app": "cloudmail", "id": "t_api_7" }
+                })),
+                None,
+            )
+            .unwrap();
+        assert_eq!(ok_post["item"]["open"], json!({ "kind": "app", "app": "cloudmail", "id": "t_api_7" }));
+
+        let bad_post = client.request(
+            "POST",
+            "/api/for-you",
+            Some(&json!({
+                "id": "api:open:bad",
+                "title": "Malicious open target",
+                "open": { "kind": "app", "app": "sh", "id": "-c evil" }
+            })),
+            None,
+        );
+        assert!(bad_post.is_err(), "malicious open target must be rejected with 400: {bad_post:?}");
 
         listening.close();
         host.shutdown();

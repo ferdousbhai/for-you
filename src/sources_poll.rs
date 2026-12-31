@@ -9,9 +9,10 @@ use crate::abort::Abort;
 use crate::config::{ConfigStore, SourceConfig};
 use crate::env::Env;
 use crate::for_you::{
-    Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, OpenTarget, append_count_tag, clean_line, command_app_parts, derive_app_open_id,
-    derive_native_open_url, extract_email_addr, extract_native_open_url, extract_open_url, fnv1a_hex, percent_encode_uri_component,
-    prefers_native_open_url, valid_open_arg, valid_open_url,
+    Candidate, ForYou, MAX_FROM, MAX_SNIPPET, MAX_TITLE, NATIVE_OPEN_SCHEMES, OpenTarget, append_count_tag, clean_line, command_app_parts,
+    derive_app_open_id, derive_github_open_url, derive_native_open_url, derive_web_open_url, extract_email_addr, extract_native_open_url,
+    extract_open_url, extract_preferred_open_url, fnv1a_hex, percent_encode_uri_component, prefers_native_open_url, valid_https_url, valid_open_arg,
+    valid_open_url,
 };
 use crate::process::{ProcessOptions, run_process};
 use serde_json::{Value, json};
@@ -230,12 +231,20 @@ fn recompute_source_fingerprint(cand: &mut Candidate) {
 }
 
 fn expand_open_url(template: &str, raw_id: Option<&str>) -> Option<String> {
+    let is_native = NATIVE_OPEN_SCHEMES.iter().any(|scheme| template.starts_with(scheme));
     let url = if template.contains("{id}") {
         let id = raw_id?;
-        if !valid_open_arg(id) || id.contains("..") || id.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '&')) {
+        if !valid_open_arg(id) || id.contains("..") {
             return None;
         }
-        template.replace("{id}", id)
+        if is_native {
+            template.replace("{id}", &percent_encode_uri_component(id))
+        } else {
+            if id.chars().any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '&')) {
+                return None;
+            }
+            template.replace("{id}", id)
+        }
     } else {
         template.to_string()
     };
@@ -365,17 +374,25 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         _ => None,
     });
     let native_url = extract_native_open_url(object);
+    let gh_url = (ctx.app == Some("gh")
+        || (object.get("subject").is_some_and(Value::is_object) && object.get("repository").is_some_and(Value::is_object)))
+    .then(|| derive_github_open_url(object))
+    .flatten();
+    let preferred_url = extract_preferred_open_url(object);
     let url = extract_open_url(object);
-    let has_detail = !from.is_empty() || !snippet.is_empty() || at.is_some() || due.is_some() || url.is_some();
+    let has_detail = !from.is_empty() || !snippet.is_empty() || at.is_some() || due.is_some() || url.is_some() || gh_url.is_some();
     let item_key = raw_id
         .clone()
-        .or_else(|| url.as_ref().map(|u| fnv1a_hex(&[ctx.source, u])[..12].to_string()))
+        .or_else(|| gh_url.as_ref().or(url.as_ref()).map(|u| fnv1a_hex(&[ctx.source, u])[..12].to_string()))
         .unwrap_or_else(|| fnv1a_hex(&[ctx.source, &title, &from])[..12].to_string());
     let clean_key = clean_line(&item_key, 120);
     let id = format!("source:{}:{clean_key}", ctx.source);
+    let native_template = ctx.open_url.filter(|tpl| NATIVE_OPEN_SCHEMES.iter().any(|scheme| tpl.starts_with(scheme)));
+    let web_template = ctx.open_url.filter(|tpl| !NATIVE_OPEN_SCHEMES.iter().any(|scheme| tpl.starts_with(scheme)));
     let open = native_url
         .map(OpenTarget::Url)
-        .or_else(|| ctx.open_url.and_then(|tpl| expand_open_url(tpl, raw_id.as_deref())).map(OpenTarget::Url))
+        .or_else(|| gh_url.map(OpenTarget::Url))
+        .or_else(|| native_template.and_then(|tpl| expand_open_url(tpl, raw_id.as_deref())).map(OpenTarget::Url))
         .or_else(|| {
             prefers_native_open_url(ctx.source, ctx.app, ctx.subcommand)
                 .then(|| ctx.app.and_then(|a| derive_native_open_url(a, ctx.subcommand, raw_id.as_deref(), object)))
@@ -390,6 +407,9 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
                     .map(|oid| OpenTarget::App { app: a.to_string(), id: oid })
             })
         })
+        .or_else(|| preferred_url.map(OpenTarget::Url))
+        .or_else(|| web_template.and_then(|tpl| expand_open_url(tpl, raw_id.as_deref())).map(OpenTarget::Url))
+        .or_else(|| derive_web_open_url(ctx.app, ctx.subcommand, raw_id.as_deref(), object).map(OpenTarget::Url))
         .or_else(|| url.map(OpenTarget::Url));
     let due_str = due.as_deref().unwrap_or("");
     let fp = fnv1a_hex(&["source", ctx.source, &clean_key, &title, &from, &snippet, due_str]);
@@ -941,8 +961,9 @@ fn valid_gh_thread_id(id: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct GhEnrichment {
-    from: String,
+    from: Option<String>,
     snippet: Option<String>,
+    open_url: Option<String>,
 }
 
 #[derive(Default)]
@@ -969,11 +990,25 @@ impl GhReconcileCache {
 }
 
 fn apply_gh_enrichment(cand: &mut Candidate, enrichment: &GhEnrichment) {
-    cand.from = enrichment.from.clone();
+    let mut text_changed = false;
+    if let Some(from) = &enrichment.from {
+        cand.from = from.clone();
+        text_changed = true;
+    }
     if let Some(snippet) = &enrichment.snippet {
         cand.snippet = snippet.clone();
+        text_changed = true;
     }
-    recompute_source_fingerprint(cand);
+    if let Some(url) = &enrichment.open_url {
+        cand.open = Some(OpenTarget::Url(url.clone()));
+    }
+    if text_changed {
+        recompute_source_fingerprint(cand);
+    }
+}
+
+fn gh_html_url(val: &Value) -> Option<String> {
+    val.get("html_url").and_then(Value::as_str).map(str::trim).filter(|u| valid_https_url(u)).map(str::to_string)
 }
 
 fn gh_run_at(run: &Value) -> i64 {
@@ -1191,13 +1226,26 @@ fn reconcile_gh_notifications_with(
                 continue;
             }
             if meta.unread {
+                // Point directly to the failing workflow run when available from the runs we already fetched.
+                if let Some(run_url) = runs
+                    .iter()
+                    .filter(|r| {
+                        gh_run_same_wf(r, workflow)
+                            && gh_run_is_completed(r)
+                            && matches!(gh_run_conclusion(r), Some("failure" | "timed_out" | "startup_failure"))
+                    })
+                    .max_by_key(|r| gh_run_at(r))
+                    .and_then(gh_html_url)
+                {
+                    cand.open = Some(OpenTarget::Url(run_url));
+                }
                 kept.push(cand);
             }
             continue;
         }
 
-        // Issue / PullRequest reconciliation and human-comment enrichment.
-        if matches!(meta.subject_type.as_deref(), Some("Issue" | "PullRequest"))
+        // Issue / PullRequest / Release reconciliation, human-comment context, and exact web URL enrichment.
+        if matches!(meta.subject_type.as_deref(), Some("Issue" | "PullRequest" | "Release"))
             && let Some(subject_ep) = meta.subject_api_path.as_deref()
         {
             if let Some(key) = &cache_key
@@ -1209,6 +1257,9 @@ fn reconcile_gh_notifications_with(
                     }
                     kept.push(cand);
                 }
+                continue;
+            }
+            if meta.subject_type.as_deref() == Some("Release") && !meta.unread {
                 continue;
             }
             if thread_checks >= MAX_GH_THREAD_CHECKS_PER_POLL {
@@ -1225,12 +1276,26 @@ fn reconcile_gh_notifications_with(
                 }
                 continue;
             };
+            if meta.subject_type.as_deref() == Some("Release") {
+                let enrichment = gh_html_url(&subject_json).map(|url| GhEnrichment { from: None, snippet: None, open_url: Some(url) });
+                if let Some(key) = cache_key {
+                    cache.insert_checked_thread(key, enrichment.clone());
+                }
+                if let Some(ref enr) = enrichment {
+                    apply_gh_enrichment(&mut cand, enr);
+                }
+                kept.push(cand);
+                continue;
+            }
             if subject_json.get("state").and_then(Value::as_str) == Some("closed") {
                 gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
                 continue;
             }
 
-            let mut enrichment: Option<GhEnrichment> = None;
+            let subject_html_url = gh_html_url(&subject_json);
+            let mut enriched_from: Option<String> = None;
+            let mut enriched_snippet: Option<String> = None;
+            let mut enriched_url = subject_html_url;
             let mut can_cache = true;
             if matches!(cand.snippet.as_str(), "comment" | "mention" | "author")
                 && let Some(comment_ep) = meta.latest_comment_api_path.as_deref()
@@ -1243,6 +1308,9 @@ fn reconcile_gh_notifications_with(
                     if user_type.is_some_and(|t| t.eq_ignore_ascii_case("Bot")) {
                         gh_mark_done(&cand, cache_key, cache, &mut run_gh_api);
                         continue;
+                    }
+                    if let Some(comment_url) = gh_html_url(&comment) {
+                        enriched_url = Some(comment_url);
                     }
                     if let Some(login) = user_login {
                         if cache.owner_login.is_none() {
@@ -1257,20 +1325,23 @@ fn reconcile_gh_notifications_with(
                         } else {
                             can_cache = false;
                         }
-                        let enriched_from = if cand.from.is_empty() {
+                        enriched_from = Some(if cand.from.is_empty() {
                             clean_line(login, MAX_FROM)
                         } else {
                             clean_line(&format!("{login} ({})", cand.from), MAX_FROM)
-                        };
-                        let enriched_snippet =
-                            comment.get("body").and_then(Value::as_str).map(|b| clean_line(b, MAX_SNIPPET)).filter(|s| !s.is_empty());
-                        enrichment = Some(GhEnrichment { from: enriched_from, snippet: enriched_snippet });
+                        });
+                        enriched_snippet = comment.get("body").and_then(Value::as_str).map(|b| clean_line(b, MAX_SNIPPET)).filter(|s| !s.is_empty());
                     }
                 } else {
                     can_cache = false;
                 }
             }
 
+            let enrichment = (enriched_from.is_some() || enriched_snippet.is_some() || enriched_url.is_some()).then_some(GhEnrichment {
+                from: enriched_from,
+                snippet: enriched_snippet,
+                open_url: enriched_url,
+            });
             if can_cache && let Some(key) = cache_key {
                 cache.insert_checked_thread(key, enrichment.clone());
             }
@@ -1673,7 +1744,7 @@ mod tests {
         assert_eq!(gh_items[0].title, "Fix OAuth refresh");
         assert_eq!(gh_items[0].from, "ferdousbhai/ghost");
         assert_eq!(gh_items[0].snippet, "review_requested");
-        assert_eq!(gh_items[0].open, Some(OpenTarget::Url("https://github.com/ferdousbhai/ghost".into())));
+        assert_eq!(gh_items[0].open, Some(OpenTarget::Url("https://github.com/ferdousbhai/ghost/pull/42".into())));
 
         // Gmail (`gwscli gmail search_threads`): `threads` envelope, `viewUrl`, `messages[0].sender`.
         let gmail = json!({
@@ -2791,5 +2862,256 @@ mod tests {
         assert!(for_you.polled().iter().any(|c| c.source == "apple-calendar" && c.open == Some(OpenTarget::Url("ical://ekevent/EVT-202".into()))));
         stop.abort();
         control.join();
+    }
+
+    #[test]
+    fn resolves_exact_open_targets_for_all_polled_sources_and_rejects_malicious_inputs() {
+        // 1. GitHub Notifications REST API -> exact web HTML URLs across all subject types (never raw api.github.com).
+        let gh_cmd: Vec<String> = ["gh", "api", "notifications?all=true&is_done=false"].map(str::to_string).to_vec();
+        let gh_notifs = json!([
+            {
+                "id": "101", "unread": true, "reason": "review_requested", "updated_at": "2026-12-30T10:00:00Z",
+                "subject": { "type": "PullRequest", "title": "PR 44", "url": "https://api.github.com/repos/ferdousbhai/for-you/pulls/44" },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "102", "unread": true, "reason": "comment", "updated_at": "2026-12-30T10:01:00Z",
+                "subject": {
+                    "type": "Issue", "title": "Issue 17864",
+                    "url": "https://api.github.com/repos/ferdousbhai/for-you/issues/17864",
+                    "latest_comment_url": "https://api.github.com/repos/ferdousbhai/for-you/issues/comments/555"
+                },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "103", "unread": true, "reason": "subscribed", "updated_at": "2026-12-30T10:02:00Z",
+                "subject": { "type": "Discussion", "title": "RFC 12", "url": "https://api.github.com/repos/ferdousbhai/for-you/discussions/12" },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "104", "unread": true, "reason": "mention", "updated_at": "2026-12-30T10:03:00Z",
+                "subject": { "type": "Commit", "title": "Fix race", "url": "https://api.github.com/repos/ferdousbhai/for-you/commits/0123456789abcdef" },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "105", "unread": true, "reason": "subscribed", "updated_at": "2026-12-30T10:04:00Z",
+                "subject": { "type": "Release", "title": "v1.2.3", "url": "https://api.github.com/repos/ferdousbhai/for-you/releases/99999" },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "106", "unread": true, "reason": "ci_activity", "updated_at": "2026-12-30T10:05:00Z",
+                "subject": { "type": "CheckSuite", "title": "CI workflow run failed for main branch", "url": null },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "107", "unread": true, "reason": "security_alert", "updated_at": "2026-12-30T10:06:00Z",
+                "subject": { "type": "RepositoryVulnerabilityAlert", "title": "Dependabot alert", "url": null },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "108", "unread": true, "reason": "invitation", "updated_at": "2026-12-30T10:07:00Z",
+                "subject": { "type": "RepositoryInvitation", "title": "Invited to repo", "url": null },
+                "repository": { "full_name": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+            },
+            {
+                "id": "109", "unread": true, "reason": "mention", "updated_at": "2026-12-30T10:08:00Z",
+                "subject": { "type": "Issue", "title": "Traversal attempt", "url": "https://api.github.com/repos/../../evil/issues/1" },
+                "repository": { "full_name": "../bad", "html_url": "https://api.github.com/repos/bad/bad" }
+            }
+        ])
+        .to_string();
+        let (gh_items, gh_meta) = extract_polled_items_with_gh_meta("github", &gh_cmd, &gh_notifs).unwrap();
+        let by_raw = |raw: &str| gh_items.iter().find(|i| i.raw_id.as_deref() == Some(raw)).unwrap().open.clone();
+        assert_eq!(by_raw("101"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/pull/44".into())));
+        assert_eq!(by_raw("102"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/issues/17864".into())));
+        assert_eq!(by_raw("103"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/discussions/12".into())));
+        assert_eq!(by_raw("104"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/commit/0123456789abcdef".into())));
+        assert_eq!(by_raw("105"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/releases".into())));
+        assert_eq!(by_raw("106"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/actions".into())));
+        assert_eq!(by_raw("107"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/security/dependabot".into())));
+        assert_eq!(by_raw("108"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/invitations".into())));
+        assert_eq!(by_raw("109"), None, "raw api.github.com and path-traversal URLs must never become open targets");
+
+        // 2. GitHub reconciliation upgrades Issue comments -> #issuecomment, Release -> /releases/tag/..., CI -> /actions/runs/...
+        let mut cache = GhReconcileCache::default();
+        let reconciled = reconcile_gh_notifications_with(gh_items, &gh_meta, &mut cache, |_method, ep| match ep {
+            "repos/ferdousbhai/for-you/pulls/44" => {
+                Some((Some(0), json!({ "state": "open", "html_url": "https://github.com/ferdousbhai/for-you/pull/44" }).to_string()))
+            }
+            "repos/ferdousbhai/for-you/issues/17864" => {
+                Some((Some(0), json!({ "state": "open", "html_url": "https://github.com/ferdousbhai/for-you/issues/17864" }).to_string()))
+            }
+            "repos/ferdousbhai/for-you/issues/comments/555" => Some((
+                Some(0),
+                json!({
+                    "user": { "login": "alice", "type": "User" },
+                    "body": "Looks good!",
+                    "html_url": "https://github.com/ferdousbhai/for-you/issues/17864#issuecomment-555"
+                })
+                .to_string(),
+            )),
+            "user" => Some((Some(0), json!({ "login": "ferdousbhai" }).to_string())),
+            "repos/ferdousbhai/for-you/releases/99999" => {
+                Some((Some(0), json!({ "html_url": "https://github.com/ferdousbhai/for-you/releases/tag/v1.2.3" }).to_string()))
+            }
+            "repos/ferdousbhai/for-you/actions/runs?branch=main&per_page=10" => Some((
+                Some(0),
+                json!({
+                    "workflow_runs": [{
+                        "name": "CI", "status": "completed", "conclusion": "failure", "event": "push",
+                        "updated_at": "2026-12-30T10:05:00Z",
+                        "html_url": "https://github.com/ferdousbhai/for-you/actions/runs/98765"
+                    }]
+                })
+                .to_string(),
+            )),
+            "repos/ferdousbhai/for-you/branches/main" => Some((Some(0), json!({ "name": "main" }).to_string())),
+            _ => Some((Some(0), json!({}).to_string())),
+        });
+        let rec_open = |raw: &str| reconciled.iter().find(|i| i.raw_id.as_deref() == Some(raw)).unwrap().open.clone();
+        assert_eq!(rec_open("102"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/issues/17864#issuecomment-555".into())));
+        assert_eq!(rec_open("105"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/releases/tag/v1.2.3".into())));
+        assert_eq!(rec_open("106"), Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/actions/runs/98765".into())));
+
+        // 3. `gh search prs`: top-level PR `url` beats nested `repository.html_url` / `repository.url`.
+        let prs_cmd: Vec<String> =
+            ["gh", "search", "prs", "--review-requested=@me", "--json", "url,title,repository,author"].map(str::to_string).to_vec();
+        let prs = json!([{
+            "url": "https://github.com/ferdousbhai/for-you/pull/88",
+            "title": "Deep-link click handling",
+            "author": { "login": "alice", "html_url": "https://github.com/alice" },
+            "repository": { "nameWithOwner": "ferdousbhai/for-you", "html_url": "https://github.com/ferdousbhai/for-you" }
+        }])
+        .to_string();
+        let pr_items = extract_polled_items("github-prs", &prs_cmd, None, None, &prs);
+        assert_eq!(pr_items.len(), 1);
+        assert_eq!(pr_items[0].open, Some(OpenTarget::Url("https://github.com/ferdousbhai/for-you/pull/88".into())));
+
+        // 4. Gmail without `viewUrl` or `openUrl` template still derives the exact Gmail thread URL (and rejects bad IDs).
+        let gmail_cmd: Vec<String> = ["gwscli", "gmail", "search_threads"].map(str::to_string).to_vec();
+        let gmail_no_tpl = json!({
+            "threads": [
+                { "id": "19f0a1b2c3", "subject": "Wire confirmation", "messages": [{ "sender": "Bank <ops@bank.example>" }] },
+                { "id": "19bad?foo=bar", "subject": "Injected query", "messages": [{ "sender": "Bad <bad@example.com>" }] },
+                { "id": "--flag", "subject": "Leading dash", "messages": [{ "sender": "Bad <bad@example.com>" }] }
+            ]
+        })
+        .to_string();
+        let gmail_items = extract_polled_items("gmail", &gmail_cmd, None, None, &gmail_no_tpl);
+        assert_eq!(gmail_items[0].open, Some(OpenTarget::Url("https://mail.google.com/mail/u/0/#inbox/19f0a1b2c3".into())));
+        assert_eq!(gmail_items[1].open, None);
+        assert_eq!(gmail_items[2].open, None);
+
+        // 5. Google Calendar `htmlLink`.
+        let gcal_cmd: Vec<String> = ["gwscli", "calendar", "list_events"].map(str::to_string).to_vec();
+        let gcal = json!({
+            "items": [{
+                "id": "evt_1",
+                "summary": "Board sync",
+                "organizer": { "email": "ceo@example.com" },
+                "htmlLink": "https://www.google.com/calendar/event?eid=YWJjMTIz",
+                "start": { "dateTime": "2099-01-02T10:00:00Z" },
+                "end": { "dateTime": "2099-01-02T11:00:00Z" }
+            }]
+        })
+        .to_string();
+        let gcal_items = extract_polled_items("gcal", &gcal_cmd, None, None, &gcal);
+        assert_eq!(gcal_items[0].open, Some(OpenTarget::Url("https://www.google.com/calendar/event?eid=YWJjMTIz".into())));
+
+        // 6. HEY (`hey box view imbox` postings): `app_url` wins, `topic_id` fallback derives `/topics/<id>`, bundle falls back to `box.app_url`.
+        let hey_cmd: Vec<String> = ["hey", "box", "view", "imbox", "--quiet"].map(str::to_string).to_vec();
+        let hey_cases = json!([
+            {
+                "id": 11, "name": "Direct app_url", "creator": { "name": "Sam" },
+                "box": { "app_url": "https://app.hey.com/boxes/1" },
+                "app_url": "https://app.hey.com/topics/111"
+            },
+            {
+                "id": 12, "topic_id": 222, "name": "Fallback topic_id", "creator": { "name": "Dana" },
+                "box": { "app_url": "https://app.hey.com/boxes/1" }
+            },
+            {
+                "id": 13, "name": "Bundle row without topic", "creator": { "name": "News" },
+                "box": { "app_url": "https://app.hey.com/boxes/1" }
+            }
+        ])
+        .to_string();
+        let hey_items = extract_polled_items("hey", &hey_cmd, None, None, &hey_cases);
+        assert_eq!(hey_items[0].open, Some(OpenTarget::Url("https://app.hey.com/topics/111".into())));
+        assert_eq!(hey_items[1].open, Some(OpenTarget::Url("https://app.hey.com/topics/222".into())));
+        assert_eq!(hey_items[2].open, Some(OpenTarget::Url("https://app.hey.com/boxes/1".into())));
+
+        // 7. Cloudmail validates `t_*` / `d_*` and rejects message IDs or injection strings.
+        let cm_cmd: Vec<String> = ["cloudmail", "inbox", "--unread", "--quiet"].map(str::to_string).to_vec();
+        let cm = json!([
+            { "id": "t_ok_1", "subject": "Thread", "from": "a@example.com" },
+            { "id": "d_draft_2", "subject": "Draft", "from": "a@example.com" },
+            { "id": "m_msg_3", "subject": "Message not thread", "from": "a@example.com" },
+            { "id": "t_bad;sh", "subject": "Injection", "from": "a@example.com" },
+            { "id": "--exec", "subject": "Flag", "from": "a@example.com" }
+        ])
+        .to_string();
+        let cm_items = extract_polled_items("cloudmail", &cm_cmd, None, None, &cm);
+        assert_eq!(cm_items[0].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "t_ok_1".into() }));
+        assert_eq!(cm_items[1].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "d_draft_2".into() }));
+        assert_eq!(cm_items[2].open, None);
+        assert_eq!(cm_items[3].open, None);
+        assert_eq!(cm_items[4].open, None);
+
+        // 8. Linux iCloud mail/calendar/reminders/notes: strips `Reminder/` prefix and keeps recurring `~<start>`.
+        let ic_mail = extract_polled_items(
+            "icloud-mail",
+            &["icloud", "mail", "list", "--unread", "--quiet"].map(str::to_string),
+            None,
+            None,
+            &json!([{ "id": "tABC_123", "subject": "Flight gate", "from": "Airline" }]).to_string(),
+        );
+        assert_eq!(ic_mail[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "mail:tABC_123".into() }));
+
+        let ic_cal = extract_polled_items(
+            "icloud-cal",
+            &["icloud", "calendar", "list", "--range", "today", "--quiet"].map(str::to_string),
+            None,
+            None,
+            &json!([{ "id": "home/ev1~20990102T100000Z", "title": "Standup", "calendar": "Work", "start": "2099-01-02T10:00:00Z" }]).to_string(),
+        );
+        assert_eq!(ic_cal[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "calendar:home/ev1~20990102T100000Z".into() }));
+
+        let ic_rem = extract_polled_items(
+            "icloud-reminders",
+            &["icloud", "reminders", "list", "--quiet"].map(str::to_string),
+            None,
+            None,
+            &json!([{ "id": "Reminder/550E8400-E29B-41D4-A716-446655440000", "title": "Pay rent", "list": "Home" }]).to_string(),
+        );
+        assert_eq!(ic_rem[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "reminders:550E8400-E29B-41D4-A716-446655440000".into() }));
+
+        let ic_notes = extract_polled_items(
+            "icloud-notes",
+            &["icloud", "notes", "list", "--quiet"].map(str::to_string),
+            None,
+            None,
+            &json!([{ "id": "Work/Spec.md", "title": "Spec", "from": "Work" }]).to_string(),
+        );
+        assert_eq!(ic_notes[0].open, Some(OpenTarget::App { app: "icloud".into(), id: "notes:Work/Spec.md".into() }));
+
+        // 9. macOS Apple Calendar / Notes with special chars (`:`) in EventKit IDs percent-encode cleanly.
+        let mac_cal = extract_polled_items(
+            "apple-calendar",
+            &["icloud", "calendar", "list", "--range", "today", "--quiet"].map(str::to_string),
+            None,
+            Some("ical://ekevent/{id}"),
+            &json!([{ "id": "EK:ABC/123", "title": "Mac Cal", "calendar": "Work", "start": "2099-01-02T10:00:00Z" }]).to_string(),
+        );
+        assert_eq!(mac_cal[0].open, Some(OpenTarget::Url("ical://ekevent/EK%3AABC%2F123".into())));
+
+        let mac_notes = extract_polled_items(
+            "apple-notes",
+            &["icloud", "notes", "list", "--quiet"].map(str::to_string),
+            None,
+            None,
+            &json!([{ "id": "x-coredata://123/ICNote/p42", "title": "Meeting notes", "from": "Notes" }]).to_string(),
+        );
+        assert_eq!(mac_notes[0].open, Some(OpenTarget::Url("mobilenotes://showNote?identifier=x-coredata%3A%2F%2F123%2FICNote%2Fp42".into())));
     }
 }

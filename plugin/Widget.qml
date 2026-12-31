@@ -319,7 +319,12 @@ BarWidget {
         var entry = items[i] && typeof items[i] === "object" ? items[i] : {}
         var id = root.clipped(entry.id, 200)
         if (id === "") continue
-        var hasOpen = !!(entry.open && typeof entry.open === "object" && typeof entry.open.kind === "string")
+        var openObj = entry.open && typeof entry.open === "object" ? entry.open : null
+        var hasOpen = !!(openObj && (
+          (openObj.kind === "app" && typeof openObj.app === "string" && openObj.app !== "" && typeof openObj.id === "string" && openObj.id !== "") ||
+          (openObj.kind === "url" && typeof openObj.url === "string" && openObj.url !== "") ||
+          (openObj.kind === "file" && typeof openObj.path === "string" && openObj.path !== "")
+        ))
         var canArchive = Array.isArray(entry.actions) && entry.actions.indexOf("archive") !== -1
         kept.push({
           id: id,
@@ -425,11 +430,35 @@ BarWidget {
     refreshingForYou.running = true
   }
 
-  Process { id: openingForYou }
+  Process {
+    id: openingForYou
+    property bool failed: false
+    property string lastErr: ""
+    stderr: StdioCollector {
+      onStreamFinished: {
+        openingForYou.lastErr = root.clipped(String(text).replace(/\s+/g, " ").trim(), 160)
+        if (openingForYou.failed && openingForYou.lastErr !== "") root.forYouError = openingForYou.lastErr
+      }
+    }
+    onExited: function(code) {
+      openingForYou.failed = code !== 0
+      if (code !== 0) {
+        root.forYouError = openingForYou.lastErr || ("Open failed (exit " + code + ")")
+        root.settingsOpen = false
+        root.hoverPreview = false
+        root.popupOpen = true
+      } else {
+        root.forYouError = ""
+      }
+    }
+  }
   function openForYou(id) {
     var clean = cleanForYouId(id)
     if (clean === "" || openingForYou.running) return
-    popupOpen = false
+    forYouError = ""
+    openingForYou.failed = false
+    openingForYou.lastErr = ""
+    close()
     openingForYou.command = ["for-you", "open", "-q", "--", clean]
     openingForYou.running = true
   }

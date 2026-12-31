@@ -190,8 +190,8 @@ Column {
       cursorShape: (fyRow.entry.canOpen || card.widget.agentCommand.length > 0) ? Qt.PointingHandCursor : Qt.ArrowCursor
       onClicked: {
         if (!fyRow.entry.id) return
-        if (!fyRow.entry.canOpen && card.widget.agentCommand.length > 0) card.widget.prefillForYou(fyRow.entry.id)
-        else if (fyRow.entry.canOpen) card.widget.openForYou(fyRow.entry.id)
+        if (fyRow.entry.canOpen) card.widget.openForYou(fyRow.entry.id)
+        else if (card.widget.agentCommand.length > 0) card.widget.prefillForYou(fyRow.entry.id)
       }
     }
     Row {

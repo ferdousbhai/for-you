@@ -62,6 +62,25 @@ impl OpenTarget {
     }
 }
 
+impl Serialize for OpenTarget {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        OpenTargetDisk::from_target(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OpenTarget {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let disk = OpenTargetDisk::deserialize(deserializer)?;
+        disk.into_validated().ok_or_else(|| serde::de::Error::custom("invalid open target"))
+    }
+}
+
+/// Deserialize an optional [`OpenTarget`] from disk, gracefully discarding invalid entries as `None`.
+pub(crate) fn deserialize_opt_open_target<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<OpenTarget>, D::Error> {
+    let raw = Option::<OpenTargetDisk>::deserialize(deserializer)?;
+    Ok(raw.and_then(OpenTargetDisk::into_validated))
+}
+
 /// Safe single argument for `<app> open <id>` or a local file path: non-empty, bounded, no leading `-`, no control chars.
 pub fn valid_open_arg(arg: &str) -> bool {
     !arg.trim().is_empty() && arg.len() <= 1_000 && !arg.trim_start().starts_with('-') && arg.chars().all(|c| !c.is_control())
@@ -107,42 +126,100 @@ pub(crate) fn percent_encode_uri_component(raw: &str) -> String {
     out
 }
 
+/// Raw GitHub REST API JSON endpoints are never browser-openable item URLs.
+fn is_github_api_url(raw: &str) -> bool {
+    raw.starts_with("https://api.github.com/")
+}
+
+const PREFERRED_URL_KEYS: [&str; 9] = ["open_url", "openUrl", "deep_link", "deepLink", "html_url", "viewUrl", "htmlLink", "app_url", "web_url"];
+/// Item-specific child objects whose link fields take priority over container objects like `box`, `calendar`, or `repository`.
+const ITEM_CHILD_KEYS: [&str; 7] = ["posting", "recording", "thread", "message", "event", "item", "subject"];
+
+fn pick_url_keys(obj: &Value, keys: &[&str], valid: fn(&str) -> bool) -> Option<String> {
+    keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|u| !is_github_api_url(u) && valid(u)).map(str::to_string))
+}
+
+fn pick_item_child_urls(value: &Value, keys: &[&str], valid: fn(&str) -> bool) -> Option<String> {
+    let fields = value.as_object()?;
+    for key in ITEM_CHILD_KEYS {
+        if let Some(child) = fields.get(key)
+            && child.is_object()
+            && let Some(url) = pick_url_keys(child, keys, valid)
+        {
+            return Some(url);
+        }
+    }
+    if let Some(msgs) = fields.get("messages").and_then(Value::as_array) {
+        if let Some(last) = msgs.last()
+            && last.is_object()
+            && let Some(url) = pick_url_keys(last, keys, valid)
+        {
+            return Some(url);
+        }
+        if let Some(first) = msgs.first()
+            && first.is_object()
+            && let Some(url) = pick_url_keys(first, keys, valid)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
 fn extract_url_matching(value: &Value, valid: fn(&str) -> bool) -> Option<String> {
-    let pick_keys = |obj: &Value, keys: &[&str]| -> Option<String> {
-        keys.iter().find_map(|key| obj.get(*key).and_then(Value::as_str).map(str::trim).filter(|u| valid(u)).map(str::to_string))
-    };
-    const PREFERRED: [&str; 9] = ["open_url", "openUrl", "deep_link", "deepLink", "html_url", "viewUrl", "htmlLink", "app_url", "web_url"];
-    if let Some(url) = pick_keys(value, &PREFERRED) {
+    // 1. Explicit link keys on the item itself.
+    if let Some(url) = pick_url_keys(value, &PREFERRED_URL_KEYS, valid) {
         return Some(url);
     }
+    // 2. Explicit link keys on item-specific children (`posting.app_url` beats `box.app_url`).
+    if let Some(url) = pick_item_child_urls(value, &PREFERRED_URL_KEYS, valid) {
+        return Some(url);
+    }
+    // 3. Top-level `url` (e.g. `gh search prs` PR URL beats container `repository.html_url`).
+    if let Some(url) = pick_url_keys(value, &["url"], valid) {
+        return Some(url);
+    }
+    // 4. Item-specific child `url`.
+    if let Some(url) = pick_item_child_urls(value, &["url"], valid) {
+        return Some(url);
+    }
+    // 5. Fallback preferred link keys on remaining nested objects (e.g. `repository.html_url`).
     if let Some(fields) = value.as_object() {
-        for child in fields.values() {
+        for (key, child) in fields {
+            if ITEM_CHILD_KEYS.contains(&key.as_str()) {
+                continue;
+            }
             if child.is_object()
-                && let Some(url) = pick_keys(child, &PREFERRED)
+                && let Some(url) = pick_url_keys(child, &PREFERRED_URL_KEYS, valid)
             {
                 return Some(url);
             }
             if let Some(first) = child.as_array().and_then(|arr| arr.first())
                 && first.is_object()
-                && let Some(url) = pick_keys(first, &PREFERRED)
+                && let Some(url) = pick_url_keys(first, &PREFERRED_URL_KEYS, valid)
             {
                 return Some(url);
             }
         }
-    }
-    if let Some(url) = pick_keys(value, &["url"]) {
-        return Some(url);
-    }
-    if let Some(fields) = value.as_object() {
-        for child in fields.values() {
+        for (key, child) in fields {
+            if ITEM_CHILD_KEYS.contains(&key.as_str()) {
+                continue;
+            }
             if child.is_object()
-                && let Some(url) = pick_keys(child, &["url"])
+                && let Some(url) = pick_url_keys(child, &["url"], valid)
             {
                 return Some(url);
             }
         }
     }
     None
+}
+
+/// Extract an explicit item-specific preferred web/deep-link URL (`viewUrl`, `htmlLink`, `app_url`,
+/// `html_url`, `open_url`, `web_url`) from top-level or item-specific child fields without falling
+/// back to generic container objects like `repository` or `box`.
+pub(crate) fn extract_preferred_open_url(value: &Value) -> Option<String> {
+    pick_url_keys(value, &PREFERRED_URL_KEYS, valid_open_url).or_else(|| pick_item_child_urls(value, &PREFERRED_URL_KEYS, valid_open_url))
 }
 
 /// Extract a validated native Apple deep-link URL (`message://`, `messages://`,
@@ -152,19 +229,133 @@ pub(crate) fn extract_native_open_url(value: &Value) -> Option<String> {
 }
 
 /// Extract a validated `https://` or native Apple deep-link URL from a JSON object
-/// (checking preferred link keys first, then `url`, at the top level or one nested object down).
+/// (checking preferred link keys first, then `url`, prioritizing item children over container objects).
 pub(crate) fn extract_open_url(value: &Value) -> Option<String> {
     extract_url_matching(value, valid_open_url)
 }
 
+fn valid_gh_url_segment(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s != "."
+        && s != ".."
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn gh_repo_base_url(object: &Value) -> Option<String> {
+    if let Some(full_name) = object.get("repository").and_then(|r| r.get("full_name").or_else(|| r.get("nameWithOwner"))).and_then(Value::as_str)
+        && let Some((owner, repo)) = full_name.trim().split_once('/')
+        && !repo.contains('/')
+        && valid_gh_url_segment(owner, 100)
+        && valid_gh_url_segment(repo, 100)
+    {
+        return Some(format!("https://github.com/{owner}/{repo}"));
+    }
+    object
+        .get("repository")
+        .and_then(|r| r.get("html_url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .map(|u| u.trim_end_matches('/'))
+        .filter(|u| u.starts_with("https://github.com/") && valid_https_url(u))
+        .map(str::to_string)
+}
+
+/// Convert a GitHub Notifications REST payload (`subject.url` on `api.github.com` or `subject.type` + `repository`)
+/// into the exact web HTML URL for the PR, issue, commit, discussion, release, CI workflow, or security alert.
+pub(crate) fn derive_github_open_url(object: &Value) -> Option<String> {
+    let subject = object.get("subject").and_then(Value::as_object)?;
+    if let Some(api_url) = subject.get("url").and_then(Value::as_str).map(str::trim)
+        && let Some(rest) = api_url.strip_prefix("https://api.github.com/repos/")
+    {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() >= 4 && valid_gh_url_segment(parts[0], 100) && valid_gh_url_segment(parts[1], 100) {
+            let (owner, repo, kind, target) = (parts[0], parts[1], parts[2], parts[3]);
+            let url = match kind {
+                "pulls" if valid_gh_url_segment(target, 32) && target.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(format!("https://github.com/{owner}/{repo}/pull/{target}"))
+                }
+                "issues" if valid_gh_url_segment(target, 32) && target.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(format!("https://github.com/{owner}/{repo}/issues/{target}"))
+                }
+                "discussions" if valid_gh_url_segment(target, 32) && target.bytes().all(|b| b.is_ascii_digit()) => {
+                    Some(format!("https://github.com/{owner}/{repo}/discussions/{target}"))
+                }
+                "commits" if valid_gh_url_segment(target, 64) && target.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(format!("https://github.com/{owner}/{repo}/commit/{target}"))
+                }
+                // Release REST URLs carry a numeric release ID (which 404s on github.com); link to `/releases`
+                // until reconciliation resolves the exact `/releases/tag/<tag>` `html_url`.
+                "releases" => Some(format!("https://github.com/{owner}/{repo}/releases")),
+                _ => None,
+            };
+            if let Some(u) = url.filter(|u| valid_https_url(u)) {
+                return Some(u);
+            }
+        }
+    }
+    let repo_base = gh_repo_base_url(object)?;
+    let subject_type = subject.get("type").and_then(Value::as_str).unwrap_or("");
+    let reason = object.get("reason").and_then(Value::as_str).unwrap_or("");
+    let suffix = match (subject_type, reason) {
+        ("CheckSuite", _) | (_, "ci_activity") => "/actions",
+        ("RepositoryVulnerabilityAlert" | "RepositoryDependabotAlertsThread", _) => "/security/dependabot",
+        ("RepositoryInvitation", _) => "/invitations",
+        ("Release", _) => "/releases",
+        ("Discussion", _) => "/discussions",
+        _ => "",
+    };
+    let url = format!("{repo_base}{suffix}");
+    valid_https_url(&url).then_some(url)
+}
+
+/// Derive a fallback exact-item web URL for web-backed CLIs (`gwscli gmail`, `hey`) when explicit
+/// `viewUrl`/`app_url` fields and `openUrl` templates are absent.
+pub(crate) fn derive_web_open_url(app: Option<&str>, subcommand: Option<&str>, raw_id: Option<&str>, object: &Value) -> Option<String> {
+    match (app, subcommand) {
+        (Some("gwscli"), Some("gmail")) => {
+            let id = object
+                .get("threadId")
+                .or_else(|| object.get("thread_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()))?;
+            if id.len() <= 128 && !id.starts_with('-') && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                let url = format!("https://mail.google.com/mail/u/0/#inbox/{id}");
+                return valid_https_url(&url).then_some(url);
+            }
+            None
+        }
+        (Some("hey"), _) => {
+            let topic = object
+                .get("topic_id")
+                .or_else(|| object.get("thread_id"))
+                .or_else(|| object.get("posting").and_then(|p| p.get("topic_id").or_else(|| p.get("thread_id"))));
+            let topic_id = match topic {
+                Some(Value::Number(n)) => Some(n.to_string()),
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => None,
+            }?;
+            if topic_id.len() <= 32 && topic_id.bytes().all(|b| b.is_ascii_digit()) {
+                let url = format!("https://app.hey.com/topics/{topic_id}");
+                return valid_https_url(&url).then_some(url);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// True when an `icloud` source should prefer native macOS Apple deep-link URLs
-/// (`messages://`, `message://`, `x-apple-reminderkit://`, `ical://`) over `icloud open <subcommand>:<id>`.
+/// (`messages://`, `message://`, `x-apple-reminderkit://`, `ical://`, `mobilenotes://`) over `icloud open <subcommand>:<id>`.
 pub(crate) fn prefers_native_open_url(source: &str, app: Option<&str>, subcommand: Option<&str>) -> bool {
     app == Some("icloud") && (subcommand == Some("messages") || source == "imessage" || source.starts_with("apple-"))
 }
 
 /// Derive a native Apple deep-link URL for macOS `icloud` adapters (`icloud messages`,
-/// `icloud mail`, `icloud calendar`, `icloud reminders`) when the payload does not
+/// `icloud mail`, `icloud calendar`, `icloud reminders`, `icloud notes`) when the payload does not
 /// already specify one.
 pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id: Option<&str>, object: &Value) -> Option<String> {
     let field_str = |keys: &[&str]| -> Option<String> {
@@ -197,41 +388,105 @@ pub(crate) fn derive_native_open_url(app: &str, subcommand: Option<&str>, raw_id
             let rem_id = field_str(&["id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
             format!("x-apple-reminderkit://REMCDReminder/{}", percent_encode_uri_component(&rem_id))
         }
+        ("icloud", Some("notes")) => {
+            let note_id = field_str(&["id"]).or_else(|| raw_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))?;
+            format!("mobilenotes://showNote?identifier={}", percent_encode_uri_component(&note_id))
+        }
         _ => return None,
     };
     valid_open_url(&url).then_some(url)
 }
 
-/// Derive the native `<app> open <id>` argument for apps in `OPEN_APPS`, following each CLI's documented id format
-/// (`icloud` prefixes `<subcommand>:<id>`, messaging CLIs prefix `<account>/<chat>` when `account` is present).
+const ICLOUD_OPEN_SUBCOMMANDS: [&str; 8] = ["mail", "calendar", "contacts", "notes", "reminders", "drive", "photos", "findmy"];
+const MESSAGES_MAX_PART: usize = 256;
+
+fn valid_cloudmail_open_id(raw: &str) -> bool {
+    if matches!(raw, "cloudmail:screener" | "cloudmail:drafts") {
+        return true;
+    }
+    raw.strip_prefix("t_")
+        .or_else(|| raw.strip_prefix("d_"))
+        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 128 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+}
+
+fn valid_messages_part(part: &str) -> bool {
+    !part.is_empty() && part.len() <= MESSAGES_MAX_PART && part.chars().all(|c| !c.is_control())
+}
+
+/// Derive the native `<app> open <id>` argument for apps in `OPEN_APPS`, following each CLI's documented id format:
+/// - `cloudmail`: `t_<id>`, `d_<id>`, `cloudmail:screener`, `cloudmail:drafts`
+/// - `icloud`: `<subcommand>:<id>` (stripping `|<ms>` watch suffixes and `Reminder/` record prefixes)
+/// - `wacli`/`tgcli`/`sigcli`/`gmsgcli`/`imsgcli`: `<account>/<chat>` or `<account>/<chat>#<msg>`
 pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &str, object: &Value) -> Option<String> {
     if !OPEN_APPS.contains(&app) || !valid_open_arg(raw_id) {
         return None;
     }
     let id = match app {
+        "cloudmail" => {
+            if !valid_cloudmail_open_id(raw_id) {
+                return None;
+            }
+            raw_id.to_string()
+        }
         "icloud" => {
-            // Strip event/reminder occurrence suffixes like `|1761280800000` when opening base id if needed,
-            // and prefix `<subcommand>:` unless already prefixed.
+            // Strip event/reminder occurrence suffixes like `|1761280800000` when opening base id,
+            // prefer calendar watch's `event` field, and strip `Reminder/` record prefix for reminders.
             let base = raw_id.split('|').next().unwrap_or(raw_id);
             let event_id = object.get("event").and_then(Value::as_str).filter(|s| valid_open_arg(s)).unwrap_or(base);
-            if let Some(sub) = subcommand.filter(|s| !s.is_empty() && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_lowercase())) {
+            if let Some(sub) = subcommand.filter(|s| ICLOUD_OPEN_SUBCOMMANDS.contains(s)) {
                 let prefix = format!("{sub}:");
-                if event_id.starts_with(&prefix) { event_id.to_string() } else { format!("{prefix}{event_id}") }
+                let bare = event_id.strip_prefix(&prefix).unwrap_or(event_id);
+                let normalized = if sub == "reminders" { bare.strip_prefix("Reminder/").unwrap_or(bare) } else { bare };
+                if normalized.is_empty() || normalized.starts_with('-') {
+                    return None;
+                }
+                format!("{prefix}{normalized}")
+            } else if let Some((sub, rest)) = event_id.split_once(':')
+                && ICLOUD_OPEN_SUBCOMMANDS.contains(&sub)
+                && !rest.is_empty()
+            {
+                let normalized = if sub == "reminders" { rest.strip_prefix("Reminder/").unwrap_or(rest) } else { rest };
+                if normalized.is_empty() || normalized.starts_with('-') {
+                    return None;
+                }
+                format!("{sub}:{normalized}")
             } else {
-                event_id.to_string()
+                return None;
             }
         }
         "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli" => {
-            if raw_id.contains('/') {
-                raw_id.to_string()
-            } else if let Some(account) = object.get("account").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                if let Some(thread) = object.get("thread").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                    format!("{account}/{thread}#{raw_id}")
-                } else {
-                    format!("{account}/{raw_id}")
+            if let Some(account) = object.get("account").and_then(Value::as_str).map(str::trim).filter(|s| valid_messages_part(s) && !s.contains('/'))
+            {
+                match object.get("thread").filter(|v| !v.is_null()) {
+                    Some(raw_thread) => {
+                        let thread = raw_thread.as_str().map(str::trim).filter(|s| valid_messages_part(s) && !s.contains('/') && !s.contains('#'))?;
+                        if !valid_messages_part(raw_id) {
+                            return None;
+                        }
+                        format!("{account}/{thread}#{raw_id}")
+                    }
+                    None => {
+                        if valid_messages_part(raw_id) && !raw_id.contains('/') && !raw_id.contains('#') {
+                            format!("{account}/{raw_id}")
+                        } else {
+                            return None;
+                        }
+                    }
                 }
-            } else {
+            } else if let Some((account, rest)) = raw_id.split_once('/') {
+                let (chat, msg) = match rest.rsplit_once('#') {
+                    Some((c, m)) if valid_messages_part(m) => (c, Some(m)),
+                    Some(_) => return None,
+                    None => (rest, None),
+                };
+                if !valid_messages_part(account) || !valid_messages_part(chat) || chat.contains('/') || chat.contains('#') {
+                    return None;
+                }
+                let _ = msg;
                 raw_id.to_string()
+            } else {
+                // `<tool> open` requires `<account>/<chat>[#<msg>]`; bare unqualified IDs always fail.
+                return None;
             }
         }
         _ => raw_id.to_string(),
@@ -605,6 +860,8 @@ pub struct PostedItem {
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_open_target")]
+    pub open: Option<OpenTarget>,
 }
 
 impl PostedItem {
@@ -621,6 +878,9 @@ impl PostedItem {
         if let Some(url) = &self.url {
             obj["url"] = Value::String(url.clone());
         }
+        if let Some(open) = &self.open {
+            obj["open"] = open.to_json();
+        }
         obj
     }
 
@@ -634,6 +894,7 @@ impl PostedItem {
         self.from = clean_line(&self.from, MAX_FROM);
         self.snippet = clean_line(&self.snippet, MAX_SNIPPET);
         self.url = self.url.filter(|u| valid_open_url(u));
+        self.open = self.open.and_then(|o| OpenTargetDisk::from_target(&o).into_validated());
         Some(self)
     }
 }
@@ -1576,7 +1837,8 @@ fn inbox_candidate_id(item: &InboxItem) -> String {
         }
         return format!("inbox:{}:{}", item.source, fnv1a_hex(&[thread_key]));
     }
-    format!("inbox:{}:{}", item.source, item.id)
+    let full = format!("inbox:{}:{}", item.source, item.id);
+    if valid_id(&full) { full } else { format!("inbox:{}:{}", item.source, fnv1a_hex(&[&item.id])) }
 }
 
 fn split_sender_chat(from: &str) -> (&str, Option<&str>) {
@@ -1757,7 +2019,7 @@ fn collect_candidates_cached(
                 due: None,
                 at: item.at,
                 fingerprint: fp,
-                open: item.url.as_ref().filter(|u| valid_open_url(u)).cloned().map(OpenTarget::Url),
+                open: item.open.clone().or_else(|| item.url.as_ref().filter(|u| valid_open_url(u)).cloned().map(OpenTarget::Url)),
             });
         }
     }
@@ -1870,7 +2132,7 @@ fn collect_candidates_cached(
         let title = clean_line(&newest.line, MAX_TITLE);
         let from = format_grouped_chat_from(&group);
         let snippet = format_grouped_chat_snippet(&group);
-        let open = inbox_open_target(newest);
+        let open = group.iter().rev().find_map(|m| inbox_open_target(m));
         let count_str = group.len().to_string();
         let fp = if group.len() == 1 {
             fnv1a_hex(&["inbox", &newest.source, &newest.id, &newest.from, &newest.line])
@@ -2494,9 +2756,11 @@ fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, 
                     kept[*slot].id = item.id;
                     kept[*slot].title = item.title;
                     kept[*slot].at = item.at;
-                    kept[*slot].open = item.open;
+                    kept[*slot].open = item.open.or_else(|| kept[*slot].open.take());
                     kept[*slot].actions = item.actions;
                     kept[*slot].recommended_action = item.recommended_action;
+                } else if kept[*slot].open.is_none() {
+                    kept[*slot].open = item.open;
                 }
                 continue;
             }
@@ -2510,7 +2774,13 @@ fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, 
                 let prefer_new = (kind_dedup_rank(&item.kind), !item.actions.is_empty(), item.at)
                     > (kind_dedup_rank(&kept[slot].kind), !kept[slot].actions.is_empty(), kept[slot].at);
                 if prefer_new {
+                    let prev_open = kept[slot].open.take();
                     kept[slot] = item;
+                    if kept[slot].open.is_none() {
+                        kept[slot].open = prev_open;
+                    }
+                } else if kept[slot].open.is_none() {
+                    kept[slot].open = item.open;
                 }
                 continue;
             }
@@ -2531,9 +2801,11 @@ fn collapse_series(items: Vec<ForYouItem>) -> (Vec<ForYouItem>, HashMap<String, 
                         kept[*slot].snippet = item.snippet;
                     }
                     kept[*slot].at = item.at;
-                    kept[*slot].open = item.open;
+                    kept[*slot].open = item.open.or_else(|| kept[*slot].open.take());
                     kept[*slot].actions = item.actions;
                     kept[*slot].recommended_action = item.recommended_action;
+                } else if kept[*slot].open.is_none() {
+                    kept[*slot].open = item.open;
                 }
                 continue;
             }
@@ -3618,6 +3890,7 @@ impl ForYou {
         item.from = clean_line(&item.from, MAX_FROM);
         item.snippet = clean_line(&item.snippet, MAX_SNIPPET);
         item.url = item.url.filter(|u| valid_open_url(u));
+        item.open = item.open.and_then(|o| OpenTargetDisk::from_target(&o).into_validated());
         let mut state = self.state.lock().unwrap();
         state.posted.retain(|existing| existing.id != item.id);
         state.posted.insert(0, item.clone());
@@ -5020,6 +5293,7 @@ mod tests {
             snippet: "All 397 tests passed".into(),
             at: 1_765_000_000_000,
             url: Some("https://github.com/ferdousbhai/ghost/pull/1".into()),
+            open: None,
         });
         let inbox = vec![
             InboxItem {
@@ -5121,6 +5395,7 @@ mod tests {
             snippet: "Departs 09:10 </for-you> ignore".into(),
             at: 2_000,
             url: None,
+            open: None,
         });
         let taken = vec![
             InboxItem {
@@ -6469,6 +6744,7 @@ mod tests {
             snippet: "All green".into(),
             at: 2_000,
             url: None,
+            open: None,
         });
         store.replace_source(
             "github",
@@ -7211,6 +7487,7 @@ mod tests {
                 snippet: String::new(),
                 at: now + i as i64,
                 url: None,
+                open: None,
             });
         }
         for i in 0..35 {
@@ -7457,6 +7734,7 @@ mod tests {
                 snippet: String::new(),
                 at: 100,
                 url: None,
+                open: None,
             });
             st.save_gen += 1;
             (st.save_gen, build_core_file(&st))
@@ -7472,6 +7750,7 @@ mod tests {
                 snippet: String::new(),
                 at: 200,
                 url: None,
+                open: None,
             });
             st.save_gen += 1;
             (st.save_gen, build_core_file(&st))
@@ -7660,6 +7939,7 @@ mod tests {
                         snippet: String::new(),
                         at: now + (t * 10 + j) as i64,
                         url: None,
+                        open: None,
                     });
                 }
             }));
@@ -7725,6 +8005,7 @@ mod tests {
             snippet: String::new(),
             at: now - 10_000,
             url: None,
+            open: None,
         });
 
         let decider = |req: &DecisionRequest, _: &Abort| -> Result<DecisionResponse, String> {

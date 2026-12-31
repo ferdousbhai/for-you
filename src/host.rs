@@ -708,7 +708,14 @@ impl ForYouHost {
             let Some(template) = self.resolve_wait_agent_command(cfg, fire.rule.agent.as_deref(), fire.rule.model.as_deref()) else {
                 let err = "No headless agent harness found (install agy, claude, codex, or ghost, or set forYou.waitCommand).".to_string();
                 self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
-                self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), false);
+                self.post_wait_card(
+                    &fire.rule.id,
+                    &format!("Wait failed: {}", fire.rule.id),
+                    &err,
+                    fire.item.url.clone(),
+                    fire.item.open.clone(),
+                    false,
+                );
                 return;
             };
             build_wait_command_argv(&template, &fire.rule, &fire.item, Some(&prompt))
@@ -721,7 +728,7 @@ impl ForYouHost {
         if !cwd.is_dir() {
             let err = format!("Working directory does not exist: {}", cwd.display());
             self.inner.waits.finish_fire(&fire.rule.id, None, Some(err.clone()));
-            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), false);
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &err, fire.item.url.clone(), fire.item.open.clone(), false);
             return;
         }
 
@@ -742,6 +749,7 @@ impl ForYouHost {
             &format!("Wait triggered: {}", fire.rule.id),
             &format!("Matched {} ({:.0}%): {}", fire.item.source, fire.confidence * 100.0, fire.item.title),
             fire.item.url.clone(),
+            fire.item.open.clone(),
             false,
         );
 
@@ -750,6 +758,7 @@ impl ForYouHost {
         let matched_item_id = fire.item.id.clone();
         let matched_title = fire.item.title.clone();
         let matched_url = fire.item.url.clone();
+        let matched_open = fire.item.open.clone();
         let spawned = std::thread::Builder::new().name(format!("for-you-wait-{rule_id}")).spawn(move || {
             let argv_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             let mut last_stdout = String::new();
@@ -795,22 +804,22 @@ impl ForYouHost {
             host.publish_state();
             if let Some(error) = err {
                 host.inner.logger.warn("wait rule command failed", json!({ "id": rule_id, "error": error }));
-                host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url, true);
+                host.post_wait_card(&rule_id, &format!("Wait failed: {rule_id}"), &error, matched_url, matched_open, true);
             } else {
                 let _ = host.inner.for_you.complete(&matched_item_id, &host.documents_dir());
                 let snippet = if last_stdout.is_empty() { format!("Completed after: {matched_title}") } else { last_stdout };
                 host.inner.logger.info("wait rule completed", json!({ "id": rule_id, "matched": matched_title }));
-                host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url, true);
+                host.post_wait_card(&rule_id, &format!("Wait done: {rule_id}"), &snippet, matched_url, matched_open, true);
             }
         });
         if let Err(err) = spawned {
             let msg = format!("Failed to spawn wait runner thread: {err}");
             self.inner.waits.finish_fire(&fire.rule.id, None, Some(msg.clone()));
-            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &msg, fire.item.url, false);
+            self.post_wait_card(&fire.rule.id, &format!("Wait failed: {}", fire.rule.id), &msg, fire.item.url, fire.item.open, false);
         }
     }
 
-    fn post_wait_card(&self, rule_id: &str, title: &str, snippet: &str, url: Option<String>, schedule_refresh: bool) {
+    fn post_wait_card(&self, rule_id: &str, title: &str, snippet: &str, url: Option<String>, open: Option<OpenTarget>, schedule_refresh: bool) {
         let card_id = if rule_id.starts_with("wait:") { rule_id.to_string() } else { format!("wait:{rule_id}") };
         let _ = self.inner.for_you.post_item(PostedItem {
             id: card_id,
@@ -821,6 +830,7 @@ impl ForYouHost {
             snippet: clean_line(snippet, crate::for_you::MAX_SNIPPET),
             at: clock::now_ms(),
             url,
+            open,
         });
         if schedule_refresh {
             self.schedule_refresh();
@@ -1509,6 +1519,7 @@ mod tests {
             snippet: String::new(),
             at: clock::now_ms(),
             url: None,
+            open: None,
         });
         let barrier = Arc::new(Barrier::new(5));
         let mut joins = Vec::new();
@@ -1539,6 +1550,7 @@ mod tests {
             snippet: String::new(),
             at: clock::now_ms(),
             url: None,
+            open: None,
         });
         let passes_before = host.inner.refresh.flight.lock().unwrap().completed_passes;
         let h_lead = host.clone();
@@ -1563,6 +1575,7 @@ mod tests {
                     snippet: String::new(),
                     at: clock::now_ms() + k as i64,
                     url: None,
+                    open: None,
                 })
             }));
         }
@@ -1650,6 +1663,7 @@ mod tests {
                 snippet: String::new(),
                 at: now + i as i64,
                 url: Some(format!("https://example.com/{i}")),
+                open: None,
             });
         }
         let feed_after_post: Value = serde_json::from_str(&std::fs::read_to_string(&feed_path).unwrap()).unwrap();
@@ -1749,6 +1763,7 @@ mod tests {
             snippet: "Needs review".into(),
             at,
             url: None,
+            open: None,
         });
     }
 
@@ -2542,14 +2557,22 @@ mod tests {
                 due: None,
                 at: clock::now_ms(),
                 fingerprint: "fp-auto1".into(),
-                open: None,
+                open: Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait_99".into() }),
             }],
         );
         let _ = host.refresh_for_you(&Abort::new());
 
-        wait_until("wait rule fired even though auto.archive wanted to archive the email", || {
+        let want_open = Some(crate::for_you::OpenTarget::App { app: "cloudmail".into(), id: "t_wait_99".into() });
+        wait_until("wait rule fired and posted wait card with exact OpenTarget", || {
             host.list_waits(true).iter().any(|w| w.id == "beats-archive" && w.status == WaitStatus::Done)
+                && host
+                    .for_you_store()
+                    .current_candidates(&host.documents_dir(), false, &[])
+                    .iter()
+                    .any(|c| c.id == "wait:beats-archive" && c.open == want_open)
         });
+        let finished_rule = host.list_waits(true).into_iter().find(|w| w.id == "beats-archive").unwrap();
+        assert_eq!(finished_rule.last_matched_item.as_ref().and_then(|m| m.open.clone()), want_open);
 
         host.shutdown();
         mock.close();

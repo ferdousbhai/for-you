@@ -4,7 +4,9 @@ use crate::clock;
 use crate::config;
 use crate::env::Env;
 use crate::error::{GhostError, Result};
-use crate::for_you::{DoneOutcome, MAX_FROM, MAX_KIND, MAX_SNIPPET, MAX_SOURCE, MAX_TITLE, PostedItem, clean_line, valid_id, valid_open_url};
+use crate::for_you::{
+    DoneOutcome, MAX_FROM, MAX_KIND, MAX_SNIPPET, MAX_SOURCE, MAX_TITLE, OpenTarget, PostedItem, clean_line, valid_id, valid_open_url,
+};
 use crate::host::ForYouHost;
 use crate::http::{Request, Responder, Server};
 use crate::log::Logger;
@@ -173,7 +175,14 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 Some(_) => return Err(GhostError::invalid("\"url\" must be an https:// or allowlisted native app URL.")),
                 None => None,
             };
-            let saved = host.post_for_you(PostedItem { id, kind, source, title, from, snippet, at: clock::now_ms(), url });
+            let open = match body.get("open") {
+                Some(raw) if !raw.is_null() => {
+                    let parsed = OpenTarget::from_json(raw).ok_or_else(|| GhostError::invalid("\"open\" must be a valid open target."))?;
+                    Some(parsed)
+                }
+                _ => None,
+            };
+            let saved = host.post_for_you(PostedItem { id, kind, source, title, from, snippet, at: clock::now_ms(), url, open });
             Ok((201, json!({ "item": saved.to_json() })))
         }
         ("POST", ["api", "for-you", "refresh"]) => {

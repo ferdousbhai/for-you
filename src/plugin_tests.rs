@@ -58,6 +58,14 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     assert!(widget_qml.contains("formatAgentCommand"), "Widget.qml must substitute {{prompt}} in harness-agnostic agentCommand");
     assert!(!widget_qml.contains(".replace(\"{prompt}\""), "Widget.qml must avoid JS $&-expanding String.replace for prompt substitution");
     assert!(
+        widget_qml.contains("openForYou") && widget_qml.contains("\"open\", \"-q\", \"--\""),
+        "Widget.qml must open items via direct argv `for-you open -q -- <id>`"
+    );
+    assert!(
+        widget_qml.contains("openingForYou") && widget_qml.contains("Open failed"),
+        "Widget.qml must surface open failures instead of silently closing"
+    );
+    assert!(
         widget_qml.contains("cancelWait") && widget_qml.contains("\"wait\", \"remove\", \"-q\", \"--\""),
         "Widget.qml must cancel waits via direct argv"
     );

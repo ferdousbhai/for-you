@@ -354,7 +354,8 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
         Some(chat) if from.is_empty() => chat.to_string(),
         _ => from,
     };
-    let said = words(&["subject", "text", "snippet", "title", "summary"])?;
+    let said = words(&["subject", "text", "snippet", "title", "summary"])
+        .or_else(|| line.get("posting").and_then(|p| p.get("name")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))?;
     // The line's own id, where it names one apart from those of the objects it holds.
     let raw_id = line_id(line);
     let id = raw_id.clone().unwrap_or_else(crate::random::uuid);
@@ -369,7 +370,10 @@ fn item(source: &str, line: &Value, now_ms: i64, app: Option<&str>, subcommand: 
     } else {
         app.and_then(|a| raw_id.as_deref().and_then(|rid| crate::for_you::derive_app_open_id(a, subcommand, rid, line)))
     };
-    let url = native_url.or_else(|| crate::for_you::extract_open_url(line));
+    let url = native_url
+        .or_else(|| crate::for_you::extract_preferred_open_url(line))
+        .or_else(|| crate::for_you::derive_web_open_url(app, subcommand, raw_id.as_deref(), line))
+        .or_else(|| crate::for_you::extract_open_url(line));
     let app = open_id.as_ref().and(app).map(str::to_string);
     let folder = words(&["folder"]).map(|f| f.to_ascii_lowercase());
     Some(Item {
@@ -1896,5 +1900,103 @@ mod tests {
         assert!(reloaded.waiting().0.is_empty(), "outbound from_me reply must clear waiting inbound iMessage");
         let evidence = out.outbound.expect("outbound activity captured");
         assert_eq!((evidence.source.as_str(), evidence.chat.as_str(), evidence.text.as_str()), ("imessage", "+14155551212", "Picked it up!"));
+    }
+
+    #[test]
+    fn resolves_exact_watch_open_targets_for_chats_cloudmail_icloud_and_hey_and_rejects_bad_ids() {
+        let now = 1_766_564_100_000i64;
+
+        // All 5 messages-for-omarchy CLIs build `<account>/<thread>#<id>`, including macOS iMessage GUIDs containing `/`.
+        for (source, app, account, thread, msg_id) in [
+            ("whatsapp", "wacli", "+1437", "15551234@s.whatsapp.net", "3EB0ABC"),
+            ("telegram", "tgcli", "main", "u_123456", "9876"),
+            ("signal", "sigcli", "+1437", "uuid-alice", "1766564100000"),
+            ("google-messages", "gmsgcli", "pixel", "+15550142", "3-2"),
+            ("imessage", "imsgcli", "mac", "+14155551212", "p:0/GUID-99"),
+        ] {
+            let line = json!({
+                "account": account, "thread": thread, "chat": "Alice", "id": msg_id,
+                "at": now, "from": "Alice", "from_me": false, "kind": "text", "text": "Hello!"
+            });
+            let parsed = item(source, &line, now, Some(app), Some("watch")).expect("chat item parsed");
+            assert_eq!(parsed.app.as_deref(), Some(app));
+            assert_eq!(parsed.open_id.as_deref(), Some(format!("{account}/{thread}#{msg_id}").as_str()));
+        }
+
+        // Unqualified bare message ID (missing `account`), slash/hash in thread, leading dash, or control chars -> no open_id.
+        for bad in [
+            json!({ "id": "3EB0ABC", "at": now, "from": "Alice", "text": "No account" }),
+            json!({ "account": "main", "thread": "bad/thread", "id": "1", "at": now, "from": "Alice", "text": "Slash in thread" }),
+            json!({ "account": "main", "thread": "bad#thread", "id": "1", "at": now, "from": "Alice", "text": "Hash in thread" }),
+            json!({ "account": "-evil", "thread": "chat", "id": "1", "at": now, "from": "Alice", "text": "Dash account" }),
+            json!({ "account": "main", "thread": "chat", "id": "bad\nid", "at": now, "from": "Alice", "text": "Control char" }),
+        ] {
+            let parsed = item("whatsapp", &bad, now, Some("wacli"), Some("watch")).expect("item still ingested");
+            assert_eq!(parsed.open_id, None, "must reject unsafe chat open_id for {bad}");
+            assert_eq!(parsed.app, None);
+        }
+
+        // Cloudmail watch: exact `t_*` thread ID.
+        let cm_line = json!({
+            "event": "thread",
+            "thread": { "id": "t_watch_42", "subject": "Server down", "from": { "name": "Ops" }, "last_at": now }
+        });
+        let cm = item("cloudmail", &cm_line, now, Some("cloudmail"), Some("watch")).unwrap();
+        assert_eq!((cm.app.as_deref(), cm.open_id.as_deref()), (Some("cloudmail"), Some("t_watch_42")));
+
+        // iCloud reminders watch: strips BOTH `Reminder/` prefix and `|<due_ms>` suffix.
+        let rem_line = json!({
+            "source": "reminders",
+            "id": "Reminder/550E8400-E29B-41D4-A716-446655440000|1761280800000",
+            "at": now,
+            "from": "Personal",
+            "text": "Renew passport · due today"
+        });
+        let rem = item("icloud-reminders", &rem_line, now, Some("icloud"), Some("reminders")).unwrap();
+        assert_eq!((rem.app.as_deref(), rem.open_id.as_deref()), (Some("icloud"), Some("reminders:550E8400-E29B-41D4-A716-446655440000")));
+
+        // iCloud calendar watch: prefers `event` field over compound `id`.
+        let cal_line = json!({
+            "source": "calendar",
+            "id": "home/ev99|1761280800000|10",
+            "event": "home/ev99",
+            "at": now,
+            "from": "Work",
+            "text": "Dentist · in 10 min",
+            "end": now + 3_600_000
+        });
+        let cal = item("icloud-calendar", &cal_line, now, Some("icloud"), Some("calendar")).unwrap();
+        assert_eq!((cal.app.as_deref(), cal.open_id.as_deref()), (Some("icloud"), Some("calendar:home/ev99")));
+
+        // iCloud mail watch: exact thread ID.
+        let mail_line = json!({ "source": "mail", "id": "tICLOUD_7", "at": now, "from": "Apple", "subject": "Receipt", "text": "Your order" });
+        let mail = item("icloud-mail", &mail_line, now, Some("icloud"), Some("mail")).unwrap();
+        assert_eq!((mail.app.as_deref(), mail.open_id.as_deref()), (Some("icloud"), Some("mail:tICLOUD_7")));
+
+        // HEY watch: `posting.app_url` beats `box.app_url`; without `posting.app_url`, `thread_id` beats `box.app_url`;
+        // calendar `recording.app_url` beats `calendar.app_url`.
+        let hey_posting_url = json!({
+            "change": "new", "at": "2026-12-30T10:00:00Z", "posting_id": 701, "thread_id": 701,
+            "box": { "id": 1, "name": "Imbox", "app_url": "https://app.hey.com/boxes/1" },
+            "posting": { "name": "Contract", "creator": { "name": "Dana" }, "app_url": "https://app.hey.com/topics/701" }
+        });
+        assert_eq!(item("hey", &hey_posting_url, now, Some("hey"), Some("watch")).unwrap().url.as_deref(), Some("https://app.hey.com/topics/701"));
+
+        let hey_thread_id_only = json!({
+            "change": "new", "at": "2026-12-30T10:00:00Z", "posting_id": 702, "thread_id": 888,
+            "box": { "id": 1, "name": "Imbox", "app_url": "https://app.hey.com/boxes/1" },
+            "posting": { "name": "Contract v2", "creator": { "name": "Dana" } }
+        });
+        assert_eq!(item("hey", &hey_thread_id_only, now, Some("hey"), Some("watch")).unwrap().url.as_deref(), Some("https://app.hey.com/topics/888"));
+
+        let hey_recording = json!({
+            "change": "recording_added", "at": "2026-12-30T10:00:00Z", "recording_id": 901,
+            "calendar": { "id": 2, "name": "Work", "app_url": "https://app.hey.com/calendars/2" },
+            "recording": { "title": "Launch review", "app_url": "https://app.hey.com/calendar/recordings/901" }
+        });
+        assert_eq!(
+            item("hey", &hey_recording, now, Some("hey"), Some("watch")).unwrap().url.as_deref(),
+            Some("https://app.hey.com/calendar/recordings/901")
+        );
     }
 }

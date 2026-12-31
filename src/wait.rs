@@ -69,6 +69,8 @@ pub struct MatchedItemSummary {
     pub snippet: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::for_you::deserialize_opt_open_target")]
+    pub open: Option<OpenTarget>,
     pub fingerprint: String,
 }
 
@@ -88,6 +90,7 @@ impl MatchedItemSummary {
             from: clean_line(&c.from, MAX_FROM),
             snippet: clean_line(&c.snippet, MAX_SNIPPET),
             url: candidate_url(c).map(str::to_string),
+            open: c.open.clone(),
             fingerprint: c.fingerprint.clone(),
         }
     }

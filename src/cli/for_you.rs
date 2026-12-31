@@ -1,8 +1,9 @@
 //! Top-level `for-you` feed commands: `list`, `add`, `open`, `done`, `act`, `undo`, `log`, `dismiss`, `snooze`.
 use super::output::Rendered;
 use super::{CliError, Context, EXIT_NOT_FOUND, EXIT_SUCCESS};
-use crate::for_you::OpenTarget;
+use crate::for_you::{OpenTarget, percent_encode_uri_component, valid_native_open_url, valid_open_url};
 use serde_json::{Map, Value, json};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -235,9 +236,16 @@ pub fn log_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
-fn resolve_system_opener(env: &crate::env::Env) -> Result<(String, PathBuf), CliError> {
-    #[cfg(target_os = "macos")]
-    {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenPlan {
+    pub label: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub focus_class: Option<String>,
+}
+
+fn resolve_system_opener(env: &crate::env::Env, is_macos: bool) -> Result<(String, PathBuf), CliError> {
+    if is_macos {
         if let Some(found) = crate::env::which("open", env) {
             return Ok(("/usr/bin/open".to_string(), found));
         }
@@ -247,12 +255,154 @@ fn resolve_system_opener(env: &crate::env::Env) -> Result<(String, PathBuf), Cli
         } else {
             Err(CliError::failure("Cannot find `/usr/bin/open` on this machine."))
         }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
+    } else {
         crate::env::which("xdg-open", env)
             .map(|found| ("xdg-open".to_string(), found))
             .ok_or_else(|| CliError::failure("Cannot find `xdg-open` on PATH."))
+    }
+}
+
+/// Wayland app class (`hyprctl clients -j` `.class`) to focus before invoking `<app> open <id>` on Hyprland.
+/// Messaging CLIs (`wacli`/`tgcli`/`sigcli`/`gmsgcli`/`imsgcli`) already focus `messages` themselves.
+fn linux_focus_class(app: &str, open_id: &str) -> Option<String> {
+    match app {
+        "cloudmail" => Some("cloudmail".to_string()),
+        "lastbook" => Some("lastbook".to_string()),
+        "icloud" => {
+            let (sub, _) = open_id.split_once(':')?;
+            matches!(sub, "mail" | "calendar" | "reminders" | "notes" | "contacts" | "photos" | "findmy").then(|| format!("icloud-{sub}"))
+        }
+        _ => None,
+    }
+}
+
+/// Extract the native Apple Messages deep link (`messages://open?chat=<chat>`) from an `imsgcli`
+/// `<account>/<chat>[#<msg>]` open ID when running on macOS without the Linux-only `messages` GTK app.
+fn macos_imsgcli_messages_url(open_id: &str) -> Option<String> {
+    let (_, rest) = open_id.split_once('/')?;
+    let chat = rest.rsplit_once('#').map_or(rest, |(c, _)| c).trim();
+    if chat.is_empty() || chat.contains('/') || chat.contains('#') {
+        return None;
+    }
+    let url = format!("messages://open?chat={}", percent_encode_uri_component(chat));
+    valid_native_open_url(&url).then_some(url)
+}
+
+pub(crate) fn resolve_open_plan(target: &OpenTarget, env: &crate::env::Env, home: &Path, is_macos: bool) -> Result<OpenPlan, CliError> {
+    match target {
+        OpenTarget::App { app, id: open_id } => {
+            // `messages-for-omarchy`'s `messages` GTK app is Linux-only; on macOS, open `imsgcli` chats directly in Apple Messages.app.
+            if is_macos
+                && app == "imsgcli"
+                && crate::env::which("messages", env).is_none()
+                && let Some(url) = macos_imsgcli_messages_url(open_id)
+            {
+                let (label, program) = resolve_system_opener(env, true)?;
+                return Ok(OpenPlan { label, program, args: vec![url], focus_class: None });
+            }
+            let program = crate::env::which(app, env).ok_or_else(|| CliError::failure(format!("Cannot find `{app}` on PATH.")))?;
+            let focus_class = if is_macos { None } else { linux_focus_class(app, open_id) };
+            Ok(OpenPlan { label: app.clone(), program, args: vec!["open".to_string(), open_id.clone()], focus_class })
+        }
+        OpenTarget::Url(url) => {
+            if !valid_open_url(url) {
+                return Err(CliError::failure("Refusing to open an unsupported URL."));
+            }
+            let (label, program) = resolve_system_opener(env, is_macos)?;
+            Ok(OpenPlan { label, program, args: vec![url.clone()], focus_class: None })
+        }
+        OpenTarget::File(raw_path) => {
+            let docs = crate::xdg::documents_dir(env, home);
+            let canonical_docs =
+                std::fs::canonicalize(&docs).map_err(|err| CliError::failure(format!("Cannot inspect Documents directory: {err}")))?;
+            let canonical_file =
+                std::fs::canonicalize(Path::new(raw_path)).map_err(|err| CliError::failure(format!("Cannot open {raw_path}: {err}")))?;
+            if !canonical_file.starts_with(&canonical_docs) || !canonical_file.is_file() {
+                return Err(CliError::failure("Refusing to open a file outside the Documents directory."));
+            }
+            let (label, program) = resolve_system_opener(env, is_macos)?;
+            Ok(OpenPlan { label, program, args: vec![canonical_file.to_string_lossy().into_owned()], focus_class: None })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn valid_hypr_address(addr: &str) -> bool {
+    addr.strip_prefix("0x").is_some_and(|hex| !hex.is_empty() && hex.len() <= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Best-effort focus of an already-open Hyprland window before handing it an exact-item deep link.
+/// Wayland compositors ignore passive `window.present()` focus requests across windows/workspaces.
+#[cfg(target_os = "linux")]
+fn focus_hyprland_window(class: &str, env: &crate::env::Env, home: &Path) {
+    if !env.get("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|sig| !sig.trim().is_empty()) {
+        return;
+    }
+    let Some(hyprctl) = crate::env::which("hyprctl", env) else {
+        return;
+    };
+    let hypr = hyprctl.to_string_lossy().into_owned();
+    let abort = crate::abort::Abort::new();
+    let mut out = String::new();
+    let listed = crate::process::run_process(
+        crate::process::ProcessOptions {
+            argv: &[hypr.as_str(), "clients", "-j"],
+            cwd: home,
+            env,
+            abort: &abort,
+            timeout: Some(Duration::from_millis(1_500)),
+            stdin: None,
+            merge_stderr: false,
+            tick: false,
+        },
+        |chunk| {
+            if out.len() < 256 * 1024 {
+                out.push_str(chunk);
+            }
+        },
+    );
+    if listed.code != Some(0) {
+        return;
+    }
+    let Ok(Value::Array(clients)) = serde_json::from_str::<Value>(&out) else {
+        return;
+    };
+    let Some(address) = clients.iter().find_map(|c| {
+        (c.get("class").and_then(Value::as_str) == Some(class))
+            .then(|| c.get("address").and_then(Value::as_str).filter(|a| valid_hypr_address(a)).map(str::to_string))
+            .flatten()
+    }) else {
+        return;
+    };
+    let modern = format!("hl.dsp.focus({{ window = \"address:{address}\" }})");
+    let first = crate::process::run_process(
+        crate::process::ProcessOptions {
+            argv: &[hypr.as_str(), "dispatch", modern.as_str()],
+            cwd: home,
+            env,
+            abort: &abort,
+            timeout: Some(Duration::from_millis(1_500)),
+            stdin: None,
+            merge_stderr: false,
+            tick: false,
+        },
+        |_| {},
+    );
+    if first.code != Some(0) {
+        let target = format!("address:{address}");
+        let _ = crate::process::run_process(
+            crate::process::ProcessOptions {
+                argv: &[hypr.as_str(), "dispatch", "focuswindow", target.as_str()],
+                cwd: home,
+                env,
+                abort: &abort,
+                timeout: Some(Duration::from_millis(1_500)),
+                stdin: None,
+                merge_stderr: false,
+                tick: false,
+            },
+            |_| {},
+        );
     }
 }
 
@@ -268,37 +418,27 @@ pub fn open_command(ctx: &mut Context) -> Result<i32, CliError> {
     let Some(target) = item.get("open").and_then(OpenTarget::from_json) else {
         return Err(CliError::failure(format!("Item {id} has no local opener. Try: for-you --json to inspect it.")));
     };
-    let (label, resolved, args): (String, PathBuf, Vec<String>) = match &target {
-        OpenTarget::App { app, id: open_id } => {
-            let resolved = crate::env::which(app, ctx.runtime.env).ok_or_else(|| CliError::failure(format!("Cannot find `{app}` on PATH.")))?;
-            (app.clone(), resolved, vec!["open".to_string(), open_id.clone()])
-        }
-        OpenTarget::Url(url) => {
-            let (label, resolved) = resolve_system_opener(ctx.runtime.env)?;
-            (label, resolved, vec![url.clone()])
-        }
-        OpenTarget::File(raw_path) => {
-            let docs = crate::xdg::documents_dir(ctx.runtime.env, ctx.runtime.home);
-            let canonical_docs =
-                std::fs::canonicalize(&docs).map_err(|err| CliError::failure(format!("Cannot inspect Documents directory: {err}")))?;
-            let canonical_file =
-                std::fs::canonicalize(Path::new(raw_path)).map_err(|err| CliError::failure(format!("Cannot open {raw_path}: {err}")))?;
-            if !canonical_file.starts_with(&canonical_docs) || !canonical_file.is_file() {
-                return Err(CliError::failure("Refusing to open a file outside the Documents directory."));
-            }
-            let (label, resolved) = resolve_system_opener(ctx.runtime.env)?;
-            (label, resolved, vec![canonical_file.to_string_lossy().into_owned()])
-        }
-    };
-    Command::new(resolved)
-        .args(&args)
+    let plan = resolve_open_plan(&target, ctx.runtime.env, ctx.runtime.home, cfg!(target_os = "macos"))?;
+    #[cfg(target_os = "linux")]
+    if let Some(class) = plan.focus_class.as_deref() {
+        focus_hyprland_window(class, ctx.runtime.env, ctx.runtime.home);
+    }
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args)
         .env_clear()
-        .envs(ctx.runtime.env.iter())
+        // Drop Quickshell's allocator cap so launched desktop apps and browsers run unconstrained.
+        .envs(ctx.runtime.env.iter().filter(|(k, _)| k.as_str() != "MALLOC_CONF"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| CliError::failure(format!("Failed to launch {label}: {err}")))?;
+        .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe and detaches the launched desktop app into its own session.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn().map_err(|err| CliError::failure(format!("Failed to launch {}: {err}", plan.label)))?;
     let body = json!({ "ok": true, "id": id, "open": target.to_json() });
     ctx.emit(&body, || Rendered::Secondary(format!("Opened {id}.\n")));
     Ok(EXIT_SUCCESS)

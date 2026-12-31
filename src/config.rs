@@ -1055,7 +1055,7 @@ mod tests {
                 "model": "agy",
                 "decisionModel": "google/gemini-decision-2",
                 "events": { "whatsapp": ["wacli", "watch"] },
-                "sources": { "mail": { "command": ["cloudmail", "inbox", "--json"] } },
+                "sources": { "mail": { "command": ["cloudmail", "thread", "list", "--json"] } },
                 "forYou": { "autoReviewAt": 10 }
             })
             .to_string(),
@@ -1134,7 +1134,7 @@ mod tests {
         std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         crate::private_file::write_json_atomic(
             &cfg_path,
-            &json!({ "sources": { "mail": { "command": ["cloudmail", "inbox", "--json"] } }, "forYou": { "reminders": false } }),
+            &json!({ "sources": { "mail": { "command": ["cloudmail", "thread", "list", "--json"] } }, "forYou": { "reminders": false } }),
         )
         .unwrap();
         let updated = waiter.join().unwrap().expect("expected config update");

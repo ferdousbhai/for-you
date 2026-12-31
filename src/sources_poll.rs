@@ -1789,13 +1789,13 @@ mod tests {
         assert_eq!(hey_items[0].from, "Sam");
         assert_eq!(hey_items[0].open, Some(OpenTarget::Url("https://app.hey.com/topics/71".into())));
 
-        // Cloudmail (`cloudmail inbox --unread --json`): native app opener `cloudmail open t_1`.
+        // Cloudmail (`cloudmail thread list --unread --json`): native app opener `cloudmail open t_1`.
         let cm = json!({
             "ok": true,
             "data": [{ "id": "t_1", "subject": "Domain renewal", "snippet": "Expires soon", "from": { "name": "Registrar" }, "last_at": 1_765_000_000_000_i64 }]
         })
         .to_string();
-        let cm_cmd: Vec<String> = ["cloudmail", "inbox", "--unread", "--json"].map(str::to_string).to_vec();
+        let cm_cmd: Vec<String> = ["cloudmail", "thread", "list", "--unread", "--json"].map(str::to_string).to_vec();
         let cm_items = extract_polled_items("mail", &cm_cmd, None, None, &cm);
         assert_eq!(cm_items.len(), 1);
         assert_eq!(cm_items[0].open, Some(OpenTarget::App { app: "cloudmail".into(), id: "t_1".into() }));
@@ -1951,7 +1951,7 @@ mod tests {
                 dry_run: true,
             })
         };
-        let cm = make(&["cloudmail", "inbox", "--unread"], &[]);
+        let cm = make(&["cloudmail", "thread", "list", "--unread"], &[]);
         assert!(cm.matches_event("cloudmail", "mail", Some("cloudmail"), Some("watch")));
         assert!(!cm.matches_event("cloudmail", "hey", Some("hey"), Some("watch")));
 
@@ -3057,7 +3057,7 @@ mod tests {
         assert_eq!(hey_items[2].open, Some(OpenTarget::Url("https://app.hey.com/boxes/1".into())));
 
         // 7. Cloudmail validates `t_<alnum>` / `d_<alnum>` (matching `cloudmail-api::open::own_id`) and rejects `_`/`-`, message IDs, or injection.
-        let cm_cmd: Vec<String> = ["cloudmail", "inbox", "--unread", "--quiet"].map(str::to_string).to_vec();
+        let cm_cmd: Vec<String> = ["cloudmail", "thread", "list", "--unread", "--quiet"].map(str::to_string).to_vec();
         let cm = json!([
             { "id": "t_4f0c2a9be1d34c7a8b10", "subject": "Thread", "from": "a@example.com" },
             { "id": "d_5c1f0e9a7b3d4c2e8f60", "subject": "Draft", "from": "a@example.com" },

@@ -114,7 +114,7 @@ pub const APPS: &[AppSpec] = &[
         group: "chats",
         label: "Google Messages (Android)",
         cli: "gmsgcli",
-        aliases: &["gmsgcli", "smscli", "sms", "texts", "android-sms"],
+        aliases: &["gmsgcli", "sms", "texts", "android-sms"],
         sync_service: Some("gmsgcli-sync"),
         install: InstallKind::MessagesPkg("gmsgcli"),
         auth_hint: "gmsgcli auth && systemctl --user enable --now gmsgcli-sync",
@@ -1429,7 +1429,7 @@ esac
         assert_eq!(find_app("icloud").map(|a| a.id), Some("icloud"));
         assert_eq!(find_app("messages").map(|a| a.id), Some("imessage"));
         assert_eq!(find_app("imsgcli").map(|a| a.id), Some("imessage"));
-        assert_eq!(find_app("smscli").map(|a| a.id), Some("google-messages"));
+        assert_eq!(find_app("gmsgcli").map(|a| a.id), Some("google-messages"));
         assert_eq!(find_app("apple-tasks").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("reminders-app").map(|a| a.id), Some("apple-reminders"));
         assert_eq!(find_app("ical").map(|a| a.id), Some("apple-calendar"));

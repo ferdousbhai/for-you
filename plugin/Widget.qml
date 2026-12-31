@@ -28,7 +28,7 @@ BarWidget {
   readonly property int nameLength: 64
 
   // What for-youd last wrote: { at, forYou, inbox, decisionModel: false | { where, name, chosen },
-  // agentCommand: null | [...], handleAllCommand: null | [...] }.
+  // agentCommand: null | [...], handleAllCommand: null | [...], failing: [source, ...] }.
   property var said: ({})
   property bool fresh: false
   property string lastStateBody: ""
@@ -54,6 +54,8 @@ BarWidget {
   readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   readonly property int waitsCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.waits) || 0))) : 0
+  // Sources whose event watcher is down, by name.
+  readonly property string failing: fresh && Array.isArray(said.failing) ? said.failing.slice(0, 16).map(name => clipped(name, 32)).join(", ") : ""
   readonly property bool forYouWaiting: fresh && forYouCount > 0
   readonly property var agentCommand: fresh ? cleanCommand(said.agentCommand) : []
   readonly property var handleAllCommand: fresh ? cleanCommand(said.handleAllCommand) : []

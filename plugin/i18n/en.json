@@ -27,6 +27,7 @@
   "card.for-you.waits": { "one": "%1 wait", "other": "%1 waits" },
   "card.for-you.waitRunning": "Running…",
   "card.for-you.cancel": "Cancel",
+  "card.failing": "Not watching %1 · for-you status",
   "card.waiting": { "one": "%1 event waiting", "other": "%1 events waiting" },
   "card.waiting.more": { "one": "+%1 more · for-you inbox", "other": "+%1 more · for-you inbox" },
   "card.decision": "Decision model",

@@ -9,6 +9,7 @@
 use crate::abort::Abort;
 use crate::clock;
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse};
+use crate::error::GhostError;
 use crate::for_you::{Candidate, DecisionAuditEntry, MAX_FROM, MAX_SNIPPET, MAX_SOURCE, MAX_TITLE, OpenTarget, clean_line, valid_id};
 use crate::log::Logger;
 use serde::{Deserialize, Serialize};
@@ -417,36 +418,22 @@ pub struct WaitEvalOutcome {
 
 pub struct WaitStore {
     file: PathBuf,
-    db: Option<crate::sqlite::SqliteDb>,
+    db: crate::sqlite::SqliteDb,
     logger: Option<Logger>,
     rules: Mutex<Vec<WaitRule>>,
 }
 
 impl WaitStore {
-    pub fn open(file: PathBuf, logger: Option<Logger>) -> Self {
+    /// The wait rules kept in `state.sqlite`. Rules that cannot be read are an error, never an empty list.
+    pub fn open(file: PathBuf, logger: Option<Logger>) -> std::io::Result<Self> {
         let db_path = crate::sqlite::db_path_for(&file);
-        let db = match crate::sqlite::SqliteDb::open(db_path.clone()) {
-            Ok(db) => Some(db),
-            Err(err) => {
-                if let Some(log) = &logger {
-                    log.warn(
-                        "failed to open state.sqlite for waits; running in-memory",
-                        json!({ "path": db_path.display().to_string(), "error": err.to_string() }),
-                    );
-                }
-                None
-            }
-        };
-        let mut loaded = if let Some(ref db) = db {
-            let conn = db.lock();
-            conn.query("SELECT json FROM waits ORDER BY pos ASC;", &[], |r| r.text(0))
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|raw| serde_json::from_str::<WaitRule>(&raw).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let db = crate::sqlite::SqliteDb::open(db_path.clone())?;
+        let mut loaded: Vec<WaitRule> = db
+            .lock()
+            .query("SELECT json FROM waits ORDER BY pos ASC;", &[], |r| r.text(0))?
+            .iter()
+            .map(|raw| crate::sqlite::parse_row("a wait rule", raw))
+            .collect::<std::io::Result<_>>()?;
         let mut recovered = false;
         let now = clock::now_ms();
         for rule in &mut loaded {
@@ -466,15 +453,12 @@ impl WaitStore {
             let guard = store.rules.lock().unwrap();
             store.save_locked(&guard);
         }
-        store
+        Ok(store)
     }
 
     fn save_locked(&self, rules: &[WaitRule]) -> bool {
         use crate::sqlite::Param;
-        let Some(ref db) = self.db else {
-            return false;
-        };
-        let conn = db.lock();
+        let conn = self.db.lock();
         let res = conn.with_tx(|tx| {
             tx.execute("DELETE FROM waits;", &[])?;
             for (pos, rule) in rules.iter().enumerate() {
@@ -504,6 +488,15 @@ impl WaitStore {
             return false;
         }
         true
+    }
+
+    /// Save what the owner just asked for, or put the rules back as they were `before` and say it was not kept.
+    fn save_or_restore(&self, rules: &mut Vec<WaitRule>, before: Vec<WaitRule>) -> crate::error::Result<()> {
+        if self.save_locked(rules) {
+            return Ok(());
+        }
+        *rules = before;
+        Err(GhostError::new("state_unwritable", format!("The wait rule was not saved: cannot write {}.", self.file.display()), 500))
     }
 
     /// Transition any `Waiting` rules past `expires_at` to `Expired`; returns how many expired.
@@ -537,16 +530,17 @@ impl WaitStore {
         self.rules.lock().unwrap().iter().find(|r| r.id == id).cloned()
     }
 
-    pub fn add(&self, req: CreateWait, existing_fingerprints: &[String]) -> Result<WaitRule, String> {
+    pub fn add(&self, req: CreateWait, existing_fingerprints: &[String]) -> crate::error::Result<WaitRule> {
         let mut guard = self.rules.lock().unwrap();
         let active_count = guard.iter().filter(|r| r.is_active()).count();
         if active_count >= MAX_WAIT_RULES {
-            return Err(format!("Too many active wait rules (limit {MAX_WAIT_RULES}). Remove completed or unused waits first."));
+            return Err(GhostError::invalid(format!("Too many active wait rules (limit {MAX_WAIT_RULES}). Remove completed or unused waits first.")));
         }
         let id = req.id.unwrap_or_else(|| format!("wait:{}", &crate::random::uuid()[..8]));
         if guard.iter().any(|r| r.id == id && r.is_active()) {
-            return Err(format!("An active wait rule with id \"{id}\" already exists."));
+            return Err(GhostError::invalid(format!("An active wait rule with id \"{id}\" already exists.")));
         }
+        let before = guard.clone();
         // Replace any previously cancelled/done rule reusing the same custom id.
         guard.retain(|r| r.id != id);
 
@@ -584,7 +578,7 @@ impl WaitStore {
         };
         guard.insert(0, rule.clone());
         trim_inactive_rules(&mut guard);
-        self.save_locked(&guard);
+        self.save_or_restore(&mut guard, before)?;
         Ok(rule)
     }
 
@@ -592,10 +586,11 @@ impl WaitStore {
     /// Re-arming a rule whose last run failed clears `last_error` and removes the failed item's
     /// fingerprint from `fired_fingerprints` and `checked_fingerprints` so it retries on the next
     /// refresh, while preserving already-succeeded fingerprints against double-firing.
-    pub fn set_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule, String> {
+    pub fn set_cancelled(&self, id: &str, undo: bool) -> crate::error::Result<WaitRule> {
         let mut guard = self.rules.lock().unwrap();
+        let before = guard.clone();
         let Some(rule) = guard.iter_mut().find(|r| r.id == id) else {
-            return Err(format!("Wait rule \"{id}\" was not found."));
+            return Err(GhostError::new("not_found", format!("Wait rule \"{id}\" was not found."), 404));
         };
         let now = clock::now_ms();
         if undo {
@@ -623,7 +618,7 @@ impl WaitStore {
             rule.updated_at = now;
         }
         let updated = rule.clone();
-        self.save_locked(&guard);
+        self.save_or_restore(&mut guard, before)?;
         Ok(updated)
     }
 
@@ -1093,9 +1088,25 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_that_was_not_saved_is_refused_and_rules_that_do_not_read_are_an_error() {
+        let dir = std::env::temp_dir().join(format!("for-you-wait-unsaved-{}", crate::random::uuid()));
+        let store = WaitStore::open(path(&dir), None).unwrap();
+        let rule = |id: &str| parse_create_wait(json!({ "id": id, "when": "the parcel ships", "do": "say so" }).as_object().unwrap()).unwrap();
+        store.add(rule("kept"), &[]).unwrap();
+        store.db.lock().exec_batch("CREATE TRIGGER full BEFORE INSERT ON waits BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        assert_eq!(store.add(rule("lost"), &[]).unwrap_err().code, "state_unwritable");
+        assert_eq!(store.set_cancelled("kept", false).unwrap_err().code, "state_unwritable");
+        assert_eq!(store.list(true).iter().map(|r| (r.id.as_str(), r.is_active())).collect::<Vec<_>>(), [("kept", true)]);
+        store.db.lock().exec_batch("DROP TRIGGER full; UPDATE waits SET json = '{ cut';").unwrap();
+        drop(store);
+        assert!(WaitStore::open(path(&dir), None).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn snapshots_existing_fingerprints_prefilters_and_fires_one_shot_with_dual_gate() {
         let dir = std::env::temp_dir().join(format!("for-you-wait-test-{}", crate::random::uuid()));
-        let store = WaitStore::open(path(&dir), None);
+        let store = WaitStore::open(path(&dir), None).unwrap();
 
         let old_email = sample_candidate("source:hey:old", "hey", "Shopify", "Waitlist received", "We received your waitlist form", "fp-old");
         let rule = store
@@ -1178,7 +1189,7 @@ mod tests {
 
         // One-shot disarms to Done on exit 0 and survives reload.
         store.finish_fire("shopify-payout", Some(0), None);
-        let reloaded = WaitStore::open(path(&dir), None);
+        let reloaded = WaitStore::open(path(&dir), None).unwrap();
         let done_rule = reloaded.get("shopify-payout").unwrap();
         assert_eq!(done_rule.status, WaitStatus::Done);
         assert_eq!(done_rule.fire_count, 1);
@@ -1199,7 +1210,7 @@ mod tests {
     #[test]
     fn fails_closed_when_false_trigger_risk_exceeds_ceiling() {
         let dir = std::env::temp_dir().join(format!("for-you-wait-risk-{}", crate::random::uuid()));
-        let store = WaitStore::open(path(&dir), None);
+        let store = WaitStore::open(path(&dir), None).unwrap();
         store
             .add(
                 CreateWait {
@@ -1247,7 +1258,7 @@ mod tests {
     #[test]
     fn recovers_interrupted_running_rule_on_restart() {
         let dir = std::env::temp_dir().join(format!("for-you-wait-recover-{}", crate::random::uuid()));
-        let store = WaitStore::open(path(&dir), None);
+        let store = WaitStore::open(path(&dir), None).unwrap();
         store
             .add(
                 CreateWait {
@@ -1271,7 +1282,7 @@ mod tests {
         let cand = sample_candidate("source:hey:1", "hey", "A", "B", "C", "fp-1");
         let _ = store.claim_fire("recover", &MatchedItemSummary::from_candidate(&cand), 0.95, clock::now_ms());
         assert_eq!(store.get("recover").unwrap().status, WaitStatus::Running);
-        let reloaded = WaitStore::open(path(&dir), None);
+        let reloaded = WaitStore::open(path(&dir), None).unwrap();
         assert_eq!(reloaded.get("recover").unwrap().status, WaitStatus::Waiting);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1281,7 +1292,7 @@ mod tests {
         assert_eq!(named_agent_wait_argv("agy").unwrap(), vec!["agy", "--mode", "auto", "-p", "{prompt}"]);
 
         let dir = std::env::temp_dir().join(format!("for-you-wait-retry-{}", crate::random::uuid()));
-        let store = WaitStore::open(path(&dir), None);
+        let store = WaitStore::open(path(&dir), None).unwrap();
         store
             .add(
                 CreateWait {
@@ -1336,7 +1347,7 @@ mod tests {
         assert!(parse_create_wait(bad_exp.as_object().unwrap()).is_err());
 
         let dir = std::env::temp_dir().join(format!("for-you-wait-expire-{}", crate::random::uuid()));
-        let store = WaitStore::open(path(&dir), None);
+        let store = WaitStore::open(path(&dir), None).unwrap();
         let past = clock::now_ms() - 1_000;
         store
             .add(

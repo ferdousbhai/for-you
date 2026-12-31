@@ -23,7 +23,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// Native apps supporting `<app> open <id>`.
-pub const OPEN_APPS: [&str; 8] = ["cloudmail", "gmsgcli", "icloud", "imsgcli", "lastbook", "sigcli", "tgcli", "wacli"];
+pub const OPEN_APPS: [&str; 9] = ["cloudmail", "gmsgcli", "icloud", "imsgcli", "lastbook", "sigcli", "smscli", "tgcli", "wacli"];
 
 /// Where clicking a For you item opens it locally.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,7 +457,7 @@ fn valid_messages_part(part: &str) -> bool {
 /// Derive the native `<app> open <id>` argument for apps in `OPEN_APPS`, following each CLI's documented id format:
 /// - `cloudmail`: `t_<alnum>`, `d_<alnum>`, `cloudmail:screener`, `cloudmail:drafts`
 /// - `icloud`: `<subcommand>:<id>` validated against each iCloud subcommand's own `open` rules
-/// - `wacli`/`tgcli`/`sigcli`/`gmsgcli`/`imsgcli`: `<account>/<chat>` or `<account>/<chat>#<msg>`
+/// - `wacli`/`tgcli`/`sigcli`/`smscli`/`gmsgcli`/`imsgcli`: `<account>/<chat>` or `<account>/<chat>#<msg>`
 pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &str, object: &Value) -> Option<String> {
     if !OPEN_APPS.contains(&app) || !valid_open_arg(raw_id) {
         return None;
@@ -528,7 +528,7 @@ pub(crate) fn derive_app_open_id(app: &str, subcommand: Option<&str>, raw_id: &s
             };
             format!("{sub}:{normalized}")
         }
-        "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli" => {
+        "wacli" | "tgcli" | "sigcli" | "smscli" | "gmsgcli" | "imsgcli" => {
             if let Some(account) = object.get("account").and_then(Value::as_str).map(str::trim).filter(|s| valid_messages_part(s) && !s.contains('/'))
             {
                 match object.get("thread").filter(|v| !v.is_null()) {
@@ -1137,27 +1137,14 @@ struct CoreStateFile {
 #[derive(Clone)]
 struct StorePaths {
     db_path: PathBuf,
-    db: Option<Arc<crate::sqlite::SqliteDb>>,
+    db: Arc<crate::sqlite::SqliteDb>,
 }
 
 impl StorePaths {
-    fn from_path(path: PathBuf, logger: Option<&crate::log::Logger>) -> Self {
-        let db_path = crate::sqlite::db_path_for(&path);
-        let db = match crate::sqlite::SqliteDb::open(db_path.clone()) {
-            Ok(db) => Some(Arc::new(db)),
-            Err(err) => {
-                if let Some(log) = logger {
-                    log.error(
-                        "failed to open state.sqlite; running in-memory",
-                        json!({ "path": db_path.display().to_string(), "error": err.to_string() }),
-                    );
-                } else {
-                    eprintln!("for-youd: failed to open {}: {err}", db_path.display());
-                }
-                None
-            }
-        };
-        Self { db_path, db }
+    fn from_path(path: &Path) -> std::io::Result<Self> {
+        let db_path = crate::sqlite::db_path_for(path);
+        let db = Arc::new(crate::sqlite::SqliteDb::open(db_path.clone())?);
+        Ok(Self { db_path, db })
     }
 }
 
@@ -1871,7 +1858,7 @@ fn collect_reminders_cached(documents: &Path, cache: &mut LocalDocCache) -> (Vec
 /// Extract `<account>/<thread>` from a messaging CLI's `open_id` (`<account>/<thread>#<msg_id>`).
 fn chat_thread_key(item: &InboxItem) -> Option<&str> {
     let app = item.app.as_deref()?;
-    if !matches!(app, "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli") {
+    if !matches!(app, "wacli" | "tgcli" | "sigcli" | "smscli" | "gmsgcli" | "imsgcli") {
         return None;
     }
     let open_id = item.open_id.as_deref()?;
@@ -3206,10 +3193,7 @@ fn persist_core_generation(paths: &StorePaths, logger: Option<&crate::log::Logge
     if generation <= cursor.core_gen {
         return;
     }
-    let Some(ref db) = paths.db else {
-        return;
-    };
-    let conn = db.lock();
+    let conn = paths.db.lock();
     match conn.with_tx(|tx| write_core_tx(tx, core)) {
         Ok(()) => cursor.core_gen = generation,
         Err(error) => log_persist_error(logger, &paths.db_path, &error),
@@ -3298,10 +3282,7 @@ fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, st
         (generation, core, scores, dup_pairs, audit_op, outbound_op)
     };
 
-    let Some(ref db) = paths.db else {
-        return;
-    };
-    let conn = db.lock();
+    let conn = paths.db.lock();
     let next_cursor = *cursor;
     let mut updated = next_cursor;
     let res = conn.with_tx(|tx| {
@@ -3375,7 +3356,16 @@ fn flush_dirty_state(paths: &StorePaths, logger: Option<&crate::log::Logger>, st
     });
     match res {
         Ok(()) => *cursor = updated,
-        Err(error) => log_persist_error(logger, &paths.db_path, &error),
+        Err(error) => {
+            log_persist_error(logger, &paths.db_path, &error);
+            // Nothing of this was kept: the next save writes it all again, the append-only tables whole.
+            let mut st = state.lock().unwrap();
+            st.dirty.core |= core.is_some();
+            st.dirty.scores |= scores.is_some();
+            st.dirty.dup_pairs |= dup_pairs.is_some();
+            st.dirty.audit_rewrite |= !matches!(audit_op, AuditWrite::None);
+            st.dirty.outbound_rewrite |= !matches!(outbound_op, OutboundWrite::None);
+        }
     }
 }
 
@@ -3417,53 +3407,44 @@ impl ForYou {
     /// Load For you state from `state.sqlite`.
     #[cfg(test)]
     pub fn open(path: PathBuf) -> Self {
-        Self::open_with_logger(path, None)
+        Self::open_with_logger(path, None).unwrap()
     }
 
-    /// Load For you state from `state.sqlite`, logging any read, parse, or persistence error via `logger`.
-    pub fn open_with_logger(path: PathBuf, logger: Option<crate::log::Logger>) -> Self {
-        let paths = StorePaths::from_path(path, logger.as_ref());
+    /// Load For you state from `state.sqlite`; later persistence errors go to `logger`. State that cannot be
+    /// read is an error, never an empty start that the next save would write over it.
+    pub fn open_with_logger(path: PathBuf, logger: Option<crate::log::Logger>) -> std::io::Result<Self> {
+        use crate::sqlite::parse_row;
+        let paths = StorePaths::from_path(&path)?;
         let mut state = State::default();
         let mut cursor = SaveCursor::default();
 
-        if let Some(ref db) = paths.db {
-            let conn = db.lock();
-            if let Some(core_raw) = conn.get_kv("core_v3").ok().flatten()
-                && let Ok(core) = serde_json::from_str::<CoreStateFile>(&core_raw)
-            {
-                populate_state_from_core(&mut state, core);
+        {
+            let conn = paths.db.lock();
+            if let Some(core_raw) = conn.get_kv("core_v3")? {
+                populate_state_from_core(&mut state, parse_row("core_v3", &core_raw)?);
             }
-            for (fp, raw) in conn.query("SELECT fingerprint, json FROM scores;", &[], |r| (r.text(0), r.text(1))).unwrap_or_default() {
-                if let Ok(score) = serde_json::from_str::<CachedScore>(&raw) {
-                    state.scores.insert(fp, score);
-                }
+            for (fp, raw) in conn.query("SELECT fingerprint, json FROM scores;", &[], |r| (r.text(0), r.text(1)))? {
+                state.scores.insert(fp, parse_row("a score", &raw)?);
             }
-            for (pair, flag) in conn.query("SELECT pair_key, is_dup FROM dup_pairs;", &[], |r| (r.text(0), r.int(1) != 0)).unwrap_or_default() {
+            for (pair, flag) in conn.query("SELECT pair_key, is_dup FROM dup_pairs;", &[], |r| (r.text(0), r.int(1) != 0))? {
                 state.dup_pairs.insert(pair, flag);
             }
-            let audit_rows = conn
-                .query(
-                    "SELECT seq, json FROM decision_audit ORDER BY seq DESC LIMIT ?1;",
-                    &[crate::sqlite::Param::Int(MAX_AUDIT_ENTRIES as i64)],
-                    |r| (r.int(0), r.text(1)),
-                )
-                .unwrap_or_default();
+            let audit_rows = conn.query(
+                "SELECT seq, json FROM decision_audit ORDER BY seq DESC LIMIT ?1;",
+                &[crate::sqlite::Param::Int(MAX_AUDIT_ENTRIES as i64)],
+                |r| (r.int(0), r.text(1)),
+            )?;
             for (seq, raw) in audit_rows {
                 cursor.audit_seq = cursor.audit_seq.max(seq);
-                if let Ok(entry) = serde_json::from_str::<DecisionAuditEntry>(&raw) {
-                    state.decision_audit.push_back(entry);
-                }
+                state.decision_audit.push_back(parse_row("a decision_audit row", &raw)?);
             }
-            let outbound_rows = conn.query("SELECT seq, json FROM outbound ORDER BY seq DESC;", &[], |r| (r.int(0), r.text(1))).unwrap_or_default();
-            for (seq, raw) in outbound_rows {
+            for (seq, raw) in conn.query("SELECT seq, json FROM outbound ORDER BY seq DESC;", &[], |r| (r.int(0), r.text(1)))? {
                 cursor.outbound_seq = cursor.outbound_seq.max(seq);
-                if let Ok(ev) = serde_json::from_str::<OutboundEvidence>(&raw) {
-                    state.outbound.push(ev);
-                }
+                state.outbound.push(parse_row("an outbound row", &raw)?);
             }
         }
 
-        Self {
+        Ok(Self {
             paths,
             logger,
             state: Arc::new(Mutex::new(state)),
@@ -3472,7 +3453,7 @@ impl ForYou {
             save_lock: Arc::new(Mutex::new(cursor)),
             ocr: Arc::new(OcrCoordinator::new()),
             ocr_thread: Mutex::new(None),
-        }
+        })
     }
 
     /// Register a callback fired when the background OCR worker populates outbound OCR text.
@@ -7779,10 +7760,56 @@ mod tests {
         store.persist_core_for_test(gen2, &body2);
         store.persist_core_for_test(gen1, &body1);
 
-        let raw_core = store.paths.db.as_ref().unwrap().lock().get_kv("core_v3").unwrap().unwrap();
+        let raw_core = store.paths.db.lock().get_kv("core_v3").unwrap().unwrap();
         let on_disk: Value = serde_json::from_str(&raw_core).unwrap();
         let ids: Vec<&str> = on_disk["posted"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
         assert_eq!(ids, vec!["worker:one", "worker:two"]);
+    }
+
+    #[test]
+    fn unreadable_state_is_an_error_and_stays_as_it_was() {
+        for spoil in [
+            "UPDATE kv SET value = '{ cut' WHERE key = 'core_v3';",
+            "INSERT INTO scores VALUES ('fp', 0.9, 'handle', 1, '{ cut');",
+            "INSERT INTO outbound VALUES ('o', 1, 'whatsapp', 1, '{ cut');",
+            "INSERT INTO decision_audit VALUES ('fp', 1, 's', 'k', 1, 0.9, 'handle', NULL, 1, NULL, 't', '{ cut');",
+            "DROP TABLE dup_pairs; CREATE TABLE dup_pairs (other TEXT);",
+        ] {
+            let scratch = Scratch::new();
+            let store = ForYou::open(path(&scratch.0));
+            store.record_audit_entries(vec![audit_entry("kept")]);
+            store.state.lock().unwrap().dirty.core = true;
+            store.flush_dirty();
+            store.paths.db.lock().exec_batch(spoil).unwrap();
+            drop(store);
+            assert!(ForYou::open_with_logger(path(&scratch.0), None).is_err(), "{spoil}");
+            let db = crate::sqlite::SqliteDb::open(path(&scratch.0)).unwrap();
+            let kept = db.lock().query("SELECT COUNT(*) FROM decision_audit WHERE fingerprint = 'kept';", &[], |r| r.int(0)).unwrap();
+            assert_eq!(kept, [1], "{spoil}");
+        }
+    }
+
+    #[test]
+    fn what_a_failed_save_held_is_written_by_the_next() {
+        let scratch = Scratch::new();
+        let store = ForYou::open(path(&scratch.0));
+        store.paths.db.lock().exec_batch("CREATE TRIGGER full BEFORE INSERT ON decision_audit BEGIN SELECT RAISE(ABORT, 'full'); END;").unwrap();
+        store.record_audit_entries(vec![audit_entry("first")]);
+        store.paths.db.lock().exec_batch("DROP TRIGGER full;").unwrap();
+        store.record_audit_entries(vec![audit_entry("second")]);
+        drop(store);
+        let reopened = ForYou::open(path(&scratch.0));
+        let kept: Vec<String> = reopened.state.lock().unwrap().decision_audit.iter().map(|e| e.fingerprint.clone()).collect();
+        assert_eq!(kept, ["second", "first"]);
+    }
+
+    fn audit_entry(fingerprint: &str) -> DecisionAuditEntry {
+        serde_json::from_value(json!({
+            "fingerprint": fingerprint, "itemId": "source:mail:m1", "kind": "source", "source": "mail", "title": "Invoice",
+            "from": "billing@example.com", "snippet": "Due", "model": "llama.cpp/test", "scoredAt": clock::now_ms(), "state": {},
+            "keep": 0.91, "action": "handle", "confidence": 0.92, "priority": 3.0, "safetyRisk": 0.85, "blockProb": 0.01, "kept": true
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -7913,7 +7940,7 @@ mod tests {
         assert_eq!(st.outbound.len(), 1);
         assert_eq!(st.snapshot.filtered_count, 4);
 
-        let conn = reopened.paths.db.as_ref().unwrap().lock();
+        let conn = reopened.paths.db.lock();
         let journal = conn.query("PRAGMA journal_mode;", &[], |r| r.text(0)).unwrap();
         assert_eq!(journal[0].to_ascii_lowercase(), "wal");
         let actions = conn.query("SELECT id, action FROM actions;", &[], |r| (r.text(0), r.text(1))).unwrap();
@@ -7982,7 +8009,7 @@ mod tests {
             open: None,
         });
         assert!(store.dismiss("worker:compact", false));
-        let audit_rows = store.paths.db.as_ref().unwrap().lock().query("SELECT COUNT(*) FROM decision_audit;", &[], |r| r.int(0)).unwrap();
+        let audit_rows = store.paths.db.lock().query("SELECT COUNT(*) FROM decision_audit;", &[], |r| r.int(0)).unwrap();
         assert_eq!(audit_rows, vec![1], "expected decision_audit UPSERT to keep 1 row per fingerprint");
         assert_eq!(std::fs::metadata(&store_path).unwrap().permissions().mode() & 0o777, 0o600);
 

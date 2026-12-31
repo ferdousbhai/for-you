@@ -157,6 +157,10 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         logger.error("cannot create data dir", json!({ "home": config.home.display().to_string(), "error": err.to_string() }));
         return 1;
     }
+    if let Err(error) = crate::sqlite::refuse_unconverted(&config.home) {
+        logger.error("refusing to start", json!({ "error": error }));
+        return 1;
+    }
     if config.port == 0 {
         match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
             Ok(address) => config.port = address.port(),
@@ -167,17 +171,24 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         }
     }
     let env = daemon_env(&config, process_env);
-    let host = ForYouHost::new(ForYouHostOptions {
+    let opened = ForYouHost::open(ForYouHostOptions {
         home_dir: config.home.clone(),
         config_path: config.config_path.clone(),
         owner_home: home.to_path_buf(),
         env: env.clone(),
         logger: logger.clone(),
         decision_model: config.decision_model.clone(),
-    });
+    })
+    .and_then(|host| Ok((host, crate::inbox::Inbox::open(crate::inbox::path(&config.home))?)));
+    let (host, inbox) = match opened {
+        Ok((host, inbox)) => (host, Arc::new(inbox)),
+        Err(error) => {
+            logger.error("cannot read state", json!({ "home": config.home.display().to_string(), "error": error.to_string() }));
+            return 1;
+        }
+    };
 
     let watching = crate::abort::Abort::new();
-    let inbox = Arc::new(crate::inbox::Inbox::open(crate::inbox::path(&config.home)));
     host.attach_inbox(inbox.clone());
 
     let polled_host = host.clone();
@@ -258,4 +269,29 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
     logger.info("stopped", serde_json::Value::Null);
     let _ = std::io::stderr().flush();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_to_start_on_old_state_or_state_it_cannot_read() {
+        let dir = std::env::temp_dir().join(format!("for-you-daemon-{}", crate::random::uuid()));
+        let home = dir.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = Env::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let args: Vec<String> = ["--port", "0", "--home", &home.to_string_lossy()].map(str::to_string).to_vec();
+        std::fs::write(home.join("waits.json"), "{}").unwrap();
+        let said = crate::sqlite::refuse_unconverted(&home).unwrap_err();
+        assert!(said.contains("waits.json") && said.contains("e267f21"), "{said}");
+        assert_eq!(main(&args, env.clone(), &dir), 1);
+        assert!(!home.join("state.sqlite").exists() && home.join("waits.json").exists());
+        // Converted, or never old: no objection. A database that is not one is refused too, and left alone.
+        std::fs::write(home.join("state.sqlite"), "not a database, and long enough to be read as one".repeat(20)).unwrap();
+        assert!(crate::sqlite::refuse_unconverted(&home).is_ok());
+        assert_eq!(main(&args, env, &dir), 1);
+        assert!(std::fs::read_to_string(home.join("state.sqlite")).unwrap().starts_with("not a database"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

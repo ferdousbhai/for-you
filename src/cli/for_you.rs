@@ -200,7 +200,7 @@ fn resolve_system_opener(env: &crate::env::Env, is_macos: bool) -> Result<(Strin
 }
 
 /// Wayland app class (`hyprctl clients -j` `.class`) to focus before invoking `<app> open <id>` on Hyprland.
-/// Messaging CLIs (`wacli`/`tgcli`/`sigcli`/`gmsgcli`/`imsgcli`) already focus `messages` themselves.
+/// Messaging CLIs (`wacli`/`tgcli`/`sigcli`/`smscli`/`gmsgcli`/`imsgcli`) already focus `messages` themselves.
 fn linux_focus_class(app: &str, open_id: &str) -> Option<String> {
     match app {
         "cloudmail" => Some("cloudmail".to_string()),

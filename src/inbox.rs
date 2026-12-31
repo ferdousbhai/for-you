@@ -94,19 +94,14 @@ impl Item {
     fn from_json(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(str::to_string);
         let at = value["at"].as_i64()?;
-        // What smscli brought, before it was called gmsgcli.
-        let (source, app) = match (text("source")?, text("app")) {
-            (source, Some(app)) if source == "sms" && app == "smscli" => ("google-messages".to_string(), Some("gmsgcli".to_string())),
-            told => told,
-        };
         Some(Self {
-            source,
+            source: text("source")?,
             id: text("id")?,
             at,
             received_at: value["receivedAt"].as_i64().unwrap_or(at),
             from: text("from")?,
             line: text("line")?,
-            app,
+            app: text("app"),
             open_id: text("openId"),
             url: text("url").filter(|u| crate::for_you::valid_open_url(u)),
             folder: text("folder"),
@@ -129,10 +124,12 @@ struct State {
 
 /// The inbox, kept in `state.sqlite` inside the `for-you` data dir.
 pub struct Inbox {
-    db: Option<crate::sqlite::SqliteDb>,
+    db: crate::sqlite::SqliteDb,
     state: Mutex<State>,
     /// A watcher runs: the config names one.
     watching: std::sync::atomic::AtomicBool,
+    /// Sources whose watcher ended and is waiting to be started again, each with why.
+    failing: Mutex<BTreeMap<String, String>>,
 }
 
 /// One outbound message or media attachment sent by the owner (`from_me: true`) observed by a
@@ -408,47 +405,40 @@ fn told(items: &[Item], more: usize) -> String {
 }
 
 impl Inbox {
-    /// The inbox kept in `state.sqlite` at `path`.
-    pub fn open(path: PathBuf) -> Self {
-        let db_path = crate::sqlite::db_path_for(&path);
-        let db = crate::sqlite::SqliteDb::open(db_path).ok();
+    /// The inbox kept in `state.sqlite` at `path`. One that cannot be read is an error, never an empty inbox.
+    pub fn open(path: PathBuf) -> std::io::Result<Self> {
+        use crate::sqlite::parse_row;
+        let db = crate::sqlite::SqliteDb::open(crate::sqlite::db_path_for(&path))?;
         let mut state = State::default();
 
-        if let Some(ref db) = db {
+        {
             let conn = db.lock();
-            if let Some(meta_raw) = conn.get_kv("inbox_meta").ok().flatten() {
-                if let Ok(stored) = serde_json::from_str::<Value>(&meta_raw) {
-                    state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
-                    state.since = stored["since"]
-                        .as_object()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|(source, at)| Some((if source == "sms" { "google-messages".into() } else { source.clone() }, at.as_i64()?)))
-                        .collect();
-                    for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                        if state.seen_set.insert(id.to_string()) {
-                            state.seen.push_back(id.to_string());
-                        }
-                    }
-                    while state.seen.len() > MAX_SEEN {
-                        if let Some(oldest) = state.seen.pop_front() {
-                            state.seen_set.remove(&oldest);
-                        }
+            if let Some(meta_raw) = conn.get_kv("inbox_meta")? {
+                let stored: Value = parse_row("inbox_meta", &meta_raw)?;
+                state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
+                state.since =
+                    stored["since"].as_object().into_iter().flatten().filter_map(|(source, at)| Some((source.clone(), at.as_i64()?))).collect();
+                for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if state.seen_set.insert(id.to_string()) {
+                        state.seen.push_back(id.to_string());
                     }
                 }
-                state.waiting = conn
-                    .query("SELECT json FROM inbox ORDER BY pos ASC;", &[], |r| r.text(0))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok().and_then(|v| Item::from_json(&v)))
-                    .collect();
+                while state.seen.len() > MAX_SEEN {
+                    if let Some(oldest) = state.seen.pop_front() {
+                        state.seen_set.remove(&oldest);
+                    }
+                }
+                for raw in conn.query("SELECT json FROM inbox ORDER BY pos ASC;", &[], |r| r.text(0))? {
+                    let item = Item::from_json(&parse_row("an inbox row", &raw)?);
+                    state.waiting.push(item.ok_or_else(|| std::io::Error::other("an inbox row in state.sqlite is not an item"))?);
+                }
             }
         }
         if state.waiting.len() > MAX_WAITING {
             let extra = state.waiting.len() - MAX_WAITING;
             state.waiting.drain(..extra);
         }
-        Self { db, state: Mutex::new(state), watching: Default::default() }
+        Ok(Self { db, state: Mutex::new(state), watching: Default::default(), failing: Default::default() })
     }
 
     /// Whether a watcher runs.
@@ -460,19 +450,21 @@ impl Inbox {
         self.watching.store(watching, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn save(&self, state: &State) -> bool {
+    pub fn failing(&self) -> BTreeMap<String, String> {
+        self.failing.lock().unwrap().clone()
+    }
+
+    /// Write the whole inbox. A failure is said, and the next save writes it all again.
+    fn save(&self, state: &State) {
         use crate::sqlite::Param;
-        let Some(ref db) = self.db else {
-            return false;
-        };
         let meta = json!({
             "dropped": state.dropped,
             "since": state.since,
             "seen": state.seen,
         })
         .to_string();
-        let conn = db.lock();
-        conn.with_tx(|tx| {
+        let conn = self.db.lock();
+        let saved = conn.with_tx(|tx| {
             tx.execute("DELETE FROM inbox;", &[])?;
             for (pos, item) in state.waiting.iter().enumerate() {
                 let raw = item.to_json().to_string();
@@ -490,8 +482,10 @@ impl Inbox {
                 )?;
             }
             tx.set_kv("inbox_meta", &meta)
-        })
-        .is_ok()
+        });
+        if let Err(error) = saved {
+            eprintln!("for-youd: failed to persist the inbox: {error}");
+        }
     }
 
     /// Take in one line a source's watcher printed; true when waiting items changed.
@@ -512,7 +506,7 @@ impl Inbox {
         outcome
     }
 
-    /// Take in a burst of complete lines from one watcher read chunk, saving `inbox.json` at most once.
+    /// Take in a burst of complete lines from one watcher read chunk, saving at most once.
     fn take_in_chunk(&self, source: &str, lines: &[&str], app: Option<&str>, subcommand: Option<&str>) -> Vec<TakeOutcome> {
         let mut dirty = false;
         let mut outcomes = Vec::new();
@@ -852,13 +846,19 @@ impl Inbox {
         changed
     }
 
-    /// Reconcile waiting chat items (`whatsapp`, `telegram`, `signal`, `google-messages`, `imessage`) against the live runtime state
+    /// Reconcile waiting chat items (`whatsapp`, `telegram`, `signal`, `sms`, `google-messages`, `imessage`) against the live runtime state
     /// files written by each tool's `sync` under `$XDG_RUNTIME_DIR/messages/*.json`.
     /// Clears chats that have been read, muted, archived, or held in Screener on any device, while
     /// failing open whenever a sync file is missing, stale (> 120 s), disconnected, or truncated (`unread > chats.len()`).
     pub fn reconcile_messages_dir(&self, runtime_dir: &Path) -> bool {
-        const MESSENGERS: [(&str, &str); 5] =
-            [("whatsapp", "wacli"), ("telegram", "tgcli"), ("signal", "sigcli"), ("google-messages", "gmsgcli"), ("imessage", "imsgcli")];
+        const MESSENGERS: [(&str, &str); 6] = [
+            ("whatsapp", "wacli"),
+            ("telegram", "tgcli"),
+            ("signal", "sigcli"),
+            ("sms", "smscli"),
+            ("google-messages", "gmsgcli"),
+            ("imessage", "imsgcli"),
+        ];
         const MAX_STATE_AGE_SECS: i64 = 120;
         const ARRIVAL_GRACE_MS: i64 = 2_000;
 
@@ -1025,12 +1025,12 @@ fn same_polled_origin(w: &Item, source: &str, app: Option<&str>, subcommand: Opt
     true
 }
 
-/// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`, `gmsgcli watch`, `imsgcli watch`) that require
+/// True for messaging CLI watchers (`wacli watch`, `tgcli watch`, `sigcli watch`, `smscli watch`, `gmsgcli watch`, `imsgcli watch`) that require
 /// `--include-mine` to emit outbound `from_me: true` replies from the owner's phone or another agent.
 fn is_chat_watcher(command: &[String]) -> bool {
     let Some(first) = command.first() else { return false };
     let bin = first.rsplit('/').next().unwrap_or(first);
-    matches!(bin, "wacli" | "tgcli" | "sigcli" | "gmsgcli" | "imsgcli") && command.get(1).map(String::as_str) == Some("watch")
+    matches!(bin, "wacli" | "tgcli" | "sigcli" | "smscli" | "gmsgcli" | "imsgcli") && command.get(1).map(String::as_str) == Some("watch")
 }
 
 /// A watcher's words for one run: `--since` and the newest time it has printed, in Unix milliseconds, once there
@@ -1119,7 +1119,7 @@ pub fn watch_with_store(watchers: Watchers, config: ConfigStore, stop: Abort) ->
 /// is one (`run_of`), read a line at a time into the inbox, and started again when it ends. `changed` is told each
 /// time an item was kept. The watcher is a process ghostd started, and ends with it.
 fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: Abort) {
-    let Watchers { inbox, env, home, on_event, .. } = watchers.clone();
+    let Watchers { inbox, env, home, on_event, logger } = watchers.clone();
     let (app, subcommand) = crate::for_you::command_app_parts(&command, None);
     std::thread::spawn(move || {
         let mut quick = 0;
@@ -1129,7 +1129,7 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
             let started = std::time::Instant::now();
             let mut partial = String::new();
             let mut skipping = false;
-            run_process(
+            let exit = run_process(
                 ProcessOptions { argv: &argv, cwd: &home, env: &env, abort: &stop, timeout: None, stdin: None, merge_stderr: false, tick: false },
                 |chunk| {
                     let mut rest = chunk;
@@ -1195,13 +1195,38 @@ fn run_watcher(watchers: &Watchers, source: String, command: Vec<String>, stop: 
                     }
                 },
             );
-            if started.elapsed() >= SETTLED {
+            if stop.is_aborted() {
+                return;
+            }
+            let settled = started.elapsed() >= SETTLED;
+            if settled {
                 quick = 0;
             }
+            if let Some(why) = why_ended(&exit, settled) {
+                logger.warn("watcher ended", json!({ "source": source, "command": command[0], "why": why, "retrySecs": RESTART[quick].as_secs() }));
+                inbox.failing.lock().unwrap().insert(source.clone(), format!("{}: {why}", command[0]));
+            }
             stop.wait(RESTART[quick]);
+            inbox.failing.lock().unwrap().remove(&source);
             quick = (quick + 1).min(RESTART.len() - 1);
         }
     });
+}
+
+/// Why a watcher ended, in a few words; `None` for one that had run well and ended cleanly.
+fn why_ended(exit: &crate::process::ProcessExit, settled: bool) -> Option<String> {
+    if let Some(error) = &exit.spawn_error {
+        return Some(format!("could not start: {error}"));
+    }
+    let how = match (exit.code, exit.signal) {
+        (Some(0), _) if settled => return None,
+        (Some(0), _) => "ended at once".to_string(),
+        (Some(code), _) => format!("exit code {code}"),
+        (None, Some(signal)) => format!("signal {signal}"),
+        (None, None) => "ended".to_string(),
+    };
+    let said = one_line(exit.stderr.lines().rfind(|line| !line.trim().is_empty()).unwrap_or_default(), MAX_LINE);
+    Some(if said.is_empty() { how } else { format!("{how}: {said}") })
 }
 
 /// Where the inbox is kept: `state.sqlite` in the `for-you` data dir.
@@ -1324,7 +1349,7 @@ mod tests {
     fn what_waits_is_handed_to_one_turn_as_data_and_kept_across_a_restart() {
         let scratch = Scratch::new();
         let file = path(&scratch.0);
-        let inbox = Inbox::open(file.clone());
+        let inbox = Inbox::open(file.clone()).unwrap();
         assert_eq!((inbox.hand_over(), inbox.count()), (None, 0));
         assert!(inbox.take_in("mail", MAIL));
         assert!(inbox.take_in("whatsapp", CHAT));
@@ -1335,7 +1360,7 @@ mod tests {
         // Private, and there after a restart, with where each watcher starts again.
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        let again = Inbox::open(file.clone());
+        let again = Inbox::open(file.clone()).unwrap();
         assert_eq!(again.waiting().0.len(), 2);
         assert_eq!(again.since("whatsapp"), Some(1_761_280_800_000));
 
@@ -1346,13 +1371,13 @@ mod tests {
         );
         // Handed once.
         assert_eq!((again.hand_over(), again.count()), (None, 0));
-        assert!(!Inbox::open(file).take_in("mail", MAIL));
+        assert!(!Inbox::open(file).unwrap().take_in("mail", MAIL));
     }
 
     #[test]
     fn a_turn_is_handed_a_bounded_number_and_told_how_many_more_wait() {
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
         for n in 0..(MAX_WAITING + 5) {
             inbox.take_in("chat", &json!({ "id": n, "from": "Sara", "text": format!("message {n}"), "at": n as i64 + 1 }).to_string());
         }
@@ -1376,9 +1401,44 @@ mod tests {
     }
 
     #[test]
+    fn a_watcher_that_cannot_run_is_said_until_it_is_no_longer_named() {
+        let scratch = Scratch::new();
+        let inbox = Arc::new(Inbox::open(path(&scratch.0)).unwrap());
+        let config = scratch.0.join("config.json");
+        let events =
+            json!({ "gone": ["no-such-watcher"], "sick": ["/bin/sh", "-c", "echo not signed in >&2; exit 3"], "well": ["/bin/sleep", "60"] });
+        std::fs::write(&config, json!({ "events": events }).to_string()).unwrap();
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let sink = logged.clone();
+        let logger = crate::log::Logger::new(crate::log::Level::Info, move |r| sink.lock().unwrap().push(format!("{} {:?}", r.message, r.fields)));
+        let stop = Abort::new();
+        watch(Watchers { logger, ..watchers(&scratch, &inbox, Arc::new(|_| {})) }, config.clone(), stop.clone());
+        assert!(until(|| inbox.failing().len() == 2), "{:?}", inbox.failing());
+        let failing = inbox.failing();
+        assert!(failing["gone"].starts_with("no-such-watcher: could not start: "), "{failing:?}");
+        assert_eq!(failing["sick"], "/bin/sh: exit code 3: not signed in");
+        assert!(logged.lock().unwrap().iter().any(|line| line.starts_with("watcher ended") && line.contains("no-such-watcher")));
+        std::fs::write(&config, json!({ "events": {} }).to_string()).unwrap();
+        assert!(until(|| inbox.failing().is_empty()));
+        stop.abort();
+    }
+
+    #[test]
+    fn an_inbox_that_does_not_read_is_an_error_and_stays_as_it_was() {
+        let scratch = Scratch::new();
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
+        assert!(inbox.take_in("mail", MAIL));
+        inbox.db.lock().exec_batch("INSERT INTO inbox VALUES (9, 'mail', 'x', 1, '', '', '{ cut');").unwrap();
+        drop(inbox);
+        assert!(Inbox::open(path(&scratch.0)).is_err());
+        let db = crate::sqlite::SqliteDb::open(path(&scratch.0)).unwrap();
+        assert_eq!(db.lock().query("SELECT COUNT(*) FROM inbox;", &[], |r| r.int(0)).unwrap(), [2]);
+    }
+
+    #[test]
     fn a_changed_config_starts_and_stops_only_the_watchers_that_changed() {
         let scratch = Scratch::new();
-        let inbox = Arc::new(Inbox::open(path(&scratch.0)));
+        let inbox = Arc::new(Inbox::open(path(&scratch.0)).unwrap());
         // A stand-in for an app's `watch` that runs until it is stopped, and says in a file of its source's name
         // that it started, and how often.
         let script = scratch.0.join("watch");
@@ -1442,7 +1502,7 @@ mod tests {
     #[test]
     fn a_watcher_is_run_from_where_it_left_off_and_started_again_when_it_ends() {
         let scratch = Scratch::new();
-        let inbox = Arc::new(Inbox::open(path(&scratch.0)));
+        let inbox = Arc::new(Inbox::open(path(&scratch.0)).unwrap());
         // A stand-in for an app's `watch`: it records how it was called, prints one item, and ends.
         let script = scratch.0.join("watch");
         std::fs::write(
@@ -1488,7 +1548,7 @@ mod tests {
     #[test]
     fn handles_edits_deletes_gone_chats_resyncs_and_seen_thread_replies() {
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
 
         // 1. Chat arrival -> edit updates in place -> delete removes it -> gone removes remaining chat items.
         assert_eq!(inbox.take_in_from("whatsapp", CHAT, Some("wacli"), Some("watch")), TakeOutcome::event(true, true));
@@ -1642,7 +1702,7 @@ mod tests {
 
         // `unread: false` from a watcher (`icloud mail watch`) clears waiting items instead of keeping them.
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
         let icloud_new = json!({
             "source": "mail", "id": "m10", "at": 1_761_280_900_000i64,
             "from": "Dana", "subject": "Flight time", "unread": true
@@ -1695,7 +1755,7 @@ mod tests {
     #[test]
     fn skips_system_chat_events_expires_ended_calendar_alerts_and_reconciles_polled_and_messages_state() {
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
         let now = crate::clock::now_ms();
 
         // 1. Incoming `kind: "system"` chat notices (joins/leaves/adds) are ignored instead of queued.
@@ -1853,7 +1913,7 @@ mod tests {
     #[test]
     fn outbound_media_resolves_local_chat_images_and_rejects_escapes_and_placeholders() {
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
         let chat_dir = scratch.0.join("WhatsApp/Personal/WhatsApp Chat - Martine");
         std::fs::create_dir_all(&chat_dir).unwrap();
         let ref_file = chat_dir.join("_chat.txt");
@@ -1891,7 +1951,7 @@ mod tests {
     #[test]
     fn icloud_messages_ingests_inbound_with_messages_url_and_clears_on_outbound_from_me() {
         let scratch = Scratch::new();
-        let inbox = Inbox::open(path(&scratch.0));
+        let inbox = Inbox::open(path(&scratch.0)).unwrap();
         let inbound = json!({
             "id": "901",
             "chat_id": "42",
@@ -1915,7 +1975,7 @@ mod tests {
         assert_eq!(waiting[0].open_id, None, "native messages:// deep link takes precedence over app open_id");
 
         // Reloading from disk preserves the native `messages://` deep link.
-        let reloaded = Inbox::open(path(&scratch.0));
+        let reloaded = Inbox::open(path(&scratch.0)).unwrap();
         assert_eq!(reloaded.waiting().0[0].url.as_deref(), Some("messages://open?chat=iMessage;-;%2B14155551212"));
 
         // An outbound reply from Mac/iPhone (`from_me: true`) clears the waiting inbound chat and surfaces outbound evidence.

@@ -110,6 +110,7 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 "forYou": host.for_you_store().count(),
                 "inbox": host.inbox().map_or(0, |i| i.count()),
                 "waits": host.active_wait_count(),
+                "failing": host.inbox().map(|i| i.failing()).unwrap_or_default(),
             }),
         )),
         ("GET", ["api", "config"]) => Ok((200, host.config_summary())),
@@ -132,9 +133,10 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                         "watching": inbox.watching(),
                         "items": items.iter().map(crate::inbox::Item::to_json).collect::<Vec<_>>(),
                         "dropped": dropped,
+                        "failing": inbox.failing(),
                     })
                 }
-                None => json!({ "watching": [], "items": [], "dropped": 0 }),
+                None => json!({ "watching": false, "items": [], "dropped": 0, "failing": {} }),
             };
             Ok((200, body))
         }

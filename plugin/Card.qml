@@ -290,6 +290,14 @@ Column {
     }
   }
 
+  Plain {
+    visible: card.widget.failing !== ""
+    width: parent.width
+    leftPadding: Style.space(4)
+    text: card.words.t("card.failing").arg(card.widget.failing)
+    font.pixelSize: Style.font.bodySmall
+  }
+
   // Settings hero (shown on right click or when for-youd is away).
   PanelHero {
     visible: card.settings || !card.widget.fresh

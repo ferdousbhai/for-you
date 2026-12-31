@@ -249,10 +249,15 @@ pub struct ForYouHostOptions {
 }
 
 impl ForYouHost {
+    #[cfg(test)]
     pub fn new(options: ForYouHostOptions) -> Self {
-        let _ = std::fs::create_dir_all(&options.home_dir);
-        let for_you = Arc::new(ForYou::open_with_logger(crate::for_you::path(&options.home_dir), Some(options.logger.clone())));
-        let waits = Arc::new(WaitStore::open(crate::wait::path(&options.home_dir), Some(options.logger.clone())));
+        Self::open(options).unwrap()
+    }
+
+    /// Load everything kept in `state.sqlite`; an error when it cannot be opened or read.
+    pub fn open(options: ForYouHostOptions) -> std::io::Result<Self> {
+        let for_you = Arc::new(ForYou::open_with_logger(crate::for_you::path(&options.home_dir), Some(options.logger.clone()))?);
+        let waits = Arc::new(WaitStore::open(crate::wait::path(&options.home_dir), Some(options.logger.clone()))?);
         let decision = DecisionClient::new(options.env.clone(), options.owner_home.clone(), options.decision_model.clone());
         let shutdown_abort = Abort::new();
         let config = ConfigStore::watch(options.config_path, shutdown_abort.clone());
@@ -294,7 +299,7 @@ impl ForYouHost {
         }));
         host.publish_state();
         host.spawn_heartbeat();
-        host
+        Ok(host)
     }
 
     pub fn config_store(&self) -> ConfigStore {
@@ -620,7 +625,7 @@ impl ForYouHost {
             self.inner.for_you.current_candidates(&docs, cfg.for_you.reminders, &inbox_items).into_iter().map(|c| c.fingerprint).collect()
         };
         let include_existing = req.include_existing;
-        let saved = self.inner.waits.add(req, &existing_fps).map_err(GhostError::invalid)?;
+        let saved = self.inner.waits.add(req, &existing_fps)?;
         self.publish_state();
         if include_existing {
             self.schedule_refresh();
@@ -629,7 +634,7 @@ impl ForYouHost {
     }
 
     pub fn set_wait_cancelled(&self, id: &str, undo: bool) -> Result<WaitRule> {
-        let updated = self.inner.waits.set_cancelled(id, undo).map_err(|msg| GhostError::new("not_found", msg, 404))?;
+        let updated = self.inner.waits.set_cancelled(id, undo)?;
         self.publish_state();
         if undo {
             self.schedule_refresh();
@@ -1284,6 +1289,7 @@ impl ForYouHost {
             "forYou": for_you_count,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "waits": waits_count,
+            "failing": self.inbox().map(|inbox| inbox.failing().into_keys().collect::<Vec<_>>()).unwrap_or_default(),
             "agentCommand": agent_command,
             "handleAllCommand": handle_all_command,
         });

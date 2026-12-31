@@ -167,6 +167,33 @@ pub fn db_path_for(path: &Path) -> PathBuf {
     if path.extension().and_then(|e| e.to_str()) == Some("sqlite") { path.to_path_buf() } else { path.join(STATE_DB_FILENAME) }
 }
 
+/// What for-youd 0.5.0 and older kept its state in, beside where `state.sqlite` is now.
+const OLD_STATE_FILES: [&str; 7] =
+    ["for-you.json", "scores.json", "dup_pairs.json", "decision_audit.jsonl", "outbound.jsonl", "inbox.json", "waits.json"];
+
+/// Refuse a data directory that still holds the old state files and no `state.sqlite`: starting there would
+/// look like every done, dismissed and snoozed item, wait and override had been lost.
+pub fn refuse_unconverted(dir: &Path) -> Result<(), String> {
+    if dir.join(STATE_DB_FILENAME).exists() {
+        return Ok(());
+    }
+    let old: Vec<&str> = OLD_STATE_FILES.into_iter().filter(|name| dir.join(name).exists()).collect();
+    if old.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} holds state of an older for-you ({}) and no {STATE_DB_FILENAME}. Convert it once with for-you's commit e267f21, or move those files away to start empty.",
+        dir.display(),
+        old.join(", ")
+    ))
+}
+
+/// Parse one stored JSON value. One that does not read is an error, so a later save never writes over it.
+pub fn parse_row<T: serde::de::DeserializeOwned>(what: &str, raw: &str) -> io::Result<T> {
+    serde_json::from_str(raw)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("{what} in {STATE_DB_FILENAME} does not read: {error}")))
+}
+
 #[derive(Clone, Copy)]
 pub enum Param<'a> {
     Null,

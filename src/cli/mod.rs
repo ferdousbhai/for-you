@@ -313,10 +313,11 @@ fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
     let mut body = ctx.request("GET", "/api/inbox", None)?;
     let all_items = body["items"].as_array().cloned().unwrap_or_default();
     let total = all_items.len();
-    let has_watchers = body["watching"].as_array().is_some_and(|w| !w.is_empty());
+    let has_watchers = body["watching"].as_bool().unwrap_or(false);
     let dropped = body["dropped"].as_u64().unwrap_or(0);
     let display_limit = explicit_limit.unwrap_or(for_you::DEFAULT_LIST_LIMIT);
     let shown = total.min(display_limit);
+    let failing = failing_watchers(&body);
     if let Some(lim) = explicit_limit
         && ctx.parsed.boolean("json")
         && let Some(obj) = body.as_object_mut()
@@ -332,7 +333,7 @@ fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
             } else {
                 "Nothing waiting in inbox (0).\n".to_string()
             };
-            return Rendered::Both { human, quiet: String::new() };
+            return Rendered::Both { human: human + &failing, quiet: String::new() };
         }
         let mut lines: Vec<String> = all_items
             .iter()
@@ -351,9 +352,15 @@ fn inbox_command(ctx: &mut Context) -> Result<i32, CliError> {
         if dropped > 0 {
             lines.push(format!("({dropped} older items dropped)"));
         }
-        Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet }
+        Rendered::Both { human: format!("{}\n{failing}", lines.join("\n")), quiet }
     });
     Ok(EXIT_SUCCESS)
+}
+
+/// One line for each source whose watcher is down, empty when all run.
+fn failing_watchers(body: &Value) -> String {
+    let failing = body["failing"].as_object().into_iter().flatten();
+    failing.map(|(source, why)| format!("{source} is not being watched: {}\n", why.as_str().unwrap_or("its watcher ended"))).collect()
 }
 
 fn context_command(ctx: &mut Context) -> Result<i32, CliError> {
@@ -459,7 +466,7 @@ fn status_command(ctx: &mut Context) -> Result<i32, CliError> {
         "none".to_string()
     };
     ctx.emit(&body, || Rendered::Both {
-        human: format!("for-youd {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox} · waits: {waits}\n"),
+        human: format!("for-youd {ver} · decision model: {dm_text} · For you: {fy} · inbox: {inbox} · waits: {waits}\n{}", failing_watchers(&body)),
         quiet: format!("{fy}\n"),
     });
     Ok(EXIT_SUCCESS)
@@ -1319,7 +1326,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
 
         let launch_log = dir.join("launched.log");
-        for app in ["cloudmail", "icloud", "wacli", "tgcli", "sigcli", "gmsgcli", "imsgcli", "lastbook", "open"] {
+        for app in ["cloudmail", "icloud", "wacli", "tgcli", "sigcli", "smscli", "gmsgcli", "imsgcli", "lastbook", "open"] {
             let stub = bin.join(app);
             std::fs::write(
                 &stub,

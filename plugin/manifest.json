@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "ferdousbhai.for-you",
   "name": "For you",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": "Ferdous Bhai",
   "license": "Apache-2.0",
   "description": "Curated cross-app attention feed in the bar with 1-click reversible actions, undo, and a decision-model switcher. Needs the for-you package.",

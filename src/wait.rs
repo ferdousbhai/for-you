@@ -1,6 +1,6 @@
 //! Generalizable "waiting for X, when X happens do Y" rules (`for-you wait`).
 //!
-//! Wait rules persist privately (`0600`) in `$XDG_DATA_HOME/for-you/waits.json`. On every
+//! Wait rules persist privately (`0600`) in `$XDG_DATA_HOME/for-you/state.sqlite`. On every
 //! refresh, `for-youd` runs a cheap deterministic prefilter (`sources` + `matchTerms`) over
 //! unseen candidates, evaluates matching candidates in one batch through the active decision
 //! model (`ghost-decision-0.8b` or configured cloud decision model) with fail-closed
@@ -11,7 +11,6 @@ use crate::clock;
 use crate::decision::{DecisionItem, DecisionRequest, DecisionResponse};
 use crate::for_you::{Candidate, DecisionAuditEntry, MAX_FROM, MAX_SNIPPET, MAX_SOURCE, MAX_TITLE, OpenTarget, clean_line, valid_id};
 use crate::log::Logger;
-use crate::private_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -385,18 +384,6 @@ pub fn parse_create_wait(body: &Map<String, Value>) -> Result<CreateWait, String
     Ok(CreateWait { id, when, do_prompt, agent, model, command, cwd, sources, match_terms, min_confidence, repeat, include_existing, expires_at })
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct WaitsDisk {
-    #[serde(default = "default_storage_version")]
-    version: u32,
-    #[serde(default)]
-    waits: Vec<WaitRule>,
-}
-
-fn default_storage_version() -> u32 {
-    1
-}
-
 /// One candidate match chosen to fire a wait rule.
 #[derive(Clone, Debug)]
 pub struct PendingFire {
@@ -438,11 +425,6 @@ pub struct WaitStore {
 impl WaitStore {
     pub fn open(file: PathBuf, logger: Option<Logger>) -> Self {
         let db_path = crate::sqlite::db_path_for(&file);
-        let legacy_json = if file.extension().and_then(|e| e.to_str()) == Some("json") {
-            file.clone()
-        } else {
-            db_path.parent().unwrap_or_else(|| Path::new(".")).join("waits.json")
-        };
         let db = match crate::sqlite::SqliteDb::open(db_path.clone()) {
             Ok(db) => Some(db),
             Err(err) => {
@@ -455,31 +437,13 @@ impl WaitStore {
                 None
             }
         };
-        let mut migrated_legacy = false;
         let mut loaded = if let Some(ref db) = db {
             let conn = db.lock();
-            if conn.get_kv("waits_v1").ok().flatten().is_some() {
-                conn.query("SELECT json FROM waits ORDER BY pos ASC;", &[], |r| r.text(0))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|raw| serde_json::from_str::<WaitRule>(&raw).ok())
-                    .collect()
-            } else {
-                migrated_legacy = true;
-                match private_file::read_typed_json::<WaitsDisk>(&legacy_json) {
-                    Ok(Some(disk)) => disk.waits,
-                    Ok(None) => Vec::new(),
-                    Err(err) => {
-                        if let Some(log) = &logger {
-                            log.warn(
-                                "failed to load legacy waits.json; starting empty",
-                                json!({ "path": legacy_json.display().to_string(), "error": err }),
-                            );
-                        }
-                        Vec::new()
-                    }
-                }
-            }
+            conn.query("SELECT json FROM waits ORDER BY pos ASC;", &[], |r| r.text(0))
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|raw| serde_json::from_str::<WaitRule>(&raw).ok())
+                .collect()
         } else {
             Vec::new()
         };
@@ -498,11 +462,9 @@ impl WaitStore {
             }
         }
         let store = Self { file: db_path, db, logger, rules: Mutex::new(loaded) };
-        if recovered || migrated_legacy {
+        if recovered {
             let guard = store.rules.lock().unwrap();
-            if store.save_locked(&guard) && migrated_legacy && legacy_json.is_file() {
-                let _ = std::fs::remove_file(&legacy_json);
-            }
+            store.save_locked(&guard);
         }
         store
     }

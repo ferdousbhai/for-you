@@ -13,15 +13,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
-fn format_context(tokens: Option<u64>) -> String {
-    match tokens {
-        Some(n) if n >= 1_000_000 => format!("{}M", n / 1_000_000),
-        Some(n) if n >= 1_000 => format!("{}k", n / 1_000),
-        Some(n) => n.to_string(),
-        None => "—".to_string(),
-    }
-}
-
 fn line_and_version(name: &str) -> (String, Vec<u64>) {
     let mut words: Vec<&str> = name.split('-').collect();
     let digits = |word: &str, count: usize| word.len() == count && word.bytes().all(|b| b.is_ascii_digit());
@@ -117,45 +108,6 @@ pub(crate) fn decision_summary(model: &Value, machine: Option<&str>) -> String {
     }
 }
 
-fn list_decision_models(ctx: &mut Context, search: &[String]) -> Result<i32, CliError> {
-    if let Some(machine) = ctx.client()?.machine() {
-        return Err(CliError::usage(format!("The decision models are on {machine}: run this there.")));
-    }
-    let listed = crate::decision_client::list_decision_models(ctx.runtime.env, ctx.runtime.home, search);
-    let pairs: Vec<(String, String)> = listed.iter().map(|entry| (entry.provider.clone(), entry.model.clone())).collect();
-    let models: Vec<Value> = listed
-        .iter()
-        .map(|entry| {
-            json!({
-                "provider": entry.provider,
-                "model": entry.model,
-                "local": entry.local,
-                "api": entry.api,
-                "context": entry.context,
-            })
-        })
-        .collect();
-    let latest: Vec<Value> = latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
-    ctx.emit(&json!({ "models": models, "latest": latest }), || {
-        if listed.is_empty() {
-            return Rendered::Both {
-                human: "No decision models found. Run `omarchy models use ghost-decision-0.8b` (`for-you setup --decision local`), set `LLAMA_DECISION_BASE_URL`, or configure `GEMINI_API_KEY` / `~/.config/for-you/gemini-api-key` for cloud `google/gemini-decision-2`.\n".to_string(),
-                quiet: String::new(),
-            };
-        }
-        let rows: Vec<Vec<String>> = listed
-            .iter()
-            .map(|entry| {
-                let kind = if entry.local { "local" } else { "cloud" };
-                vec![entry.provider.clone(), entry.model.clone(), kind.to_string(), format_context(entry.context)]
-            })
-            .collect();
-        let quiet: String = listed.iter().map(|entry| format!("{}/{}\n", entry.provider, entry.model)).collect();
-        Rendered::Both { human: format!("{}\n", table(&rows, Some(&["PROVIDER", "MODEL", "WHERE", "CONTEXT"]))), quiet }
-    });
-    Ok(EXIT_SUCCESS)
-}
-
 fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     for flag in [
         "batch",
@@ -180,16 +132,35 @@ fn decision_model_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
         }
     }
     let rest = &ctx.parsed.positionals[1..];
-    if rest.first().map(String::as_str) == Some("list") {
-        let search = rest[1..].to_vec();
-        return list_decision_models(ctx, &search);
-    }
     if rest.len() > 1 {
         return Err(CliError::usage("for-you decide model takes at most one model argument (`local` or `google/gemini-decision-2`)."));
     }
     let chosen = rest.first().cloned();
     let body = match chosen.as_deref() {
-        None => json!({ "decisionModel": ctx.request("GET", "/api/config", None)?.get("decisionModel").cloned().unwrap_or(Value::Bool(false)) }),
+        None => {
+            let current = ctx.request("GET", "/api/config", None)?.get("decisionModel").cloned().unwrap_or(Value::Bool(false));
+            let listed = if ctx.client()?.machine().is_none() {
+                crate::decision_client::list_decision_models(ctx.runtime.env, ctx.runtime.home, &[])
+            } else {
+                Vec::new()
+            };
+            let pairs: Vec<(String, String)> = listed.iter().map(|entry| (entry.provider.clone(), entry.model.clone())).collect();
+            let models: Vec<Value> = listed
+                .iter()
+                .map(|entry| {
+                    json!({
+                        "provider": entry.provider,
+                        "model": entry.model,
+                        "local": entry.local,
+                        "api": entry.api,
+                        "context": entry.context,
+                    })
+                })
+                .collect();
+            let latest: Vec<Value> =
+                latest_versions(&pairs).into_iter().map(|(provider, model)| json!({ "provider": provider, "model": model })).collect();
+            json!({ "decisionModel": current, "models": models, "latest": latest })
+        }
         Some("local") => ctx.request("PUT", "/api/decision-model", Some(&json!({ "model": "local" })))?,
         Some(said) if crate::config::decision_model_choice(said).is_some_and(|named| named.is_some()) => {
             ctx.request("PUT", "/api/decision-model", Some(&json!({ "model": said })))?

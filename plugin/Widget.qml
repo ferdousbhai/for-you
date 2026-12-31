@@ -261,7 +261,7 @@ BarWidget {
   }
   Process {
     id: listingDecisions
-    command: ["for-you", "decide", "model", "list", "--json"]
+    command: ["for-you", "decide", "model", "--json"]
     stdout: StdioCollector {
       onStreamFinished: {
         var kept = []

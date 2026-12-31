@@ -162,13 +162,9 @@ CREATE TABLE IF NOT EXISTS waits (
 );
 ";
 
-/// Resolve the shared `state.sqlite` path for either a directory, a `.sqlite` path, or a legacy `.json` path.
+/// Resolve the `state.sqlite` file path for either a `.sqlite` file or a data directory.
 pub fn db_path_for(path: &Path) -> PathBuf {
-    if path.extension().and_then(|e| e.to_str()) == Some("sqlite") {
-        return path.to_path_buf();
-    }
-    let dir = if path.extension().is_some() { path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")) } else { path };
-    dir.join(STATE_DB_FILENAME)
+    if path.extension().and_then(|e| e.to_str()) == Some("sqlite") { path.to_path_buf() } else { path.join(STATE_DB_FILENAME) }
 }
 
 #[derive(Clone, Copy)]

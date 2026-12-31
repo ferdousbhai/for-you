@@ -408,43 +408,33 @@ fn told(items: &[Item], more: usize) -> String {
 }
 
 impl Inbox {
-    /// The inbox kept at `path` (`state.sqlite`, transparently importing any legacy `inbox.json`).
+    /// The inbox kept in `state.sqlite` at `path`.
     pub fn open(path: PathBuf) -> Self {
         let db_path = crate::sqlite::db_path_for(&path);
-        let legacy_json = if path.extension().and_then(|e| e.to_str()) == Some("json") {
-            path
-        } else {
-            db_path.parent().unwrap_or_else(|| Path::new(".")).join("inbox.json")
-        };
         let db = crate::sqlite::SqliteDb::open(db_path).ok();
         let mut state = State::default();
-        let mut migrated = false;
-
-        let load_meta_into = |stored: &Value, st: &mut State| {
-            st.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
-            st.since = stored["since"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter_map(|(source, at)| Some((if source == "sms" { "google-messages".into() } else { source.clone() }, at.as_i64()?)))
-                .collect();
-            for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                if st.seen_set.insert(id.to_string()) {
-                    st.seen.push_back(id.to_string());
-                }
-            }
-            while st.seen.len() > MAX_SEEN {
-                if let Some(oldest) = st.seen.pop_front() {
-                    st.seen_set.remove(&oldest);
-                }
-            }
-        };
 
         if let Some(ref db) = db {
             let conn = db.lock();
             if let Some(meta_raw) = conn.get_kv("inbox_meta").ok().flatten() {
-                if let Ok(meta) = serde_json::from_str::<Value>(&meta_raw) {
-                    load_meta_into(&meta, &mut state);
+                if let Ok(stored) = serde_json::from_str::<Value>(&meta_raw) {
+                    state.dropped = stored["dropped"].as_u64().unwrap_or(0) as usize;
+                    state.since = stored["since"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(source, at)| Some((if source == "sms" { "google-messages".into() } else { source.clone() }, at.as_i64()?)))
+                        .collect();
+                    for id in stored["seen"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                        if state.seen_set.insert(id.to_string()) {
+                            state.seen.push_back(id.to_string());
+                        }
+                    }
+                    while state.seen.len() > MAX_SEEN {
+                        if let Some(oldest) = state.seen.pop_front() {
+                            state.seen_set.remove(&oldest);
+                        }
+                    }
                 }
                 state.waiting = conn
                     .query("SELECT json FROM inbox ORDER BY pos ASC;", &[], |r| r.text(0))
@@ -452,26 +442,13 @@ impl Inbox {
                     .into_iter()
                     .filter_map(|raw| serde_json::from_str::<Value>(&raw).ok().and_then(|v| Item::from_json(&v)))
                     .collect();
-            } else if let Some(stored) =
-                crate::private_file::read_state_text(&legacy_json).ok().flatten().and_then(|text| serde_json::from_str::<Value>(&text).ok())
-            {
-                state.waiting = stored["waiting"].as_array().into_iter().flatten().filter_map(Item::from_json).collect();
-                load_meta_into(&stored, &mut state);
-                migrated = true;
             }
         }
         if state.waiting.len() > MAX_WAITING {
             let extra = state.waiting.len() - MAX_WAITING;
             state.waiting.drain(..extra);
         }
-        let inbox = Self { db, state: Mutex::new(state), watching: Default::default() };
-        if migrated {
-            let guard = inbox.state.lock().unwrap();
-            if inbox.save(&guard) && legacy_json.is_file() {
-                let _ = std::fs::remove_file(&legacy_json);
-            }
-        }
-        inbox
+        Self { db, state: Mutex::new(state), watching: Default::default() }
     }
 
     /// Whether a watcher runs.

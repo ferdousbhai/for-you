@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Build this machine's architecture's package from the committed source, in a throwaway Arch container:
+#   docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" <arch-image> bash /source/packaging/build-package
+set -euo pipefail
+[[ -e /.dockerenv || -e /run/.containerenv ]] || { echo 'Only run this in a throwaway container.' >&2; exit 1; }
+source /source/packaging/prepare-container
+source /source/packaging/PKGBUILD
+pacman -S --needed --noconfirm "${depends[@]}" "${makedepends[@]}"
+useradd -m builder
+runuser -u builder -- bash -euo pipefail -c '
+  cd
+  git config --global --add safe.directory "*"
+  git clone -q --no-hardlinks /source source
+  cd source/packaging
+  PKGDEST=$HOME PKGEXT=.pkg.tar.zst makepkg --nodeps --noconfirm
+'
+cp /home/builder/*.pkg.tar.zst /output/

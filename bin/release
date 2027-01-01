@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Release one version: bump, check, tag; CI builds, tests and drafts it (.github/workflows/release.yml); sign the
+# packages with the local key and publish. Run it again with the same version to finish a release that stopped.
+# Usage: bin/release <major.minor.patch>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+version=${1:?usage: bin/release <major.minor.patch>}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid version.' >&2; exit 1; }
+tag=v$version
+repo=ferdousbhai/for-you
+fingerprint=$(sed -n 's/^SIGNING_KEY_FINGERPRINT=//p' install.sh)
+gpg --batch --list-secret-keys "$fingerprint" >/dev/null
+
+git fetch -q origin main --tags
+if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+  [[ $(git branch --show-current) == main ]] || { echo 'Release from main.' >&2; exit 1; }
+  [[ -z $(git status --porcelain) ]] || { echo 'Commit your changes first.' >&2; exit 1; }
+  git merge-base --is-ancestor origin/main HEAD || { echo 'Pull origin/main first.' >&2; exit 1; }
+  old=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+  sed -i "s/${old//./\\.}/$version/g" README.md plugin/manifest.json contrib/homebrew/for-you.rb
+  sed -i "0,/^version = .*/s//version = \"$version\"/" Cargo.toml
+  cargo update --workspace --offline
+  bin/check-install-command --release "$version"
+  bin/check || { git checkout -q -- .; echo 'The checks failed; nothing was released.' >&2; exit 1; }
+  git commit -qam "Release $tag"
+  git tag -a "$tag" -m "For you $version"
+fi
+git push -q origin "$tag"
+commit=$(git rev-parse "$tag^{commit}")
+git merge-base --is-ancestor "$commit" origin/main || git push -q origin "$commit:refs/heads/main"
+
+run=''
+for _ in {1..30}; do
+  run=$(gh run list --repo "$repo" --workflow release.yml --commit "$commit" --branch "$tag" --event push --json databaseId --jq '.[0].databaseId // empty')
+  [[ -z $run ]] || break
+  sleep 5
+done
+[[ -n $run ]] || { echo "No Release run for $tag started." >&2; exit 1; }
+gh run watch "$run" --repo "$repo" --exit-status
+# Only a draft is filled, so nobody ever downloads half a repository.
+[[ $(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft) == true ]] || { echo "$tag is already published." >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+gh release download "$tag" --repo "$repo" --pattern '*.pkg.tar.zst' --dir "$work/packages"
+for arch in x86_64 aarch64; do
+  package=$work/packages/for-you-$version-1-$arch.pkg.tar.zst
+  gh attestation verify "$package" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+    --source-ref "refs/tags/$tag" --source-digest "$commit" --deny-self-hosted-runners >/dev/null
+done
+packaging/build-repo "$work/packages" "$work/repo" "$fingerprint"
+
+gh release upload "$tag" --repo "$repo" --clobber "$work/repo"/*
+digests=$(gh release view "$tag" --repo "$repo" --json assets --jq '.assets[] | "\(.digest)  \(.name)"')
+for f in "$work/repo"/*; do
+  grep -qxF "sha256:$(sha256sum "$f" | cut -d' ' -f1)  $(basename "$f")" <<< "$digests" || { echo "$(basename "$f") did not upload intact; not publishing." >&2; exit 1; }
+done
+gh release edit "$tag" --repo "$repo" --draft=false --latest
+echo "Published https://github.com/$repo/releases/tag/$tag; installation is verified in CI (verify-release.yml)."

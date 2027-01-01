@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Every check a change must pass.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+for script in install.sh bin/* packaging/{PKGBUILD,for-you.install,build-package,build-repo,prepare-container,test-install}; do bash -n "$script"; done
+bin/check-install-command
+bin/check-deps
+if command -v ruby >/dev/null; then ruby -c contrib/homebrew/for-you.rb; fi
+if command -v omarchy >/dev/null; then omarchy plugin validate plugin; fi
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
+echo 'All checks passed.'

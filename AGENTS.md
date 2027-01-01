@@ -11,8 +11,9 @@ Standalone local-first attention and decision daemon (`for-youd`), CLI (`for-you
 | `src/for_you.rs`, `src/sources_poll.rs`, `src/inbox.rs` | Cross-app snapshot pollers, event watchers, `Reminders/` inotify, decision triage, reversible action & Undo ledger |
 | `src/decision.rs`, `src/decision_client.rs`, `src/setup.rs` | Decision API (`omarchy-local-ai` / `llama-server` `/v1/systemone` + Google `/v1beta/decisions`), guided setup & `omarchy-local-ai` delegation |
 | `src/cli/` | `for-you` CLI (`list`, `add`, `open`, `done`, `snooze`, `dismiss`, `act`, `undo`, `log`, `inbox`, `context`, `wake`, `decide`, `setup`, `skill`, `status`) |
-| `install.sh` | Cross-platform installer (Linux systemd + macOS LaunchAgent) for humans (guided `for-you setup`) and AI agents (`--non-interactive --status --json`) |
+| `install.sh` | Cross-platform installer (signed package on Arch/Omarchy, source build elsewhere, macOS LaunchAgent) for humans (guided `for-you setup`) and AI agents (`--non-interactive --status --json`) |
 | `contrib/launchd/`, `contrib/homebrew/` | macOS LaunchAgent (`com.ferdousbhai.for-youd.plist`) and Homebrew formula template (`for-you.rb`, rendered with `SHA256SUMS` by `.github/workflows/release.yml`) |
+| `packaging/` | Arch `PKGBUILD`, its container build (`build-package`), signed repositories (`build-repo`), installer test (`test-install`) |
 | `plugin/` | Omarchy bar widget `ferdousbhai.for-you` (reads `$XDG_RUNTIME_DIR/for-you/state.json` + calls `for-you` CLI) |
 | `skills/for-you/SKILL.md` | Agent skill installed by `for-you skill install` |
 
@@ -27,13 +28,8 @@ Standalone local-first attention and decision daemon (`for-youd`), CLI (`for-you
 
 ## Verification
 
-```sh
-bin/check-deps
-cargo fmt --all --check
-cargo clippy --all-targets --locked -- -D warnings
-cargo test --locked
-cargo build --release --locked
-bash -n install.sh bin/check-deps
-ruby -c contrib/homebrew/for-you.rb
-omarchy plugin validate plugin
-```
+`bin/check` runs everything: script syntax, the README's install command, dependency budget, format, clippy, tests, release build and the plugin's manifest.
+
+## Releasing
+
+`bin/release X.Y.Z` does all of it: bumps the versions and the README's install command, runs `bin/check`, tags, waits for `release.yml` to build, test and draft the packages and archives, signs the packages with the maintainer's key and publishes. `omarchy update` then brings it, and `verify-release.yml` installs it on both architectures. If it stops, run the same command again.

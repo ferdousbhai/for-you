@@ -1,24 +1,18 @@
 name: Release
 
+# Builds, tests and drafts the release. bin/release, run on the maintainer's machine, signs the
+# packages and publishes it; the signing key never leaves there.
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to build and attach to (e.g. v0.3.2)"
-        required: true
+  workflow_dispatch: # builds and tests the packages without drafting a release
 
 permissions:
   contents: read
 
-concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
-  cancel-in-progress: false
-
 env:
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ github.ref_name }}
 
 jobs:
   build:
@@ -34,8 +28,6 @@ jobs:
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -48,6 +40,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libcurl4-openssl-dev libsqlite3-dev
 
       - name: Verify tag matches package version and deps budget
+        if: github.ref_type == 'tag'
         shell: bash
         run: |
           set -euo pipefail
@@ -55,7 +48,7 @@ jobs:
             echo "Release tag must start with 'v' (got: $TAG)" >&2
             exit 1
           fi
-          ver="${TAG#v}"
+          ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           pkg_ver="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
           if [[ "$ver" != "$pkg_ver" ]]; then
             echo "Tag version ($ver) does not match Cargo.toml ($pkg_ver)" >&2
@@ -70,7 +63,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ver="${TAG#v}"
+          ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           bin_dir="target/${{ matrix.target }}/release"
           for bin in for-you for-youd; do
             got="$("$bin_dir/$bin" --version)"
@@ -97,7 +90,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ver="${TAG#v}"
+          ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           name="for-you-${ver}-${{ matrix.target }}"
           stage="dist/$name"
           mkdir -p "$stage"
@@ -137,16 +130,59 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
-  publish:
-    needs: build
+  package:
+    name: Package (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    # To attest where the packages were built, which bin/release checks before it signs.
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make the Arch image
+        run: |
+          if [[ ${{ matrix.arch }} == aarch64 ]]; then bin/arch-arm-image arch:ci
+          else docker pull archlinux:base-devel && docker tag archlinux:base-devel arch:ci; fi
+
+      - name: Build and test the package
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/source:ro" -v "$PWD/dist:/output" arch:ci bash /source/packaging/build-package
+
+      - name: Install, take over and update in a clean system
+        run: docker run --rm -v "$PWD:/source:ro" arch:ci bash /source/packaging/test-install /source/dist
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: dist/*.pkg.tar.zst
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: for-you-${{ matrix.arch }}
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  draft:
+    name: Draft GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [build, package]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ env.TAG }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -157,7 +193,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ver="${TAG#v}"
+          ver="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
           cp install.sh dist/install.sh
           chmod 0755 dist/install.sh
 
@@ -191,26 +227,9 @@ jobs:
             sha256sum -c SHA256SUMS
           )
 
-      - name: Attach assets to GitHub Release
+      - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              dist/*.tar.gz \
-              dist/for-you.rb \
-              dist/install.sh \
-              dist/SHA256SUMS \
-              --clobber \
-              --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" \
-              dist/*.tar.gz \
-              dist/for-you.rb \
-              dist/install.sh \
-              dist/SHA256SUMS \
-              --title "For you $TAG" \
-              --generate-notes \
-              --repo "$GITHUB_REPOSITORY"
-          fi
+          gh release create "$TAG" dist/* --draft --verify-tag \
+            --title "For you $TAG" --generate-notes

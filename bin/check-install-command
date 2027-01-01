@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# The README's install commands check install.sh by its SHA-256 before running it: that of the release they name.
+# bin/release moves both on (--release <version>).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+download='releases/download/v\([0-9.]*\)/install\.sh'
+if [[ ${1:-} == --release ]]; then
+  sum=$(sha256sum install.sh | cut -d' ' -f1)
+  sed -i -e "s|$download|releases/download/v$2/install.sh|" -e "s|echo \"[0-9a-f]\{64\}  \\\$f\"|echo \"$sum  \$f\"|" README.md
+fi
+! grep -nE '\|[[:space:]]*(sudo )?bash' README.md || { echo 'README.md pipes a download into a shell.' >&2; exit 1; }
+mapfile -t named < <(sed -n "s|.*$download.*|\1|p" README.md)
+(( ${#named[@]} )) && [[ $(printf '%s\n' "${named[@]}" | sort -u | wc -l) == 1 ]] || { echo 'README.md must install from one release.' >&2; exit 1; }
+# A version without a tag is the one being released: this tree's file.
+if git rev-parse -q --verify "refs/tags/v${named[0]}" >/dev/null; then
+  sum=$(git show "v${named[0]}:install.sh" | sha256sum | cut -d' ' -f1)
+else
+  sum=$(sha256sum install.sh | cut -d' ' -f1)
+fi
+[[ $(grep -cF "echo \"$sum  \$f\"" README.md) == "${#named[@]}" ]] || { echo "README.md does not check v${named[0]}'s install.sh against $sum." >&2; exit 1; }

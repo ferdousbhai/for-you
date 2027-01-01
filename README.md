@@ -33,6 +33,8 @@ One unified inbox and AI inbox triage daemon (`for-youd`) with an Omarchy bar no
 )
 ```
 
+On Omarchy and Arch Linux this adds a signed package repository (`sudo` asks for your password), so `omarchy update` brings later versions. Other Linux systems build from source.
+
 **macOS (Apple Silicon / `aarch64-apple-darwin`):**
 
 Download the prebuilt archive + `SHA256SUMS`, verify, install `for-you` / `for-youd` and the LaunchAgent, and run setup:
@@ -44,7 +46,7 @@ Download the prebuilt archive + `SHA256SUMS`, verify, install `for-you` / `for-y
   trap 'rm -rf "$d"' EXIT
   curl -fsSLo "$d/for-you-0.6.0-aarch64-apple-darwin.tar.gz" https://github.com/ferdousbhai/for-you/releases/download/v0.6.0/for-you-0.6.0-aarch64-apple-darwin.tar.gz
   curl -fsSLo "$d/SHA256SUMS" https://github.com/ferdousbhai/for-you/releases/download/v0.6.0/SHA256SUMS
-  (cd "$d" && grep '  for-you-0\.5\.0-aarch64-apple-darwin\.tar\.gz$' SHA256SUMS | shasum -a 256 -c)
+  (cd "$d" && grep -F '  for-you-0.6.0-aarch64-apple-darwin.tar.gz' SHA256SUMS | shasum -a 256 -c)
   tar -C "$d" -xzf "$d/for-you-0.6.0-aarch64-apple-darwin.tar.gz"
   mkdir -p /opt/homebrew/bin ~/Library/LaunchAgents
   install -m755 "$d/for-you-0.6.0-aarch64-apple-darwin/for-you" /opt/homebrew/bin/for-you
@@ -67,7 +69,7 @@ Or build from a local clone (Linux and macOS):
 bash install.sh
 ```
 
-`install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service` (Linux systemd user unit) or `com.ferdousbhai.for-youd.plist` (macOS LaunchAgent), installs the Omarchy bar plugin (`ferdousbhai.for-you`, Linux/Omarchy only) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup` to pick your decision model and optional apps.
+From a clone, `install.sh` builds and installs `for-you` and `for-youd`, enables `for-youd.service` (Linux systemd user unit) or `com.ferdousbhai.for-youd.plist` (macOS LaunchAgent), installs the Omarchy bar plugin (`ferdousbhai.for-you`, Linux/Omarchy only) and agent skill (`~/.agents/skills/for-you/SKILL.md`, symlinked into `~/.claude/skills/for-you` and `~/.codex/skills/for-you` when present), and launches `for-you setup` to pick your decision model and optional apps.
 
 Migrating from an older Ghost install? `for-you setup` detects `~/.config/ghost/config.json` automatically, or run `for-you setup --import-ghost`.
 

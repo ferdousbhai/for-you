@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Run install.sh against the real pacman, in a throwaway Arch container:
+#   docker run --rm -v "$PWD:/source:ro" <arch-image> bash /source/packaging/test-install [<package-dir>]
+# With a package directory (under /source), installs those packages signed with a key made here; without one,
+# the published release.
+set -euo pipefail
+[[ -e /.dockerenv || -e /run/.containerenv ]] || { echo 'Only run this in a throwaway container.' >&2; exit 1; }
+step() { printf '\n==> %s\n' "$*"; }
+# `! command` never stops a `set -e` script, so a command that must fail goes through this.
+refute() { if "$@"; then echo "Should have failed: $*" >&2; exit 1; fi; }
+source /source/packaging/prepare-container
+source /source/packaging/PKGBUILD
+pacman -S --needed --noconfirm sudo
+useradd -m owner
+echo 'owner ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/owner
+as_owner() { runuser -u owner -- env HOME=/home/owner USER=owner ${FOR_YOU_RELEASES:+"FOR_YOU_RELEASES=$FOR_YOU_RELEASES"} "$@"; }
+cp /source/install.sh /tmp/
+cd /tmp
+
+shared="$(sed -n '/^# --- add_signed_repo (shared) ---$/,/^# --- end add_signed_repo ---$/p' install.sh | sed '1d;$d' | sha256sum | cut -d' ' -f1)"
+[[ $shared == "$(cat /source/packaging/add_signed_repo.sha256)" ]] || { echo 'add_signed_repo differs from the shared copy.' >&2; exit 1; }
+
+if [[ -n ${1:-} ]]; then
+  as_owner gpg --batch --passphrase '' --quick-generate-key 'For you test' ed25519 sign never
+  fingerprint="$(as_owner gpg --with-colons --list-keys 'For you test' | awk -F: '$1 == "fpr" { print $10; exit }')"
+  install -d -o owner /srv/for-you
+  as_owner bash /source/packaging/build-repo "$1" /srv/for-you "$fingerprint"
+  sed -i "s/^SIGNING_KEY_FINGERPRINT=.*/SIGNING_KEY_FINGERPRINT=$fingerprint/" install.sh
+  export FOR_YOU_RELEASES=file:///srv/for-you
+fi
+
+step 'A wrong key is refused and changes nothing'
+sed "s/^SIGNING_KEY_FINGERPRINT=.*/SIGNING_KEY_FINGERPRINT=$(printf '0%.0s' {1..40})/" install.sh > wrong-key.sh
+before="$(sha256sum /etc/pacman.conf)"
+as_owner install -Dm755 /dev/null /home/owner/.local/bin/for-you
+refute as_owner bash wrong-key.sh --no-setup
+[[ $(sha256sum /etc/pacman.conf) == "$before" && -e /home/owner/.local/bin/for-you ]]
+
+step 'Installing over what the 0.6.0 installer built, on Omarchy'
+install -m755 /dev/null /usr/local/bin/omarchy-pkg-add
+as_owner install -Dm755 /dev/null /home/owner/.local/bin/for-youd
+as_owner install -Dm644 /dev/null /home/owner/.config/systemd/user/for-youd.service
+as_owner mkdir -p /home/owner/.config/systemd/user/graphical-session.target.wants
+as_owner ln -s ../for-youd.service /home/owner/.config/systemd/user/graphical-session.target.wants/for-youd.service
+plugin=/home/owner/.config/omarchy/plugins/ferdousbhai.for-you
+as_owner install -Dm644 /dev/null "$plugin/manifest.json"
+as_owner bash -s -- --no-setup < install.sh
+
+installed() {
+  [[ $(pacman -Q for-you) == "for-you $pkgver-$pkgrel" ]]
+  pacman -Qkk for-you
+  [[ $(as_owner for-you --version) == "$pkgver" && $(for-youd --version) == "$pkgver" ]]
+  [[ ! -e /home/owner/.local/bin/for-you && ! -e /home/owner/.local/bin/for-youd && ! -e /home/owner/.config/systemd/user/for-youd.service ]]
+  [[ $(readlink -f /home/owner/.config/systemd/user/graphical-session.target.wants/for-youd.service) == /usr/lib/systemd/user/for-youd.service ]]
+  cmp "$plugin/manifest.json" /source/plugin/manifest.json
+  cmp /home/owner/.agents/skills/for-you/SKILL.md /source/skills/for-you/SKILL.md
+}
+installed
+
+step 'Running it again'
+as_owner bash -s -- --no-setup < install.sh
+# `omarchy refresh pacman` rewrites pacman.conf and then runs this hook.
+sed -i '/pacman.d\/for-you/d' /etc/pacman.conf
+as_owner bash -c 'bash ~/.config/omarchy/hooks/pre-refresh-pacman.d/for-you*'
+[[ $(grep -c 'pacman.d/for-you' /etc/pacman.conf) == 1 ]]
+pacman -Syu --noconfirm
+installed
+
+step 'All passed'

@@ -391,6 +391,17 @@ fn wake_command(ctx: &mut Context) -> Result<i32, CliError> {
     Ok(EXIT_SUCCESS)
 }
 
+/// Bring an installed skill up to this version. One that is not installed stays so.
+pub fn refresh_installed_skill(home: &Path) -> std::io::Result<()> {
+    let path = home.join(".agents/skills/for-you/SKILL.md");
+    match std::fs::read_to_string(&path) {
+        Ok(current) if current != EMBEDDED_SKILL => crate::private_file::write_text_atomic(&path, EMBEDDED_SKILL),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn skill_command(ctx: &mut Context) -> Result<i32, CliError> {
     let args: Vec<&str> = ctx.parsed.positionals.iter().map(String::as_str).collect();
     match args.as_slice() {
@@ -623,6 +634,12 @@ mod tests {
         assert!(body.contains("for-you decide"));
         assert!(dir.join(".claude/skills/for-you/SKILL.md").is_file(), "Claude Code symlink should resolve SKILL.md");
         assert!(dir.join(".codex/skills/for-you/SKILL.md").is_file(), "Codex symlink should resolve SKILL.md");
+        std::fs::write(&skill_file, "an older version").unwrap();
+        refresh_installed_skill(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&skill_file).unwrap(), EMBEDDED_SKILL);
+        std::fs::remove_file(&skill_file).unwrap();
+        refresh_installed_skill(&dir).unwrap();
+        assert!(!skill_file.exists(), "a skill that is not installed stays so");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

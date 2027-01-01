@@ -1,0 +1,9 @@
+# Sourced in a throwaway Arch container: a full, current system with base-devel.
+sed -i -e '/^\[options\]$/a DisableSandbox' -e 's/^#ParallelDownloads.*/ParallelDownloads = 10/' /etc/pacman.conf
+pacman-key --init
+if [[ $(uname -m) == aarch64 ]]; then pacman-key --populate archlinuxarm; else pacman-key --populate archlinux; fi
+# Never booted, so no kernel: its upgrade would only rebuild an initramfs.
+kernel="$(pacman -Qq | grep -E '^(linux-(aarch64|firmware)|mkinitcpio)' || true)"
+# shellcheck disable=SC2086
+[[ -z $kernel ]] || pacman -Rdd --noconfirm $kernel
+pacman -Syu --needed --noconfirm base-devel

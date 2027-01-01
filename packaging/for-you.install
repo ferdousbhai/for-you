@@ -1,0 +1,17 @@
+post_install() {
+  echo 'For you is installed. Set it up as your desktop user: for-you setup'
+}
+
+# The binary changed under the running service: restart it for each logged-in user who runs it. The restarted
+# service brings that user's agent skill up to date. Nothing is written to home folders from here.
+post_upgrade() {
+  local user
+  for user in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $2}'); do
+    systemctl --user --machine="$user@" daemon-reload >/dev/null 2>&1 || true
+    systemctl --user --machine="$user@" try-restart for-youd.service >/dev/null 2>&1 || true
+  done
+}
+
+pre_remove() {
+  echo 'As your desktop user: systemctl --user disable --now for-youd. Your feed and settings stay in ~/.local/share/for-you and ~/.config/for-you.'
+}

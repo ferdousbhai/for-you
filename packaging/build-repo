@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Sign packages and make the pacman repositories they are published in (for-you for x86_64, for-you-aarch64).
+# Usage: packaging/build-repo <package-dir> <out-dir> <signing-key-fingerprint>
+set -euo pipefail
+packages="$1" out="$2" fingerprint="$3"
+mkdir -p "$out"
+cp "$packages"/for-you-*.pkg.tar.zst "$out/"
+cd "$out"
+for package in *.pkg.tar.zst; do
+  repo=for-you
+  [[ $package == *-x86_64.pkg.tar.zst ]] || repo=for-you-aarch64
+  gpg --batch --yes --local-user "$fingerprint" --detach-sign "$package"
+  gpg --verify "$package.sig" "$package"
+  repo-add --sign --key "$fingerprint" "$repo.db.tar.gz" "$package"
+  # GitHub releases hold no symlinks, and pacman asks only for these names.
+  for f in "$repo.db" "$repo.files"; do
+    rm -f "$f" "$f.sig"
+    mv "$f.tar.gz" "$f"
+    mv "$f.tar.gz.sig" "$f.sig"
+  done
+  gpg --armor --export "$fingerprint" > "$repo-signing-key.asc"
+done

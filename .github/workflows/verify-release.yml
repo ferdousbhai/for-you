@@ -1,0 +1,35 @@
+name: Verify published release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Make the Arch image
+        run: |
+          if [[ ${{ matrix.arch }} == aarch64 ]]; then bin/arch-arm-image arch:ci
+          else docker pull archlinux:base-devel && docker tag archlinux:base-devel arch:ci; fi
+
+      - name: Install the published release in a clean system
+        run: |
+          curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | cmp - install.sh
+          docker run --rm -v "$PWD:/source:ro" arch:ci bash /source/packaging/test-install

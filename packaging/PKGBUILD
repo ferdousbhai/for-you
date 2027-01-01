@@ -1,0 +1,42 @@
+# Maintainer: Ferdous Bhai <23114244+ferdousbhai@users.noreply.github.com>
+# Built from the committed source, natively on each architecture (packaging/build-package).
+pkgname=for-you
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+pkgver=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$_root/Cargo.toml" | head -1)
+pkgrel=1
+pkgdesc='Cross-app attention feed with a local decision model, for the Omarchy bar, the terminal and coding agents'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ferdousbhai/for-you'
+license=('Apache-2.0')
+depends=('curl' 'glibc' 'libgcc' 'sqlite')
+makedepends=('cargo' 'git')
+options=('!debug' '!lto')
+install=for-you.install
+
+prepare() {
+  rm -rf "$srcdir/for-you"
+  mkdir "$srcdir/for-you"
+  git -C "$_root" archive HEAD | tar -x -C "$srcdir/for-you"
+  cd "$srcdir/for-you"
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$srcdir/for-you"
+  cargo build --frozen --release --target-dir target
+}
+
+check() {
+  cd "$srcdir/for-you"
+  cargo test --frozen --release --target-dir target
+}
+
+package() {
+  cd "$srcdir/for-you"
+  install -Dm755 -t "$pkgdir/usr/bin" target/release/for-you target/release/for-youd
+  install -Dm644 contrib/for-youd.service "$pkgdir/usr/lib/systemd/user/for-youd.service"
+  sed -i 's|^ExecStart=.*|ExecStart=/usr/bin/for-youd|' "$pkgdir/usr/lib/systemd/user/for-youd.service"
+  install -d "$pkgdir/usr/share/for-you"
+  cp -r plugin "$pkgdir/usr/share/for-you/omarchy-plugin"
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE
+}

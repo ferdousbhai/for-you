@@ -1606,26 +1606,14 @@ esac
         };
 
         // 3. install.sh avoids GNU-only `install -D` and unpinned shell pipes.
-        let install_sh_path = root.join("install.sh");
-        let install_sh = std::fs::read_to_string(&install_sh_path).expect("install.sh exists");
+        let install_sh = std::fs::read_to_string(root.join("install.sh")).expect("install.sh exists");
         assert!(!install_sh.contains("install -D"), "install.sh must not use GNU-only install -D (breaks macOS BSD install)");
         assert!(!has_shell_pipe(&install_sh), "install.sh must not advertise unpinned shell pipes");
 
-        // 4. README.md pins exact v<VERSION>/install.sh URL + SHA-256 and has no unpinned shell pipes.
+        // 4. README.md installs this version and has no unpinned shell pipes (bin/check-install-command holds its SHA-256).
         let readme = std::fs::read_to_string(root.join("README.md")).expect("README.md exists");
         assert!(!has_shell_pipe(&readme), "README.md must not use unpinned | bash or | sh pipes");
         let expected_url = format!("https://github.com/ferdousbhai/for-you/releases/download/v{version}/install.sh");
         assert!(readme.contains(&expected_url), "README.md missing pinned installer URL {expected_url}");
-
-        let sha_output = Command::new("sha256sum")
-            .arg(&install_sh_path)
-            .output()
-            .or_else(|_| Command::new("shasum").args(["-a", "256"]).arg(&install_sh_path).output())
-            .expect("sha256sum or shasum available");
-        assert!(sha_output.status.success(), "sha256 check command failed");
-        let stdout = String::from_utf8(sha_output.stdout).expect("utf8 sha256 output");
-        let digest = stdout.split_whitespace().next().expect("sha256 digest present");
-        assert_eq!(digest.len(), 64, "unexpected sha256 digest: {digest}");
-        assert!(readme.contains(digest), "README.md install.sh SHA-256 pin is out of date; expected {digest}");
     }
 }

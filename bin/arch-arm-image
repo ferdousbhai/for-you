@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Makes the Docker image the aarch64 package is built and tested in (packaging/build-package, packaging/test-install):
+# Arch Linux ARM's root filesystem, imported only once its detached signature verifies against
+# the Arch Linux ARM Build System key. The key is this repository's (packaging/archlinuxarm.asc, pinned below by its
+# fingerprint), never fetched beside the file it vouches for, so a changed mirror or download can't bring its own.
+#
+#   bin/arch-arm-image <image-name>
+set -euo pipefail
+cd "$(dirname "$0")/.."
+image=${1:?usage: bin/arch-arm-image <image-name>}
+url=https://ca.us.mirror.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz
+fingerprint=68B3537F39A313B3E574D06777193F152BDBE6A6
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -m 700 "$work/gnupg"
+curl --fail --location --retry 3 -o "$work/root.tar.gz" "$url"
+curl --fail --location --retry 3 -o "$work/root.tar.gz.sig" "$url.sig"
+gpg --homedir "$work/gnupg" --batch --dearmor < packaging/archlinuxarm.asc > "$work/keyring.gpg"
+# gpgv trusts every key in the keyring it is given, which holds this one alone; its status names the key that signed.
+status=$(gpgv --homedir "$work/gnupg" --keyring "$work/keyring.gpg" --status-fd 1 "$work/root.tar.gz.sig" "$work/root.tar.gz" 2>/dev/null) \
+  || { echo "The Arch Linux ARM root filesystem's signature does not verify against $fingerprint; not importing it." >&2; exit 1; }
+[[ $(awk '$2 == "VALIDSIG" { print $NF }' <<< "$status") == "$fingerprint" ]] \
+  || { echo "The Arch Linux ARM root filesystem is not signed by $fingerprint; not importing it." >&2; exit 1; }
+docker import "$work/root.tar.gz" "$image"

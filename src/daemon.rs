@@ -161,6 +161,9 @@ pub fn main(args: &[String], process_env: Env, home: &Path) -> i32 {
         logger.error("refusing to start", json!({ "error": error }));
         return 1;
     }
+    if let Err(error) = crate::cli::refresh_installed_skill(home) {
+        logger.warn("cannot update the agent skill", json!({ "error": error.to_string() }));
+    }
     if config.port == 0 {
         match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
             Ok(address) => config.port = address.port(),

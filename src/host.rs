@@ -842,12 +842,50 @@ impl ForYouHost {
         }
     }
 
+    const GHOST_STATE_MAX_AGE_SECS: u64 = 120;
+
+    fn ghost_state_ready(text: &str, now_secs: i64) -> bool {
+        let Ok(val) = serde_json::from_str::<Value>(text) else { return false };
+        val.get("at").and_then(Value::as_i64).is_some_and(|at| now_secs.abs_diff(at) <= Self::GHOST_STATE_MAX_AGE_SECS)
+            && val.get("model").is_some_and(Value::is_object)
+    }
+
+    fn ghost_remote_configured(text: &str) -> bool {
+        let Ok(val) = serde_json::from_str::<Value>(text) else { return false };
+        val.get("ghost").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// True when Ghost can handle a turn: either local `ghostd` has a fresh `state.json`
+    /// with an active model object, or `ghost/config.json` names a remote Ghost host.
+    fn ghost_available(&self) -> bool {
+        let state_path = self
+            .inner
+            .env
+            .get("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home))
+            .join("ghost")
+            .join("state.json");
+        let now_secs = crate::clock::now_ms() / 1000;
+        if let Ok(Some(text)) = crate::private_file::read_text(&state_path)
+            && Self::ghost_state_ready(&text, now_secs)
+        {
+            return true;
+        }
+        let cfg_path = crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::Config, &self.inner.owner_home).join("ghost").join("config.json");
+        crate::private_file::read_text(&cfg_path).ok().flatten().is_some_and(|text| Self::ghost_remote_configured(&text))
+    }
+
     /// Resolve the interactive agent command exposed to the minimalist bar UI (`agentCommand`).
-    /// Honors explicit `agentCommand` first; otherwise auto-detects installed agent harnesses
-    /// (`agy`, `claude`, `codex` in the user's terminal via `xdg-terminal-exec`, or `ghost-bar`).
-    fn resolve_interactive_agent_command(&self, cfg: &crate::config::ConfigFile) -> Option<Vec<String>> {
+    /// Honors explicit `agentCommand` first; otherwise prefers `ghost-bar` when Ghost is
+    /// available and falls back to `xdg-terminal-exec` (`agy`, `claude`, `codex`) or `ghost-bar`.
+    fn resolve_interactive_agent_command(&self, cfg: &crate::config::ConfigFile, ghost_ready: bool) -> Option<Vec<String>> {
         if let Some(cmd) = cfg.agent_command.as_ref().filter(|cmd| !cmd.is_empty()) {
             return Some(cmd.clone());
+        }
+        if ghost_ready && self.inner.which_cache.resolve("ghost-bar", &self.inner.env).is_some() {
+            return Some(vec!["ghost-bar".into(), "--prefill".into(), "{prompt}".into()]);
         }
         if self.inner.which_cache.resolve("xdg-terminal-exec", &self.inner.env).is_some() {
             if self.inner.which_cache.resolve("agy", &self.inner.env).is_some() {
@@ -861,6 +899,27 @@ impl ForYouHost {
             }
         }
         self.inner.which_cache.resolve("ghost-bar", &self.inner.env).map(|_| vec!["ghost-bar".into(), "--prefill".into(), "{prompt}".into()])
+    }
+
+    /// Resolve the bar widget's **Handle all** command (`handleAllCommand`).
+    /// Honors explicit `forYou.autoReviewCommand`, then explicit `agentCommand`, then
+    /// `ghost say --aside -q -- {prompt}` when Ghost is available, else falls back to `agentCommand`.
+    fn resolve_handle_all_command(
+        &self,
+        cfg: &crate::config::ConfigFile,
+        ghost_ready: bool,
+        agent_command: Option<&[String]>,
+    ) -> Option<Vec<String>> {
+        if let Some(cmd) = cfg.for_you.auto_review_command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            return Some(cmd.clone());
+        }
+        if let Some(cmd) = cfg.agent_command.as_ref().filter(|cmd| !cmd.is_empty()) {
+            return Some(cmd.clone());
+        }
+        if ghost_ready && self.inner.which_cache.resolve("ghost", &self.inner.env).is_some() {
+            return Some(vec!["ghost".into(), "say".into(), "--aside".into(), "-q".into(), "--".into(), "{prompt}".into()]);
+        }
+        agent_command.map(ToOwned::to_owned)
     }
 
     /// Resolve the unattended background command for `forYou.autoReviewAt`.
@@ -1273,8 +1332,9 @@ impl ForYouHost {
             return;
         }
         let cfg = self.inner.config.current();
-        let agent_command = self.resolve_interactive_agent_command(&cfg);
-        let handle_all_command = cfg.for_you.auto_review_command.clone().or_else(|| agent_command.clone());
+        let ghost_ready = self.ghost_available();
+        let agent_command = self.resolve_interactive_agent_command(&cfg, ghost_ready);
+        let handle_all_command = self.resolve_handle_all_command(&cfg, ghost_ready, agent_command.as_deref());
         let snapshot = include_feed.then(|| self.inner.for_you.snapshot());
         let active_waits = include_feed.then(|| self.inner.waits.list(false));
         let for_you_count = snapshot.as_ref().map_or_else(|| self.inner.for_you.count(), |s| s.items.len());
@@ -2044,6 +2104,58 @@ mod tests {
         let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
         assert_eq!(state_json["agentCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
         assert_eq!(state_json["handleAllCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+
+        // Case E: when Ghost is available (fresh `ghost/state.json` with active model, or remote
+        // `ghost/config.json`), both click handlers default to Ghost over other installed harnesses;
+        // stale or model-less `ghost/state.json` falls back to the existing pipeline.
+        let fake_ghost_bar = dir.join("empty-bin/ghost-bar");
+        std::fs::write(&fake_ghost_bar, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_ghost_bar, std::fs::Permissions::from_mode(0o755)).unwrap();
+        host.inner.which_cache.invalidate();
+
+        let ghost_state_path = dir.join("runtime/ghost/state.json");
+        std::fs::create_dir_all(ghost_state_path.parent().unwrap()).unwrap();
+        let now_secs = clock::now_ms() / 1000;
+        // Stale heartbeat -> fallback.
+        std::fs::write(&ghost_state_path, json!({ "at": now_secs - 300, "model": { "id": "local" } }).to_string()).unwrap();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+
+        // Fresh heartbeat without an active model -> fallback.
+        std::fs::write(&ghost_state_path, json!({ "at": now_secs, "model": false }).to_string()).unwrap();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["xdg-terminal-exec", "agy", "-i", "{prompt}"]));
+
+        // Fresh heartbeat with an active model -> Ghost handles both clicks.
+        std::fs::write(&ghost_state_path, json!({ "at": now_secs, "model": { "id": "local" } }).to_string()).unwrap();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["ghost-bar", "--prefill", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["ghost", "say", "--aside", "-q", "--", "{prompt}"]));
+
+        // Explicit `agentCommand` still wins over auto-detected Ghost.
+        std::fs::write(&cfg_path, json!({ "agentCommand": ["claude", "{prompt}"], "forYou": { "reminders": false } }).to_string()).unwrap();
+        host.config_store().reload_now();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["claude", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["claude", "{prompt}"]));
+
+        // Remote Ghost in `ghost/config.json` also enables Ghost even without local `ghost/state.json`.
+        std::fs::remove_file(&ghost_state_path).unwrap();
+        let ghost_cfg_path = dir.join("config/ghost/config.json");
+        std::fs::create_dir_all(ghost_cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&ghost_cfg_path, json!({ "ghost": "https://other.tailnet.ts.net" }).to_string()).unwrap();
+        std::fs::write(&cfg_path, json!({ "forYou": { "reminders": false } }).to_string()).unwrap();
+        host.config_store().reload_now();
+        host.publish_state();
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["agentCommand"], json!(["ghost-bar", "--prefill", "{prompt}"]));
+        assert_eq!(state_json["handleAllCommand"], json!(["ghost", "say", "--aside", "-q", "--", "{prompt}"]));
 
         host.shutdown();
         mock.close();

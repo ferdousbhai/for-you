@@ -1282,7 +1282,9 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
     if let Some(err) = &for_you_error {
         result.insert("forYouError".to_string(), json!(err));
     }
-    result.insert("integrations".to_string(), probe_integrations(ctx.runtime.env, ctx.runtime.home));
+    let integrations = probe_integrations(ctx.runtime.env, ctx.runtime.home);
+    let skill_installed = integrations["agentSkill"]["installed"] == Value::Bool(true);
+    result.insert("integrations".to_string(), integrations);
 
     let body = Value::Object(result);
     ctx.emit(&body, || {
@@ -1332,11 +1334,13 @@ pub fn setup_command(ctx: &mut Context) -> Result<i32, CliError> {
             lines.push(format!("  Start for-youd to populate For you: {START_DAEMON_CMD}"));
         }
         let local_present = probe_omarchy_decision(ctx.runtime.env, ctx.runtime.home).recipe.is_some();
-        if local_present {
-            lines.push("  Next: `for-you`, `for-you skill install`, or `for-you setup --decision remove` to undo.".to_string());
-        } else {
-            lines.push("  Next: `for-you` or `for-you skill install`.".to_string());
-        }
+        let next = match (skill_installed, local_present) {
+            (true, true) => "  Next: `for-you`, or `for-you setup --decision remove` to undo.",
+            (true, false) => "  Next: `for-you`.",
+            (false, true) => "  Next: `for-you`, `for-you skill install`, or `for-you setup --decision remove` to undo.",
+            (false, false) => "  Next: `for-you` or `for-you skill install`.",
+        };
+        lines.push(next.to_string());
         Rendered::Both { human: format!("{}\n", lines.join("\n")), quiet: "ok\n".to_string() }
     });
     Ok(EXIT_SUCCESS)

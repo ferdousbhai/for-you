@@ -121,9 +121,9 @@ for-you decide model google/gemini-decision-2   # use Google's decision model (s
   for-you decide audit --teacher --export ~/.local/state/for-you/feedback.jsonl
   ```
 
-## Harness-agnostic agent handoff and batching
+## Agent handoff and batching
 
-`for-you` makes no assumption about which agent harness you use. Clicking an item's agent button or **Handle all** in the bar widget launches whichever interactive harness is installed (`agy`, `claude`, or `codex` in your terminal via `xdg-terminal-exec`, or `ghost-bar`). You can override `agentCommand`, background `forYou.autoReviewCommand`, and firehose batch windows in `~/.config/for-you/config.json` (with `{prompt}` substitution):
+Clicking an item's agent button or **Handle all** in the bar widget defaults to **Ghost** (`ghost-bar` / `ghost say --aside`) when Ghost is running locally (fresh `ghost/state.json` with an active model) or configured remotely (`ghost/config.json`). When Ghost is unavailable, `for-you` falls back to `agy`, `claude`, or `codex` in your terminal via `xdg-terminal-exec` (or `ghost-bar`). You can override `agentCommand`, background `forYou.autoReviewCommand`, and firehose batch windows in `~/.config/for-you/config.json` (with `{prompt}` substitution):
 
 ```json
 {

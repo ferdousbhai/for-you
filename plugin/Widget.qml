@@ -52,11 +52,17 @@ BarWidget {
   }
 
   readonly property int forYouCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.forYou) || 0))) : 0
+  readonly property int immediateCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.immediate) || 0))) : 0
+  readonly property string immediateAlertId: fresh && typeof said.immediateAlertId === "string" ? clipped(said.immediateAlertId, 260) : ""
   readonly property int waiting: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.inbox) || 0))) : 0
   readonly property int waitsCount: fresh ? Math.max(0, Math.min(999, Math.floor(Number(said.waits) || 0))) : 0
   // Sources whose event watcher is down, by name.
   readonly property string failing: fresh && Array.isArray(said.failing) ? said.failing.slice(0, 16).map(name => clipped(name, 32)).join(", ") : ""
   readonly property bool forYouWaiting: fresh && forYouCount > 0
+  readonly property bool immediateWaiting: fresh && immediateCount > 0
+  property bool stateInitialized: false
+  property string seenAlertId: ""
+  property bool immediatePeeking: false
   readonly property var agentCommand: fresh ? cleanCommand(said.agentCommand) : []
   readonly property var handleAllCommand: fresh ? cleanCommand(said.handleAllCommand) : []
 
@@ -85,11 +91,25 @@ BarWidget {
       root.lastStateBody = body
       root.said = parsed
       root.fresh = nextFresh
+      var nextImm = nextFresh ? Math.max(0, Math.floor(Number(parsed.immediate) || 0)) : 0
+      var nextAlertId = nextFresh && typeof parsed.immediateAlertId === "string" ? root.clipped(parsed.immediateAlertId, 260) : ""
+      if (!root.stateInitialized) {
+        root.stateInitialized = true
+        root.seenAlertId = nextAlertId
+      } else if (nextFresh && nextImm > 0 && nextAlertId !== "" && nextAlertId !== root.seenAlertId) {
+        root.seenAlertId = nextAlertId
+        feedView.reload()
+        root.triggerImmediatePeek()
+      } else if (nextAlertId !== "") {
+        root.seenAlertId = nextAlertId
+      }
       if (!nextFresh) {
         root.lastForYouAtMs = 0
         root.feedLive = false
         root.lastFeedBody = ""
         root.forYouWaits = []
+        root.immediatePeeking = false
+        immediatePeekTimer.stop()
       } else if (!root.feedLive) {
         feedView.reload()
       }
@@ -161,9 +181,41 @@ BarWidget {
   function close() {
     hoverOpenTimer.stop()
     hoverCloseTimer.stop()
+    immediatePeekTimer.stop()
+    immediatePeeking = false
     popupOpen = false
     hoverPreview = false
     settingsOpen = false
+  }
+
+  function triggerImmediatePeek() {
+    // Never steal focus or override a click-pinned card or active neighbor popout.
+    if (root.popupOpen && !root.hoverPreview) return
+    if (root.bar && root.bar.activePopout && root.bar.activePopout !== root) return
+    if (root.bar) root.bar.hideTooltip(button)
+    hoverCloseTimer.stop()
+    root.settingsOpen = false
+    root.hoverPreview = true
+    root.immediatePeeking = true
+    root.popupOpen = true
+    immediatePeekTimer.restart()
+  }
+
+  Timer {
+    id: immediatePeekTimer
+    interval: 6000
+    onTriggered: {
+      if (!root.popupOpen || !root.hoverPreview) {
+        root.immediatePeeking = false
+        return
+      }
+      if (popup.containsMouse || button.tooltipHovered) {
+        immediatePeekTimer.restart()
+      } else {
+        root.immediatePeeking = false
+        root.close()
+      }
+    }
   }
 
   property double lastForYouAtMs: 0
@@ -183,6 +235,8 @@ BarWidget {
     } else if (!popupOpen) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
+      immediatePeekTimer.stop()
+      immediatePeeking = false
       hoverPreview = false
       settingsOpen = false
       arrivedOpen = false
@@ -235,8 +289,12 @@ BarWidget {
   Connections {
     target: popup
     function onContainsMouseChanged() {
-      if (popup.containsMouse) hoverCloseTimer.stop()
-      else if (root.popupOpen && root.hoverPreview && !button.tooltipHovered) hoverCloseTimer.restart()
+      if (popup.containsMouse) {
+        hoverCloseTimer.stop()
+      } else if (root.popupOpen && root.hoverPreview && !button.tooltipHovered) {
+        if (root.immediatePeeking && immediatePeekTimer.running) return
+        hoverCloseTimer.restart()
+      }
     }
   }
 
@@ -335,6 +393,7 @@ BarWidget {
           from: root.clipped(entry.from, 60),
           title: root.clipped(entry.title, 160),
           due: root.clipped(entry.due, 16),
+          immediate: entry.immediate === true,
           canOpen: hasOpen,
           canArchive: canArchive
         })
@@ -496,18 +555,41 @@ BarWidget {
       ? ["for-you", "snooze", "-q", "--", next.id]
       : next.op === "archive"
         ? ["for-you", "act", "-q", "--", next.id, "archive"]
-        : ["for-you", "done", "-q", "--", next.id]
+        : next.op === "not_urgent"
+          ? ["for-you", "act", "-q", "--", next.id, "not_urgent"]
+          : next.op === "dismiss"
+            ? ["for-you", "dismiss", "-q", "--", next.id]
+            : ["for-you", "done", "-q", "--", next.id]
     updatingItem.running = true
   }
   function queueForYou(id, op) {
     var clean = cleanForYouId(id)
     if (clean === "") return
     forYouError = ""
-    root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
+    if (op === "not_urgent") {
+      root.forYouItems = root.forYouItems.map(function(item) {
+        if (item.id !== clean) return item
+        return {
+          id: item.id,
+          kind: item.kind,
+          source: item.source,
+          from: item.from,
+          title: item.title,
+          due: item.due,
+          immediate: false,
+          canOpen: item.canOpen,
+          canArchive: item.canArchive
+        }
+      })
+    } else {
+      root.forYouItems = root.forYouItems.filter(function(item) { return item.id !== clean })
+    }
     itemQueue = itemQueue.concat([{ id: clean, op: op }])
     drainItemQueue()
   }
   function doneForYou(id) { queueForYou(id, "done") }
+  function dismissForYou(id) { queueForYou(id, "dismiss") }
+  function notUrgentForYou(id) { queueForYou(id, "not_urgent") }
   function archiveForYou(id) { queueForYou(id, "archive") }
   function snoozeForYou(id) { queueForYou(id, "snooze") }
 
@@ -648,6 +730,10 @@ BarWidget {
     if (cleanId === "" || agentCommand.length === 0) return
     close()
     Quickshell.execDetached({
+      command: ["for-you", "act", "-q", "--", cleanId, "handle"],
+      environment: ({ MALLOC_CONF: null })
+    })
+    Quickshell.execDetached({
       command: formatAgentCommand(agentCommand, "Regarding For you item " + cleanId + ": "),
       environment: ({ MALLOC_CONF: null })
     })
@@ -712,13 +798,25 @@ BarWidget {
     restarting.running = true
   }
 
+  property real breath: 1
+  readonly property bool breathing: root.immediateWaiting && Style.duration(1) > 0
+  onBreathingChanged: if (!breathing) breath = 1
+  SequentialAnimation on breath {
+    running: root.breathing
+    loops: Animation.Infinite
+    NumberAnimation { to: 0.42; duration: Style.duration(1050); easing.type: Easing.InOutSine }
+    NumberAnimation { to: 1; duration: Style.duration(1050); easing.type: Easing.InOutSine }
+  }
+
   WidgetButton {
     id: button
+    readonly property color urgentColor: root.bar ? root.bar.urgent : Commons.Color.urgent
     anchors.fill: parent
     bar: root.bar
     // md-inbox_full (U+F1272) when items wait, md-inbox (U+F0687) when empty or away.
     text: root.forYouWaiting ? "󱉲" : "󰚇"
-    active: false
+    active: root.immediateWaiting
+    activeColor: Qt.rgba(button.urgentColor.r, button.urgentColor.g, button.urgentColor.b, root.breath)
     dimmed: !root.fresh
     tooltipText: root.hasHoverContent || root.popupOpen ? ""
       : !root.fresh ? strings.t("state.away")
@@ -726,6 +824,8 @@ BarWidget {
     onPressed: function(mouseButton) {
       hoverOpenTimer.stop()
       hoverCloseTimer.stop()
+      immediatePeekTimer.stop()
+      root.immediatePeeking = false
       if (mouseButton === Qt.RightButton) {
         if (root.popupOpen && !root.settingsOpen) {
           root.hoverPreview = false
@@ -763,8 +863,8 @@ BarWidget {
         anchors.topMargin: -Math.round(size * 0.45)
         anchors.right: parent.right
         anchors.rightMargin: -Math.round(size * 0.85)
-        color: root.bar ? root.bar.urgent : Commons.Color.urgent
-        opacity: root.forYouWaiting ? 1 : 0
+        color: button.urgentColor
+        opacity: (root.forYouWaiting && !root.immediateWaiting) ? 1 : 0
         visible: opacity > 0
         Behavior on opacity {
           NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic }

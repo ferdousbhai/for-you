@@ -130,6 +130,20 @@ CREATE TABLE IF NOT EXISTS decision_audit (
 );
 CREATE INDEX IF NOT EXISTS idx_decision_audit_seq ON decision_audit(seq DESC);
 
+CREATE TABLE IF NOT EXISTS decision_overrides (
+    fingerprint TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    from_address TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    model_scores_json TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    consolidated_run_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_decision_overrides_at ON decision_overrides(at DESC);
+
 CREATE TABLE IF NOT EXISTS outbound (
     id TEXT PRIMARY KEY,
     seq INTEGER NOT NULL,

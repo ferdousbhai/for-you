@@ -5,9 +5,9 @@
   "version": "0.6.2",
   "author": "Ferdous Bhai",
   "license": "Apache-2.0",
-  "description": "Curated cross-app attention feed in the bar with 1-click reversible actions, undo, and a decision-model switcher. Needs the for-you package.",
-  "kinds": ["bar-widget"],
-  "entryPoints": { "barWidget": "Widget.qml" },
+  "description": "Curated cross-app attention feed in the bar with live immediate-urgency alerts, 1-click reversible actions, undo, and a decision-model switcher. Needs the for-you package.",
+  "kinds": ["service", "bar-widget"],
+  "entryPoints": { "service": "Glow.qml", "barWidget": "Widget.qml" },
   "barWidget": {
     "displayName": "For you",
     "description": "Curated cross-app attention feed with 1-click reversible actions.",

@@ -7,7 +7,9 @@ use crate::decision::{DecisionRequest, DecisionResponse};
 use crate::decision_client::DecisionClient;
 use crate::env::{Env, WhichCache};
 use crate::error::{GhostError, Result};
-use crate::for_you::{ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, OpenTarget, PostedItem, RefreshContext, Snapshot, clean_line};
+use crate::for_you::{
+    ActionEntry, DecisionAuditEntry, DoneOutcome, ForYou, ImmediateAlert, OpenTarget, PostedItem, RefreshContext, Snapshot, clean_line,
+};
 use crate::inbox::Inbox;
 use crate::log::Logger;
 use crate::sources_poll::PollControl;
@@ -38,6 +40,8 @@ struct State {
     batch_override: Option<(Duration, Duration)>,
     #[cfg(test)]
     quick_debounce_override: Option<Duration>,
+    #[cfg(test)]
+    dispatched_immediate: Vec<ImmediateAlert>,
     inbox: Option<Arc<Inbox>>,
     poll_control: Option<PollControl>,
     decision_model: Option<String>,
@@ -93,6 +97,8 @@ struct FeedItem<'a> {
     source: &'a str,
     from: &'a str,
     title: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    immediate: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +144,40 @@ struct FeedFile<'a> {
     waits: Vec<FeedWait<'a>>,
 }
 
+pub(crate) fn should_send_desktop_notification(env: &Env, is_test_build: bool, quickshell_active: bool) -> bool {
+    if is_test_build || quickshell_active {
+        return false;
+    }
+    if crate::env::var(env, "FOR_YOU_NO_NOTIFY").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        return false;
+    }
+    ["WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS"].iter().any(|k| crate::env::var(env, k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+fn quickshell_process_active() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = std::fs::read_dir("/proc") else { return false };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str() else { continue };
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
+                && matches!(comm.trim(), "quickshell" | "qs")
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 fn build_auto_review_argv(template: &[String], prompt: &str) -> Vec<String> {
     let mut replaced = false;
     let mut argv: Vec<String> = template
@@ -168,6 +208,7 @@ fn render_feed_json(snapshot: &Snapshot, active_waits: &[WaitRule]) -> String {
             source: &item.source,
             from: &item.from,
             title: &item.title,
+            immediate: item.immediate,
             due: item.due.as_deref(),
             open: item.open.as_ref().map(|open| match open {
                 OpenTarget::App { app, id } => FeedOpenTarget::App { app, id },
@@ -423,14 +464,25 @@ impl ForYouHost {
         let weak = Arc::downgrade(&self.inner);
         let stop = self.inner.shutdown_abort.clone();
         std::thread::spawn(move || {
-            while !stop.wait(HEARTBEAT_INTERVAL) {
+            loop {
+                let wait_for = match weak.upgrade() {
+                    Some(ref inner) => inner
+                        .for_you
+                        .next_imminent_wake_delay(clock::now_ms())
+                        .map_or(HEARTBEAT_INTERVAL, |d| d.min(HEARTBEAT_INTERVAL).max(Duration::from_millis(50))),
+                    None => return,
+                };
+                if stop.wait(wait_for) {
+                    return;
+                }
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
                 let host = ForYouHost { inner };
-                let expired_inbox = host.inbox().is_some_and(|inbox| inbox.has_expired(clock::now_ms()));
+                let now = clock::now_ms();
+                let expired_inbox = host.inbox().is_some_and(|inbox| inbox.has_expired(now));
                 let expired_waits = host.inner.waits.expire_due() > 0;
-                if host.inner.for_you.has_expired_snoozes() || expired_inbox {
+                if host.inner.for_you.has_expired_snoozes() || host.inner.for_you.has_due_imminent_transition(now) || expired_inbox {
                     host.schedule_refresh();
                 } else if expired_waits {
                     host.publish_state();
@@ -601,6 +653,7 @@ impl ForYouHost {
             self.inner.logger.warn("for-you decision pass failed", json!({ "error": error }));
         }
         self.publish_state();
+        self.dispatch_pending_immediate_alerts(abort);
         if !abort.is_aborted() {
             self.maybe_trigger_auto_review(&cfg);
         }
@@ -1211,6 +1264,120 @@ impl ForYouHost {
         self.inner.for_you.decision_audit()
     }
 
+    pub fn decision_overrides(&self) -> Vec<crate::for_you::DecisionOverride> {
+        self.inner.for_you.decision_overrides()
+    }
+
+    pub fn handle_for_you(&self, id: &str) -> Result<ActionEntry> {
+        let entry = self.inner.for_you.record_handled(id).map_err(|err| match err {
+            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
+            crate::for_you::ActError::Failed(msg) => GhostError::internal(msg),
+        })?;
+        self.publish_state();
+        Ok(entry)
+    }
+
+    pub fn mark_for_you_urgency(&self, id: &str, urgent: bool) -> Result<ActionEntry> {
+        let entry = self.inner.for_you.record_urgency(id, urgent).map_err(|err| match err {
+            crate::for_you::ActError::NotFound(msg) => GhostError::new("not_found", msg, 404),
+            crate::for_you::ActError::Unconfigured(msg) => GhostError::new("action_unconfigured", msg, 409),
+            crate::for_you::ActError::Failed(msg) => GhostError::internal(msg),
+        })?;
+        self.publish_state();
+        if urgent {
+            self.dispatch_pending_immediate_alerts(&Abort::new());
+        }
+        Ok(entry)
+    }
+
+    #[cfg(test)]
+    pub fn dispatched_immediate_alerts(&self) -> Vec<ImmediateAlert> {
+        self.inner.state.lock().unwrap().dispatched_immediate.clone()
+    }
+
+    fn dispatch_pending_immediate_alerts(&self, abort: &Abort) {
+        let alerts = self.inner.for_you.take_pending_immediate_alerts();
+        if alerts.is_empty() || abort.is_aborted() || self.inner.state.lock().unwrap().shutting_down {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.inner.state.lock().unwrap().dispatched_immediate.extend(alerts.iter().cloned());
+        }
+        for alert in &alerts {
+            self.ping_ghost_immediate_best_effort(alert, abort);
+            self.send_desktop_immediate_fallback(alert, abort);
+        }
+    }
+
+    fn ghost_api_token_path(&self) -> PathBuf {
+        if let Some(explicit) = crate::env::var(&self.inner.env, "GHOST_API_TOKEN_FILE").map(str::trim).filter(|s| !s.is_empty()) {
+            return PathBuf::from(explicit);
+        }
+        crate::xdg::base_dir(&self.inner.env, crate::xdg::Base::State, &self.inner.owner_home).join("ghost").join("api-token")
+    }
+
+    fn ghost_loopback_port(&self) -> Option<u16> {
+        let explicit = crate::env::var(&self.inner.env, "GHOST_PORT").and_then(|s| s.trim().parse::<u16>().ok()).filter(|&p| p > 0);
+        if cfg!(test) { explicit } else { Some(explicit.unwrap_or(7717)) }
+    }
+
+    fn ping_ghost_immediate_best_effort(&self, alert: &ImmediateAlert, abort: &Abort) {
+        let Some(port) = self.ghost_loopback_port() else { return };
+        let token_path = self.ghost_api_token_path();
+        let Ok(Some(token)) = crate::token::read_api_token(&token_path) else { return };
+        let payload = json!({
+            "id": alert.id,
+            "source": alert.source,
+            "kind": alert.kind,
+            "from": alert.from,
+            "title": alert.title,
+            "line": alert.line,
+            "due": alert.due,
+            "startsInMinutes": alert.starts_in_minutes,
+        });
+        let Ok(body) = serde_json::to_vec(&payload) else { return };
+        let auth = format!("Bearer {token}");
+        let headers = [("authorization", auth.as_str()), ("content-type", "application/json"), ("accept", "application/json")];
+        let _ = crate::http::send(crate::http::ClientRequest {
+            address: crate::http::Address::Socket(std::net::SocketAddr::from(([127, 0, 0, 1], port))),
+            method: "POST",
+            target: "/api/for-you/immediate",
+            headers: &headers,
+            body: Some(&body),
+            timeout: Some(Duration::from_millis(1_500)),
+            abort: Some(abort),
+        });
+    }
+
+    fn send_desktop_immediate_fallback(&self, alert: &ImmediateAlert, abort: &Abort) {
+        if !should_send_desktop_notification(&self.inner.env, cfg!(test), quickshell_process_active()) {
+            return;
+        }
+        let Some(notify_bin) = self.inner.which_cache.resolve("notify-send", &self.inner.env) else {
+            return;
+        };
+        let prog = notify_bin.to_string_lossy().into_owned();
+        let heading =
+            if alert.from.is_empty() { format!("{} · {}", alert.title, alert.source) } else { format!("{} · {}", alert.from, alert.source) };
+        let body = if alert.from.is_empty() { alert.line.clone() } else { format!("{}\n{}", alert.title, alert.line) };
+        let argv = [prog.as_str(), "-u", "critical", "-a", "For you", "--", heading.as_str(), body.as_str()];
+        let _ = crate::process::run_process(
+            crate::process::ProcessOptions {
+                argv: &argv,
+                cwd: &self.inner.owner_home,
+                env: &self.inner.env,
+                abort,
+                timeout: Some(Duration::from_secs(5)),
+                stdin: None,
+                merge_stderr: false,
+                tick: false,
+            },
+            |_| {},
+        );
+    }
+
     pub fn clear_decision_audit(&self) -> usize {
         self.inner.for_you.clear_decision_audit()
     }
@@ -1343,10 +1510,13 @@ impl ForYouHost {
             (Some(snap), Some(waits)) => Some(render_feed_json(snap, waits)),
             _ => None,
         };
+        let (immediate_count, immediate_alert_id) = self.inner.for_you.immediate_status();
         let said = json!({
             "at": clock::now_ms() / 1000,
             "decisionModel": model_json(self.deciding()),
             "forYou": for_you_count,
+            "immediate": immediate_count,
+            "immediateAlertId": immediate_alert_id,
             "inbox": self.inbox().map_or(0, |inbox| inbox.count()),
             "waits": waits_count,
             "failing": self.inbox().map(|inbox| inbox.failing().into_keys().collect::<Vec<_>>()).unwrap_or_default(),
@@ -2694,6 +2864,225 @@ mod tests {
 
         host.shutdown();
         mock.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn immediate_runtime_files_ghost_loopback_bridge_imminent_timer_and_zero_desktop_notify() {
+        use crate::http::Server;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Unit-check desktop notification gate: NEVER runs in tests, Quickshell, `FOR_YOU_NO_NOTIFY=1`, or headless env.
+        let desktop_env = Env::from([("WAYLAND_DISPLAY".into(), "wayland-1".into())]);
+        assert!(!should_send_desktop_notification(&desktop_env, true, false), "must never spawn notify-send in tests");
+        assert!(!should_send_desktop_notification(&desktop_env, false, true), "must suppress notify-send when Quickshell is running");
+        assert!(should_send_desktop_notification(&desktop_env, false, false), "fallback active on non-Quickshell Wayland desktop");
+        let muted_env = Env::from([("WAYLAND_DISPLAY".into(), "wayland-1".into()), ("FOR_YOU_NO_NOTIFY".into(), "1".into())]);
+        assert!(!should_send_desktop_notification(&muted_env, false, false));
+        assert!(!should_send_desktop_notification(&Env::new(), false, false));
+
+        let dir = std::env::temp_dir().join(format!("for-you-imm-host-{}", crate::random::uuid()));
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(dir.join("config/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("data/for-you")).unwrap();
+        std::fs::create_dir_all(dir.join("state/ghost")).unwrap();
+        std::fs::create_dir_all(dir.join("runtime")).unwrap();
+
+        // Plant a canary `notify-send` in PATH to prove zero desktop subprocesses are ever spawned!
+        let notify_marker = dir.join("notify-called.txt");
+        let fake_notify = bin_dir.join("notify-send");
+        std::fs::write(&fake_notify, format!("#!/bin/sh\nprintf 'called\\n' >> '{}'\n", notify_marker.display())).unwrap();
+        std::fs::set_permissions(&fake_notify, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Write a valid 64-hex mode-0600 Ghost API token for synergistic loopback `POST /api/for-you/immediate`.
+        let ghost_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ghost_token_file = dir.join("state/ghost/api-token");
+        std::fs::write(&ghost_token_file, format!("{ghost_token}\n")).unwrap();
+        std::fs::set_permissions(&ghost_token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ghost_pings: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let pings_srv = ghost_pings.clone();
+        let mock_ghost = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            if req.method == "POST" && req.path == "/api/for-you/immediate" {
+                let auth = req.header("authorization").unwrap_or("").to_string();
+                let raw = req.read_optional_body(256 * 1024).unwrap_or_default();
+                let body: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                pings_srv.lock().unwrap().push((auth, body));
+                res.json(200, &json!({ "ok": true }));
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap();
+
+        let mock_llama = Server::start(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), move |mut req, res| {
+            if req.path == "/v1/models" {
+                res.json(
+                    200,
+                    &json!({
+                        "data": [{
+                            "id": "ghost-decision-0.8b",
+                            "architecture": { "output_modalities": ["decisions"] },
+                            "meta": { "n_ctx": 8192 }
+                        }]
+                    }),
+                );
+                return;
+            }
+            if req.path == "/v1/systemone" {
+                let raw = req.read_optional_body(1_048_576).unwrap_or_default();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({}));
+                let title = parsed["state"]["title"].as_str().unwrap_or("");
+                let starts = parsed["state"].get("starts_in_minutes").and_then(Value::as_i64);
+                let imm = if title.contains("courier") || starts.is_some_and(|m| (-10..=20).contains(&m)) { 0.95 } else { 0.04 };
+                res.json(
+                    200,
+                    &json!({
+                        "answers": {
+                            "needs_attention": { "type": "noul", "noul": 0.96 },
+                            "action": { "type": "choice", "choice": "handle", "probabilities": { "handle": 0.94 }, "confidence": 0.94 },
+                            "auto_clear": { "type": "noul", "noul": 0.01 },
+                            "loss_risk": { "type": "noul", "noul": 0.95 },
+                            "block_sender": { "type": "noul", "noul": 0.01 },
+                            "priority": { "type": "score", "score": 3.5, "confidence": 0.92 },
+                            "immediate": { "type": "noul", "noul": imm }
+                        }
+                    }),
+                );
+                return;
+            }
+            res.json(404, &json!({ "error": "not found" }));
+        })
+        .unwrap();
+
+        let cfg_path = dir.join("config/for-you/config.json");
+        std::fs::write(&cfg_path, "{}").unwrap();
+
+        let mut env = Env::new();
+        env.insert("PATH".into(), format!("{}:/usr/bin:/bin", bin_dir.display()));
+        env.insert("WAYLAND_DISPLAY".into(), "wayland-test".into());
+        env.insert("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned());
+        env.insert("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned());
+        env.insert("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned());
+        env.insert("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned());
+        env.insert("GHOST_PORT".into(), mock_ghost.address.port().to_string());
+        env.insert("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into());
+        env.insert("LLAMA_DECISION_BASE_URL".into(), format!("http://127.0.0.1:{}", mock_llama.address.port()));
+
+        let host = ForYouHost::new(ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: cfg_path,
+            owner_home: dir.clone(),
+            env,
+            logger: Logger::stderr(Level::Error, false),
+            decision_model: None,
+        });
+
+        // Seed a WhatsApp courier at door + a timed meeting entering `T - 15 min` in ~220 ms!
+        let today = clock::iso(clock::now_ms())[..10].to_string();
+        host.for_you_store().replace_source(
+            "whatsapp",
+            vec![Candidate {
+                id: "source:whatsapp:courier1".into(),
+                kind: "source".into(),
+                source: "whatsapp".into(),
+                title: "Package courier outside house".into(),
+                from: "FedEx Driver".into(),
+                from_address: None,
+                raw_id: Some("courier1".into()),
+                snippet: "Ringing doorbell now".into(),
+                due: None,
+                at: clock::now_ms(),
+                fingerprint: "fp-wa-courier1".into(),
+                open: None,
+            }],
+        );
+        host.for_you_store().replace_source(
+            "gcal",
+            vec![Candidate {
+                id: "source:gcal:soon1".into(),
+                kind: "source".into(),
+                source: "gcal".into(),
+                title: "Board call".into(),
+                from: "Work".into(),
+                from_address: None,
+                raw_id: Some("soon1".into()),
+                snippet: "Meet link".into(),
+                due: Some(today),
+                at: clock::now_ms() + 21 * 60_000, // `:future` first (> 20m)
+                fingerprint: "fp-gcal-soon1".into(),
+                open: None,
+            }],
+        );
+
+        let snap1 = host.refresh_for_you(&Abort::new());
+        assert_eq!(snap1.items[0].id, "source:whatsapp:courier1");
+        assert!(snap1.items[0].immediate);
+        assert!(!snap1.items[1].immediate, "meeting 21m away is still :future");
+
+        // Verify `state.json` (`immediate`, `immediateAlertId`) and `feed.json` (`immediate: true`).
+        let state_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_json["immediate"], 1);
+        assert!(state_json["immediateAlertId"].as_str().unwrap().starts_with("source:whatsapp:courier1:"));
+        let feed_json: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/feed.json")).unwrap()).unwrap();
+        assert_eq!(feed_json["items"][0]["immediate"], true);
+
+        // Verify `ghostd` received authenticated `POST /api/for-you/immediate`, and zero `notify-send` ran!
+        {
+            let pings = ghost_pings.lock().unwrap();
+            assert_eq!(pings.len(), 1);
+            assert_eq!(pings[0].0, format!("Bearer {ghost_token}"));
+            assert_eq!(pings[0].1["id"], "source:whatsapp:courier1");
+            assert_eq!(pings[0].1["source"], "whatsapp");
+            assert_eq!(pings[0].1["from"], "FedEx Driver");
+            assert!(pings[0].1["startsInMinutes"].is_null());
+        }
+        assert!(!notify_marker.exists(), "notify-send must NEVER execute during tests");
+
+        // Demote courier via `mark_for_you_urgency(..., false)` (`not_urgent`) -> stays in `For you` with `immediate: 0`!
+        let _ = host.mark_for_you_urgency("source:whatsapp:courier1", false).unwrap();
+        let state_after_demote: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("runtime/for-you/state.json")).unwrap()).unwrap();
+        assert_eq!(state_after_demote["forYou"], 2, "item remains in For you after not_urgent");
+        assert_eq!(state_after_demote["immediate"], 0);
+        assert_eq!(state_after_demote["immediateAlertId"], "");
+
+        // Now move `Board call` to `T - 15m + 150ms` and start a fresh host or let imminent transition fire via `spawn_heartbeat`!
+        host.for_you_store().replace_source(
+            "gcal",
+            vec![Candidate {
+                id: "source:gcal:soon1".into(),
+                kind: "source".into(),
+                source: "gcal".into(),
+                title: "Board call".into(),
+                from: "Work".into(),
+                from_address: None,
+                raw_id: Some("soon1".into()),
+                snippet: "Meet link".into(),
+                due: Some(clock::iso(clock::now_ms())[..10].to_string()),
+                at: clock::now_ms() + 15 * 60_000 + 120,
+                fingerprint: "fp-gcal-soon1".into(),
+                open: None,
+            }],
+        );
+        // Spawn a short-lived second host sharing the store or wait for imminent transition check.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(host.for_you_store().has_due_imminent_transition(clock::now_ms()));
+        let _ = host.refresh_for_you(&Abort::new());
+        {
+            let pings = ghost_pings.lock().unwrap();
+            assert_eq!(pings.len(), 2);
+            assert_eq!(pings[1].1["id"], "source:gcal:soon1");
+            let mins = pings[1].1["startsInMinutes"].as_i64().unwrap();
+            assert!((14..=15).contains(&mins), "expected startsInMinutes ~15, got {mins}");
+        }
+        assert_eq!(host.dispatched_immediate_alerts().len(), 2);
+        assert!(!notify_marker.exists(), "notify-send must NEVER execute during tests");
+
+        host.shutdown();
+        mock_ghost.close();
+        mock_llama.close();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

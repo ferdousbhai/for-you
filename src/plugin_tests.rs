@@ -13,13 +13,15 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["schemaVersion"], 1);
     assert_eq!(manifest["id"], "ferdousbhai.for-you");
+    assert_eq!(manifest["kinds"], serde_json::json!(["service", "bar-widget"]));
+    assert_eq!(manifest["entryPoints"]["service"], "Glow.qml");
     assert_eq!(manifest["entryPoints"]["barWidget"], "Widget.qml");
 
     let en: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("i18n/en.json")).unwrap()).unwrap();
     let keys: HashSet<&str> = en.as_object().unwrap().keys().map(String::as_str).collect();
     let mut used_keys: HashSet<String> = HashSet::new();
 
-    for file in ["Widget.qml", "Card.qml"] {
+    for file in ["Widget.qml", "Card.qml", "Glow.qml"] {
         let qml = std::fs::read_to_string(dir.join(file)).unwrap();
         // Every referenced strings.t("...") / words.t("...") / words.tn("...") key must exist in i18n/en.json.
         for marker in [".t(\"", ".tn(\""] {
@@ -79,6 +81,39 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
         widget_qml.contains("cancelWait") && widget_qml.contains("\"wait\", \"remove\", \"-q\", \"--\""),
         "Widget.qml must cancel waits via direct argv"
     );
+    assert!(
+        card_qml.contains("glyph: \"✕\"")
+            && card_qml.contains("action.dismiss")
+            && card_qml.contains("Accessible.name: tile.tooltip")
+            && widget_qml.contains("\"dismiss\", \"-q\", \"--\""),
+        "Card.qml and Widget.qml must expose quiet accessible ✕ Dismiss wired to `for-you dismiss -q -- <id>`"
+    );
+    assert!(
+        prefill_body.contains("\"act\", \"-q\", \"--\", cleanId, \"handle\""),
+        "prefillForYou must record handled supervision signal via `for-you act -q -- <id> handle`"
+    );
     assert!(card_qml.contains("card.for-you.waits"), "Card.qml must render active waits drawer");
+    assert!(
+        card_qml.contains("card.for-you.now")
+            && card_qml.contains("action.notUrgent")
+            && widget_qml.contains("\"not_urgent\"")
+            && widget_qml.contains("immediatePeekTimer")
+            && widget_qml.contains("interval: 6000")
+            && widget_qml.contains("active: root.immediateWaiting"),
+        "Card.qml and Widget.qml must wire the immediate Now badge, 6s non-focus-stealing peek, and breathing urgent bar glyph"
+    );
+
+    let glow_qml = std::fs::read_to_string(dir.join("Glow.qml")).unwrap();
+    assert!(
+        glow_qml.contains("WlrLayershell.namespace: \"for-you-immediate\"")
+            && glow_qml.contains("mask: Region {}")
+            && glow_qml.contains("WlrKeyboardFocus.None")
+            && glow_qml.contains("across * 0.82")
+            && glow_qml.contains("#e64553")
+            && !glow_qml.contains("#e0af68")
+            && !glow_qml.contains("Commons.Color.warning"),
+        "Glow.qml must render click-through top-lit crimson-scarlet perimeter sweep distinct from honey-gold"
+    );
     assert!(!widget_qml.to_ascii_lowercase().contains("ghost"), "Widget.qml must stay harness-agnostic");
+    assert!(!glow_qml.to_ascii_lowercase().contains("ghost"), "Glow.qml must stay harness-agnostic");
 }

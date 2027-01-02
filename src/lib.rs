@@ -1,5 +1,6 @@
 //! Local-first decision-model triage hub (`for-youd` + `for-you` CLI).
 pub mod abort;
+pub mod calibration;
 pub mod cli;
 pub mod client;
 mod clock;
@@ -14,6 +15,7 @@ pub mod for_you;
 pub mod host;
 pub mod http;
 pub mod inbox;
+pub mod learn;
 pub mod log;
 #[cfg(test)]
 mod plugin_tests;
@@ -22,6 +24,7 @@ mod process;
 pub mod random;
 pub mod server;
 pub mod setup;
+pub mod sha256;
 pub mod sources_poll;
 pub mod sqlite;
 mod text;

@@ -211,11 +211,22 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
                 .and_then(Value::as_str)
                 .filter(|s| valid_id(s))
                 .ok_or_else(|| GhostError::invalid("\"id\" must be a valid For you item id."))?;
-            let action = body
-                .get("action")
-                .and_then(Value::as_str)
+            let raw_action = body.get("action").and_then(Value::as_str).unwrap_or("");
+            if matches!(raw_action, "handle" | "handled" | "reply" | "ask") {
+                let entry = host.handle_for_you(id)?;
+                return Ok((200, json!({ "ok": true, "outcome": "handled", "entry": entry.to_json() })));
+            }
+            if raw_action == "urgent" {
+                let entry = host.mark_for_you_urgency(id, true)?;
+                return Ok((200, json!({ "ok": true, "outcome": "urgent", "immediate": true, "entry": entry.to_json() })));
+            }
+            if matches!(raw_action, "not_urgent" | "not-urgent") {
+                let entry = host.mark_for_you_urgency(id, false)?;
+                return Ok((200, json!({ "ok": true, "outcome": "not_urgent", "immediate": false, "entry": entry.to_json() })));
+            }
+            let action = Some(raw_action)
                 .filter(|a| config::SOURCE_ACTIONS.contains(a))
-                .ok_or_else(|| GhostError::invalid("\"action\" must be archive, spam, trash, or block."))?;
+                .ok_or_else(|| GhostError::invalid("\"action\" must be archive, spam, trash, block, handle, urgent, or not_urgent."))?;
             let abort = caller_gone();
             let entry = host.act_for_you(id, action, &abort)?;
             Ok((200, json!({ "ok": true, "entry": entry.to_json() })))
@@ -289,7 +300,8 @@ fn dispatch(host: &ForYouHost, env: &Env, home: &std::path::Path, req: &mut Requ
         }
         ("GET", ["api", "decide", "audit"]) => {
             let entries: Vec<Value> = host.decision_audit().iter().map(crate::for_you::DecisionAuditEntry::to_json).collect();
-            Ok((200, json!({ "total": entries.len(), "entries": entries })))
+            let overrides: Vec<Value> = host.decision_overrides().iter().map(crate::for_you::DecisionOverride::to_json).collect();
+            Ok((200, json!({ "total": entries.len(), "entries": entries, "overridesTotal": overrides.len(), "overrides": overrides })))
         }
         ("DELETE", ["api", "decide", "audit"]) => {
             let cleared = host.clear_decision_audit();

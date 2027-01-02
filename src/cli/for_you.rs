@@ -23,8 +23,9 @@ fn format_item_line(item: &Value) -> String {
     let kind = item["kind"].as_str().unwrap_or("item");
     let source = item["source"].as_str().unwrap_or("");
     let action = item["action"].as_str().unwrap_or("fyi");
+    let immediate = item["immediate"].as_bool().unwrap_or(false);
     let due = item["due"].as_str();
-    let tag = match kind {
+    let base_tag = match kind {
         "inbox" | "source" => format!("{action} · {source}"),
         "reminder" => match due {
             Some(due) => format!("reminder · due {due} · {source}"),
@@ -32,6 +33,7 @@ fn format_item_line(item: &Value) -> String {
         },
         _ => format!("{kind} · {source}"),
     };
+    let tag = if immediate { format!("now · {base_tag}") } else { base_tag };
     let from = item["from"].as_str().unwrap_or("");
     let who = if from.is_empty() { String::new() } else { format!("{from}: ") };
     let title = item["title"].as_str().unwrap_or("");
@@ -137,14 +139,33 @@ pub fn done_command(ctx: &mut Context) -> Result<i32, CliError> {
 
 pub fn act_command(ctx: &mut Context) -> Result<i32, CliError> {
     if ctx.parsed.positionals.len() != 2 {
-        return Err(CliError::usage("Expected <id> and <action>. Try: for-you act <id> <archive|spam|trash|block> (list ids: for-you --json)"));
+        return Err(CliError::usage(
+            "Expected <id> and <action>. Try: for-you act <id> <archive|spam|trash|block|handle|urgent|not_urgent> (list ids: for-you --json)",
+        ));
     }
     let id = ctx.parsed.positionals[0].clone();
     let action = ctx.parsed.positionals[1].clone();
-    if !crate::config::SOURCE_ACTIONS.contains(&action.as_str()) {
-        return Err(CliError::usage(format!("Unknown action \"{action}\". Allowed: archive, spam, trash, block. Try: for-you act {id} archive")));
+    let is_handle = matches!(action.as_str(), "handle" | "handled" | "reply" | "ask");
+    let is_urgent = action == "urgent";
+    let is_not_urgent = matches!(action.as_str(), "not_urgent" | "not-urgent");
+    if !is_handle && !is_urgent && !is_not_urgent && !crate::config::SOURCE_ACTIONS.contains(&action.as_str()) {
+        return Err(CliError::usage(format!(
+            "Unknown action \"{action}\". Allowed: archive, spam, trash, block, handle, urgent, not_urgent. Try: for-you act {id} archive"
+        )));
     }
     let body = ctx.request("POST", "/api/for-you/act", Some(&json!({ "id": id, "action": action })))?;
+    if is_handle {
+        ctx.emit(&body, || Rendered::Secondary(format!("Marked {id} as handled.\n")));
+        return Ok(EXIT_SUCCESS);
+    }
+    if is_urgent {
+        ctx.emit(&body, || Rendered::Secondary(format!("Marked {id} as urgent.\n")));
+        return Ok(EXIT_SUCCESS);
+    }
+    if is_not_urgent {
+        ctx.emit(&body, || Rendered::Secondary(format!("Marked {id} as not urgent.\n")));
+        return Ok(EXIT_SUCCESS);
+    }
     let entry_id = body["entry"]["id"].as_str().unwrap_or("");
     let dry_run = body["entry"]["dryRun"].as_bool().unwrap_or(false);
     let can_undo = body["entry"]["canUndo"].as_bool().unwrap_or(false);

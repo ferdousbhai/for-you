@@ -3,6 +3,7 @@ mod args;
 mod common;
 mod decide;
 mod for_you;
+mod learn;
 mod output;
 mod setup;
 mod wait;
@@ -196,8 +197,8 @@ fn commands() -> Vec<Command> {
         ),
         command(
             "act",
-            "act <id> <archive|spam|trash|block> [--json] [-q]",
-            "Execute a configured source action on an item.",
+            "act <id> <archive|spam|trash|block|handle|urgent|not_urgent> [--json] [-q]",
+            "Execute a configured source action or record urgency/handled status.",
             "for-you act source:mail:42 archive",
             none,
             none,
@@ -274,6 +275,15 @@ fn commands() -> Vec<Command> {
             &["batch", "bool", "teacher", "clear", "overrides-only"],
             &["spec", "question", "choice", "score", "true", "false", "state", "teacher-model", "sample", "source", "export"],
             decide::decide_command,
+        ),
+        command(
+            "learn",
+            "learn [--now] [--undo] [--key <sg_live_...>] [--force] [--json] [-q]",
+            "Inspect, update, or roll back personal For you memory.",
+            "for-you learn --now",
+            &["now", "undo", "force"],
+            &["key"],
+            learn::learn_command,
         ),
         command(
             "setup",
@@ -497,6 +507,7 @@ fn suggest_command(word: &str, cmds: &[Command]) -> String {
             "sqlite3 -readonly -json ~/.local/share/for-you/state.sqlite \"SELECT id, source, action, from_who, title, dry_run, undone, at FROM actions ORDER BY pos ASC LIMIT 20\"",
         ),
         "audit" => Some("for-you decide audit"),
+        "train" | "memory" => Some("for-you learn"),
         "model" | "models" => Some("for-you decide model"),
         "hide" | "ignore" | "mute" => Some("for-you dismiss <id>"),
         "post" | "create" | "new" | "push" => Some("for-you add \"<title>\""),

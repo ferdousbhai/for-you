@@ -426,7 +426,7 @@ fn native_decision_only(models: Vec<LlamaModel>) -> Vec<LlamaModel> {
 
 /// Reachable local `llama.cpp` native decision models (`output_modalities` includes `"decisions"`).
 /// Short-circuits once an earlier target (e.g. an active `omarchy-local-ai` decision unit or port 9932) advertises a native decision model.
-fn discover_llama_decision_models(env: &Env, home: &Path) -> Vec<LlamaModel> {
+pub(crate) fn discover_llama_decision_models(env: &Env, home: &Path) -> Vec<LlamaModel> {
     let mut found = Vec::new();
     for target in llama_decision_targets(env, home) {
         let native = native_decision_only(discover_llama_models_at(&target));
@@ -549,7 +549,13 @@ fn parse_noul_answers(label: &str, raw_answers: &Value, questions: &Map<String, 
     let obj = raw_answers.as_object().ok_or_else(|| format!("{label} returned an unexpected response."))?;
     let mut parsed = Map::new();
     for (id, question) in questions {
-        let answer = obj.get(id).and_then(Value::as_object).ok_or_else(|| format!("{label} did not return an answer for {id}."))?;
+        let Some(answer) = obj.get(id).and_then(Value::as_object) else {
+            if id == "immediate" && questions.contains_key("needs_attention") && obj.contains_key("needs_attention") {
+                parsed.insert(id.clone(), json!({ "type": "bool", "probability": 0.0 }));
+                continue;
+            }
+            return Err(format!("{label} did not return an answer for {id}."));
+        };
         match question["type"].as_str().unwrap_or("") {
             "bool" => {
                 let noul = answer

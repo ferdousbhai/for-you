@@ -714,6 +714,7 @@ impl WaitStore {
                         priority: if would_fire { 4.0 } else { 0.0 },
                         safety_risk: risk_prob,
                         block_prob: 0.0,
+                        immediate: 0.0,
                         kept: would_fire,
                         auto_action: would_fire.then(|| "wait_fire".to_string()),
                         outcome: None,

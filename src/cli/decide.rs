@@ -7,7 +7,10 @@ use super::{CliError, Context, EXIT_SUCCESS};
 use crate::abort::Abort;
 use crate::decision::{DecisionItem, DecisionRequest};
 use crate::decision_client::DecisionClient;
-use crate::for_you::{CachedScore, DecisionAuditEntry, ambient_questions, parse_ambient_score};
+use crate::for_you::{
+    CachedScore, DecisionAuditEntry, DecisionOverride, ambient_questions, ambient_v2_questions, canonical_export_row,
+    canonical_targets_for_outcome_with_raw, parse_ambient_score,
+};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -198,7 +201,14 @@ fn is_borderline(entry: &DecisionAuditEntry) -> bool {
 }
 
 fn is_owner_correction(entry: &DecisionAuditEntry) -> bool {
-    entry.outcome.as_deref() == Some("undone") || (entry.kept && matches!(entry.outcome.as_deref(), Some(o) if o != "done"))
+    entry.outcome.as_deref() == Some("undone")
+        || matches!(entry.outcome.as_deref(), Some("snoozed" | "handled" | "dismissed" | "auto_done" | "urgent" | "not_urgent"))
+        || entry.outcome.as_deref().is_some_and(|o| o.starts_with("manual_"))
+        || (entry.kept && matches!(entry.outcome.as_deref(), Some(o) if o != "done"))
+}
+
+fn has_supervision_outcome(entry: &DecisionAuditEntry) -> bool {
+    canonical_targets_for_outcome_with_raw(entry.outcome.as_deref(), entry.immediate, None).is_some()
 }
 
 /// Pick a stratified sample prioritizing undone auto-actions, dismissed kept items, borderline scores,
@@ -243,86 +253,11 @@ fn truncate_cell(raw: &str, max: usize) -> String {
 }
 
 /// Convert a `DecisionAuditEntry` (plus optional teacher score from Google's decision model)
-/// into a training-ready target object compatible with `training/train.py`.
-/// Explicit owner overrides (`undone`, `dismissed`, `manual_*`) always take precedence over teacher targets.
+/// into canonical `ghost-models/decision/train.py` + `summonghost.com` targets.
+/// Explicit owner outcomes (`undone`, `dismissed`, `snoozed`, `handled`, `done`, `auto_done`, `manual_*`)
+/// always take precedence over teacher targets.
 fn training_targets_for(entry: &DecisionAuditEntry, teacher: Option<&CachedScore>) -> Option<(Value, &'static str)> {
-    let action_probs = |chosen: &str| {
-        let mut m = Map::new();
-        for a in ["handle", "fyi", "dismiss", "archive", "junk"] {
-            m.insert(a.to_string(), json!(if a == chosen { 0.92 } else { 0.02 }));
-        }
-        Value::Object(m)
-    };
-    let bool_target = |p: f64| json!({ "type": "bool", "probability": p });
-    let score_target = |s: f64| json!({ "type": "score", "score": s });
-    let choice_target = |c: &str| json!({ "type": "choice", "choice": c, "probabilities": action_probs(c) });
-
-    match entry.outcome.as_deref() {
-        Some("undone") => Some((
-            json!({
-                "needs_attention": bool_target(0.90),
-                "action": choice_target("handle"),
-                "auto_clear": bool_target(0.02),
-                "loss_risk": bool_target(0.95),
-                "block_sender": bool_target(0.01),
-                "priority": score_target(2.8),
-            }),
-            "owner_override",
-        )),
-        Some("dismissed") => Some((
-            json!({
-                "needs_attention": bool_target(0.05),
-                "action": choice_target("dismiss"),
-                "auto_clear": bool_target(0.05),
-                "loss_risk": bool_target(0.85),
-                "block_sender": bool_target(0.01),
-                "priority": score_target(0.5),
-            }),
-            "owner_override",
-        )),
-        Some("manual_archive") => Some((
-            json!({
-                "needs_attention": bool_target(0.05),
-                "action": choice_target("archive"),
-                "auto_clear": bool_target(0.92),
-                "loss_risk": bool_target(0.04),
-                "block_sender": bool_target(0.01),
-                "priority": score_target(0.3),
-            }),
-            "owner_override",
-        )),
-        Some("manual_spam" | "manual_trash" | "manual_block") => {
-            let is_block = entry.outcome.as_deref() == Some("manual_block");
-            Some((
-                json!({
-                    "needs_attention": bool_target(0.02),
-                    "action": choice_target("junk"),
-                    "auto_clear": bool_target(0.95),
-                    "loss_risk": bool_target(0.02),
-                    "block_sender": bool_target(if is_block { 0.92 } else { 0.25 }),
-                    "priority": score_target(0.1),
-                }),
-                "owner_override",
-            ))
-        }
-        _ => teacher.map(|t| {
-            let action = match t.action.as_str() {
-                "block" | "spam" => "junk",
-                other => other,
-            };
-            (
-                json!({
-                    "needs_attention": bool_target(t.keep),
-                    "action": choice_target(action),
-                    "auto_clear": bool_target(t.auto_clear.unwrap_or(0.05)),
-                    "loss_risk": bool_target(t.safety_risk),
-                    "block_sender": bool_target(t.block_prob),
-                    "priority": score_target(t.priority),
-                }),
-                "teacher",
-            )
-        }),
-    }
+    canonical_targets_for_outcome_with_raw(entry.outcome.as_deref(), entry.immediate, teacher)
 }
 
 fn export_training_shard(
@@ -331,14 +266,19 @@ fn export_training_shard(
     teacher_scores: &HashMap<String, CachedScore>,
     overrides_only: bool,
 ) -> Result<(usize, usize, usize), String> {
+    let questions = ambient_v2_questions();
     let mut lines = Vec::new();
     let mut overrides = 0usize;
     let mut teacher_only = 0usize;
+    let mut seen_fps = HashSet::new();
     for entry in entries {
         if !entry.state.is_object() {
             continue;
         }
-        if overrides_only && !is_owner_correction(entry) {
+        if overrides_only && !has_supervision_outcome(entry) {
+            continue;
+        }
+        if !seen_fps.insert(entry.fingerprint.as_str()) {
             continue;
         }
         let teacher = teacher_scores.get(&entry.fingerprint);
@@ -348,16 +288,18 @@ fn export_training_shard(
         } else {
             teacher_only += 1;
         }
-        let row = json!({
-            "id": format!("audit:{}", &entry.fingerprint[..12.min(entry.fingerprint.len())]),
-            "task": "ambient",
-            "source": entry.source,
-            "kind": entry.kind,
-            "label_source": label_source,
-            "owner_outcome": entry.outcome,
-            "state": entry.state,
-            "targets": targets,
-        });
+        let at = entry.outcome_at.filter(|&t| t > 0).unwrap_or(entry.scored_at);
+        let row = canonical_export_row(
+            &entry.fingerprint,
+            &entry.source,
+            &entry.kind,
+            label_source,
+            entry.outcome.as_deref(),
+            at,
+            &entry.state,
+            &questions,
+            targets,
+        );
         lines.push(row.to_string());
     }
     let body = if lines.is_empty() { String::new() } else { format!("{}\n", lines.join("\n")) };
@@ -403,8 +345,11 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     let body = ctx.request("GET", "/api/decide/audit", None)?;
     let mut entries: Vec<DecisionAuditEntry> =
         body["entries"].as_array().map(|arr| arr.iter().filter_map(DecisionAuditEntry::from_json).collect()).unwrap_or_default();
+    let mut persisted_overrides: Vec<DecisionOverride> =
+        body["overrides"].as_array().map(|arr| arr.iter().filter_map(DecisionOverride::from_json).collect()).unwrap_or_default();
     if let Some(ref src) = source_filter {
         entries.retain(|e| e.source == *src);
+        persisted_overrides.retain(|o| o.source == *src);
     }
 
     let mut by_source: BTreeMap<String, SourceAuditStats> = BTreeMap::new();
@@ -588,6 +533,7 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
 
     let mut payload = json!({
         "total": total_stats.total,
+        "overridesTotal": persisted_overrides.len(),
         "kept": total_stats.kept,
         "filtered": total_stats.filtered,
         "autoActed": total_stats.auto_acted,
@@ -605,7 +551,19 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
     }
     let mut export_note = String::new();
     if let Some(ref dest) = export_path {
-        let (exported, ov, tc) = export_training_shard(Path::new(dest), &entries, &teacher_scores, overrides_only).map_err(CliError::failure)?;
+        let mut export_pool: Vec<DecisionAuditEntry> = Vec::with_capacity(persisted_overrides.len() + entries.len());
+        let mut seen = HashSet::with_capacity(persisted_overrides.len() + entries.len());
+        for ov in &persisted_overrides {
+            if seen.insert(ov.fingerprint.clone()) {
+                export_pool.push(ov.to_audit_entry());
+            }
+        }
+        for e in &entries {
+            if seen.insert(e.fingerprint.clone()) {
+                export_pool.push(e.clone());
+            }
+        }
+        let (exported, ov, tc) = export_training_shard(Path::new(dest), &export_pool, &teacher_scores, overrides_only).map_err(CliError::failure)?;
         payload["export"] = json!({
             "path": dest,
             "rows": exported,
@@ -617,7 +575,16 @@ fn decision_audit_subcommand(ctx: &mut Context) -> Result<i32, CliError> {
 
     ctx.emit(&payload, || {
         if entries.is_empty() {
-            return Rendered::Both { human: "No local decision-audit entries recorded yet (0).\n".to_string(), quiet: "0\n".to_string() };
+            let ov_count = persisted_overrides.len();
+            let mut human = if ov_count > 0 {
+                format!("No local decision-audit entries in ring buffer (0; {ov_count} persisted overrides).\n")
+            } else {
+                "No local decision-audit entries recorded yet (0).\n".to_string()
+            };
+            if !export_note.is_empty() {
+                human.push_str(&export_note);
+            }
+            return Rendered::Both { human, quiet: format!("{}\n", total_stats.total) };
         }
         let mut out = format!(
             "Decision audit: {} scored ({} kept, {} filtered, {} auto-acted, {} undone, {} dismissed, {} done, {} manual, {} borderline)\n",
@@ -1084,6 +1051,7 @@ mod tests {
             priority: 3.0,
             safety_risk: 0.25,
             block_prob: 0.05,
+            immediate: 0.0,
             kept: true,
             auto_action: auto_action.map(str::to_string),
             outcome: outcome.map(str::to_string),
@@ -1105,7 +1073,7 @@ mod tests {
         teachers.insert(
             "fp_undone_111111".to_string(),
             CachedScore {
-                version: 6,
+                version: 7,
                 keep: 0.1,
                 action: "archive".to_string(),
                 confidence: 0.95,
@@ -1113,13 +1081,14 @@ mod tests {
                 priority: 0.5,
                 safety_risk: 0.05,
                 block_prob: 0.02,
+                immediate: 0.0,
                 scored_at: 1_700_000_010_000,
             },
         );
         teachers.insert(
             "fp_teach_3333333".to_string(),
             CachedScore {
-                version: 6,
+                version: 7,
                 keep: 0.88,
                 action: "handle".to_string(),
                 confidence: 0.92,
@@ -1127,6 +1096,7 @@ mod tests {
                 priority: 4.0,
                 safety_risk: 0.80,
                 block_prob: 0.01,
+                immediate: 0.91,
                 scored_at: 1_700_000_010_000,
             },
         );
@@ -1138,22 +1108,151 @@ mod tests {
 
         let rows: Vec<Value> = std::fs::read_to_string(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["track"], "ambient");
+        assert_eq!(rows[0]["task"], "ambient");
+        assert!(rows[0]["questions"].is_object() && rows[0]["questions"]["needs_attention"]["type"] == "noul");
+        assert_eq!(rows[0]["questions"]["immediate"]["type"], "noul");
         assert_eq!(rows[0]["label_source"], "owner_override");
-        assert_eq!(rows[0]["targets"]["needs_attention"]["probability"], 0.90);
-        assert_eq!(rows[0]["targets"]["action"]["choice"], "handle");
-        assert_eq!(rows[0]["targets"]["auto_clear"]["probability"], 0.02);
+        assert_eq!(rows[0]["targets"]["needs_attention"]["true"], 0.90);
+        assert_eq!(rows[0]["targets"]["needs_attention"]["false"], 0.10);
+        assert_eq!(rows[0]["targets"]["action"]["handle"], 0.92);
+        assert_eq!(rows[0]["targets"]["auto_clear"]["true"], 0.02);
+        assert_eq!(rows[0]["targets"]["immediate"]["true"], 0.06);
+        assert_eq!(rows[2]["targets"]["immediate"]["true"], 0.91);
+        let p0: f64 = rows[0]["targets"]["priority"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).sum();
+        assert!((p0 - 1.0).abs() < 1e-5);
         assert_eq!(rows[1]["label_source"], "owner_override");
-        assert_eq!(rows[1]["targets"]["action"]["choice"], "archive");
-        assert_eq!(rows[1]["targets"]["auto_clear"]["probability"], 0.92);
+        assert_eq!(rows[1]["targets"]["action"]["archive"], 0.92);
+        assert_eq!(rows[1]["targets"]["auto_clear"]["true"], 0.92);
         assert_eq!(rows[2]["label_source"], "teacher");
-        assert_eq!(rows[2]["targets"]["needs_attention"]["probability"], 0.88);
-        assert_eq!(rows[2]["targets"]["priority"]["score"], 4.0);
+        assert_eq!(rows[2]["targets"]["needs_attention"]["true"], 0.88);
+        let teach_p = rows[2]["targets"]["priority"].as_array().unwrap();
+        assert_eq!(teach_p.len(), 5);
+        assert!(teach_p[4].as_f64().unwrap() > teach_p[0].as_f64().unwrap());
 
         // --overrides-only drops teacher-only rows.
         let out_ov = dir.join("overrides.jsonl");
         let (total2, ov2, t2) = export_training_shard(&out_ov, &entries, &teachers, true).unwrap();
         assert_eq!((total2, ov2, t2), (2, 2, 0));
 
+        // Verify Snooze, Handled, Dismiss, Done, auto_done, and manual_block emit exact canonical targets.
+        let extra = vec![
+            make_entry("fp_snoozed_11111", Some("snoozed"), None),
+            make_entry("fp_handled_22222", Some("handled"), None),
+            make_entry("fp_dismiss_33333", Some("dismissed"), None),
+            make_entry("fp_autodone_4444", Some("auto_done"), Some("auto_done")),
+            make_entry("fp_block_5555555", Some("manual_block"), None),
+        ];
+        let out_all = dir.join("canonical_all.jsonl");
+        let (n_all, ov_all, tc_all) = export_training_shard(&out_all, &extra, &HashMap::new(), true).unwrap();
+        assert_eq!((n_all, ov_all, tc_all), (5, 5, 0));
+        let all_rows: Vec<Value> = std::fs::read_to_string(&out_all).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        for row in &all_rows {
+            assert_eq!(row["task"], "ambient");
+            assert_eq!(row["track"], "ambient");
+            assert!(row["at"].as_i64().unwrap() > 0);
+            let st = row["state"].as_object().unwrap();
+            for k in ["today", "kind", "source", "from", "title", "snippet", "due"] {
+                assert!(st.contains_key(k), "missing state key {k}");
+            }
+            let qs = row["questions"].as_object().unwrap();
+            assert_eq!(qs.len(), 7);
+            for bq in ["needs_attention", "auto_clear", "loss_risk", "block_sender", "immediate"] {
+                let bt = &row["targets"][bq];
+                let sum = bt["false"].as_f64().unwrap() + bt["true"].as_f64().unwrap();
+                assert!((sum - 1.0).abs() < 1e-5, "{bq} bool probs must sum to 1.0");
+            }
+            let act_sum: f64 = row["targets"]["action"].as_object().unwrap().values().map(|v| v.as_f64().unwrap()).sum();
+            assert!((act_sum - 1.0).abs() < 1e-5, "action choice probs must sum to 1.0");
+            let prio = row["targets"]["priority"].as_array().unwrap();
+            assert_eq!(prio.len(), 5);
+            let prio_sum: f64 = prio.iter().map(|v| v.as_f64().unwrap()).sum();
+            assert!((prio_sum - 1.0).abs() < 1e-5, "priority 5-float array must sum to 1.0");
+        }
+        assert_eq!(all_rows[0]["owner_outcome"], "snoozed");
+        assert_eq!(all_rows[0]["targets"]["needs_attention"]["true"], 0.88);
+        assert_eq!(all_rows[0]["targets"]["auto_clear"]["true"], 0.02);
+        assert_eq!(all_rows[1]["owner_outcome"], "handled");
+        assert_eq!(all_rows[1]["targets"]["needs_attention"]["true"], 0.97);
+        assert_eq!(all_rows[1]["targets"]["auto_clear"]["true"], 0.01);
+        assert_eq!(all_rows[1]["targets"]["action"]["handle"], 0.92);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decide_audit_cli_emits_persisted_overrides_count_and_export_note_when_ring_buffer_is_empty() {
+        let dir = std::env::temp_dir().join(format!("for-you-audit-empty-ring-{}", crate::random::uuid()));
+        std::fs::create_dir_all(dir.join("Documents/Reminders")).unwrap();
+        let mut env = crate::env::Env::from([
+            ("HOME".into(), dir.to_string_lossy().into_owned()),
+            ("XDG_CONFIG_HOME".into(), dir.join("config").to_string_lossy().into_owned()),
+            ("XDG_DATA_HOME".into(), dir.join("data").to_string_lossy().into_owned()),
+            ("XDG_STATE_HOME".into(), dir.join("state").to_string_lossy().into_owned()),
+            ("XDG_RUNTIME_DIR".into(), dir.join("runtime").to_string_lossy().into_owned()),
+            ("XDG_DOCUMENTS_DIR".into(), dir.join("Documents").to_string_lossy().into_owned()),
+            ("LLAMA_BASE_URL".into(), "http://127.0.0.1:1".into()),
+            ("LLAMA_DECISION_BASE_URL".into(), "http://127.0.0.1:1".into()),
+        ]);
+
+        let host = crate::host::ForYouHost::new(crate::host::ForYouHostOptions {
+            home_dir: dir.join("data/for-you"),
+            config_path: dir.join("config/for-you/config.json"),
+            owner_home: dir.clone(),
+            env: env.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            decision_model: None,
+        });
+        let listening = crate::server::start_server(crate::server::ServerOptions {
+            host: host.clone(),
+            logger: crate::log::Logger::stderr(crate::log::Level::Error, false),
+            port: 0,
+            env: env.clone(),
+            home: dir.clone(),
+        })
+        .unwrap();
+        env.insert("FOR_YOU_PORT".into(), listening.port.to_string());
+
+        host.post_for_you(crate::for_you::PostedItem {
+            id: "worker:noise1".into(),
+            kind: "worker".into(),
+            source: "ci".into(),
+            title: "Noisy bot".into(),
+            from: "ci-bot".into(),
+            snippet: "Routine ping".into(),
+            at: crate::clock::now_ms(),
+            url: None,
+            open: None,
+        });
+        assert!(host.dismiss_for_you("worker:noise1", false));
+        let _ = host.clear_decision_audit();
+        assert!(host.decision_audit().is_empty());
+        assert_eq!(host.decision_overrides().len(), 1);
+
+        let export_file = dir.join("exported.jsonl");
+        let mut stdin = std::io::empty();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut rt = crate::cli::Runtime {
+            env: &env,
+            home: &dir,
+            stdin: &mut stdin,
+            stdin_is_tty: false,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+            stdout_is_tty: false,
+            timeout: None,
+        };
+        let args = vec!["decide".to_string(), "audit".to_string(), "--export".to_string(), export_file.to_string_lossy().into_owned()];
+        let code = crate::cli::main(&args, &mut rt);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&stderr));
+        let out = String::from_utf8(stdout).unwrap();
+        assert!(out.contains("1 persisted overrides"), "expected persisted overrides count in output: {out}");
+        assert!(out.contains("Exported 1 training rows (1 owner overrides, 0 teacher-labeled)"), "expected export_note in output: {out}");
+        assert_eq!(std::fs::read_to_string(&export_file).unwrap().lines().count(), 1);
+
+        listening.close();
+        host.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

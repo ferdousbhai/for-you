@@ -1098,6 +1098,24 @@ pub fn setup_omarchy_decision(env: &Env, home: &Path, interactive: bool) -> Resu
     })
 }
 
+/// Reload `ghost-decision-0.8b` via `omarchy-local-ai` after an adapter swap or rollback.
+/// Best-effort: returns `true` when `omarchy-local-ai` accepted the reload.
+pub fn reload_omarchy_decision_if_active(env: &Env, home: &Path) -> bool {
+    if which(OMARCHY_LOCAL_AI_CMD, env).is_none() {
+        return false;
+    }
+    let omarchy = probe_omarchy_decision(env, home);
+    let state_status_exists = base_dir(env, Base::State, home).join("omarchy/agent-local/status.json").is_file();
+    if omarchy.recipe.is_none() && !state_status_exists {
+        return false;
+    }
+    if matches!(omarchy.unit.as_deref(), Some("inactive" | "installing" | "removing")) {
+        return false;
+    }
+    let recipe = omarchy.recipe.unwrap_or_else(|| DECISION_MODEL_RECIPE.to_string());
+    run_omarchy_local_ai(&["restart", &recipe], env, false).or_else(|_| run_omarchy_local_ai(&["start", &recipe], env, false)).is_ok()
+}
+
 /// Update `ghost-decision-0.8b` through `omarchy-local-ai update`.
 pub fn update_decision_model(env: &Env, home: &Path, interactive: bool) -> Result<(String, String), String> {
     if which(OMARCHY_LOCAL_AI_CMD, env).is_none() {

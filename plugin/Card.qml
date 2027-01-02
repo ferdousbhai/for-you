@@ -1,6 +1,6 @@
 // Card content for the ferdousbhai.for-you bar widget:
 // - Feed view (hover or left click): curated items with Open, Ask, Snooze 24h, Archive, Done,
-//   Refresh, Handle all (when an agent command is configured/detected), and collapsible Handled Undo drawer.
+//   Dismiss, Refresh, Handle all (when an agent command is configured/detected), and collapsible Handled Undo drawer.
 // - Settings view (right click): decision model switcher, waiting raw events, and Restart daemon.
 //
 // Every text node is Plain (`Text.PlainText`) so untrusted email/chat subjects never render markup.
@@ -106,6 +106,8 @@ Column {
     height: width
     radius: Math.max(Style.cornerRadius, Style.space(6))
     color: Qt.alpha(card.ink, tileMouse.containsMouse ? 0.22 : 0.12)
+    Accessible.role: Accessible.Button
+    Accessible.name: tile.tooltip
 
     Plain {
       anchors.centerIn: parent
@@ -157,20 +159,75 @@ Column {
       radius: Style.cornerRadius
       color: fyHover.hovered ? Style.hoverFill : "transparent"
     }
+    Rectangle {
+      visible: fyRow.entry.immediate === true
+      anchors.left: parent.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.topMargin: Style.space(4)
+      anchors.bottomMargin: Style.space(4)
+      width: 2
+      radius: 1
+      color: Commons.Color.urgent
+    }
     Column {
       id: fyBody
       anchors.left: parent.left
-      anchors.leftMargin: Style.space(4)
+      anchors.leftMargin: fyRow.entry.immediate === true ? Style.space(9) : Style.space(4)
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.rightMargin: fyActions.width > 0 ? Style.space(8) : Style.space(4)
       anchors.verticalCenter: parent.verticalCenter
       spacing: Style.space(1)
 
-      Plain {
+      Item {
         width: parent.width
-        text: fyRow.entry.title || ""
-        font.pixelSize: Style.font.bodySmall
-        opacity: 0.95
+        height: Math.max(fyTitleText.implicitHeight, nowBadge.visible ? nowBadge.height : 0)
+
+        Rectangle {
+          id: nowBadge
+          visible: fyRow.entry.immediate === true
+          anchors.left: parent.left
+          anchors.verticalCenter: parent.verticalCenter
+          width: nowLabel.implicitWidth + Style.space(8)
+          height: nowLabel.implicitHeight + Style.space(2)
+          radius: Math.max(Style.cornerRadius, Style.space(4))
+          color: Qt.alpha(Commons.Color.urgent, nowMouse.containsMouse ? 0.28 : 0.16)
+          border.width: 1
+          border.color: Qt.alpha(Commons.Color.urgent, nowMouse.containsMouse ? 0.85 : 0.55)
+          Accessible.role: Accessible.Button
+          Accessible.name: card.words.t("action.notUrgent")
+
+          Plain {
+            id: nowLabel
+            anchors.centerIn: parent
+            text: card.words.t("card.for-you.now")
+            color: Commons.Color.urgent
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          PanelToolTip {
+            visible: nowMouse.containsMouse
+            text: card.words.t("action.notUrgent")
+          }
+          MouseArea {
+            id: nowMouse
+            anchors.fill: parent
+            z: 2
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: if (fyRow.entry.id) card.widget.notUrgentForYou(fyRow.entry.id)
+          }
+        }
+        Plain {
+          id: fyTitleText
+          anchors.left: nowBadge.visible ? nowBadge.right : parent.left
+          anchors.leftMargin: nowBadge.visible ? Style.space(6) : 0
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          text: fyRow.entry.title || ""
+          font.pixelSize: Style.font.bodySmall
+          opacity: 0.95
+        }
       }
       Plain {
         visible: fyRow.metaText !== ""
@@ -183,6 +240,7 @@ Column {
     MouseArea {
       id: fyBodyMouse
       anchors.left: parent.left
+      anchors.leftMargin: nowBadge.visible ? (nowBadge.width + Style.space(12)) : 0
       anchors.right: fyActions.width > 0 ? fyActions.left : parent.right
       anchors.top: parent.top
       anchors.bottom: parent.bottom
@@ -228,6 +286,13 @@ Column {
         glyph: "󰄬"
         tooltip: card.words.t("action.done")
         onClicked: if (fyRow.entry.id) card.widget.doneForYou(fyRow.entry.id)
+      }
+      IconTile {
+        visible: fyHover.hovered
+        anchors.verticalCenter: parent.verticalCenter
+        glyph: "✕"
+        tooltip: card.words.t("action.dismiss")
+        onClicked: if (fyRow.entry.id) card.widget.dismissForYou(fyRow.entry.id)
       }
     }
   }

@@ -113,6 +113,41 @@ fn when_ms(field: &Value) -> Option<i64> {
     }
 }
 
+fn is_date_only_ymd(raw: &str) -> bool {
+    let t = raw.trim();
+    t.len() == 10 && t.as_bytes()[4] == b'-' && t.as_bytes()[7] == b'-' && t.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn timed_when_ms(field: &Value) -> Option<i64> {
+    match field {
+        Value::Number(_) => when_ms(field),
+        Value::String(s) if is_date_only_ymd(s) => None,
+        Value::String(_) => when_ms(field),
+        Value::Object(m) => {
+            if m.get("all_day") == Some(&Value::Bool(true)) || m.get("allDay") == Some(&Value::Bool(true)) {
+                return None;
+            }
+            m.get("dateTime").and_then(timed_when_ms)
+        }
+        _ => None,
+    }
+}
+
+/// For calendar objects carrying `start`/`starts_at`/`startDate` (or `all_day`/`allDay`),
+/// return `Some(Some(start_ms))` for concrete timed events and `Some(None)` for date-only all-day events
+/// so `updated_at` never clobbers the event start timestamp and all-day events are never treated as timed.
+fn extract_calendar_timed_ms(map: &serde_json::Map<String, Value>) -> Option<Option<i64>> {
+    let is_all_day = map.get("all_day") == Some(&Value::Bool(true)) || map.get("allDay") == Some(&Value::Bool(true));
+    let has_cal_start = map.contains_key("start") || map.contains_key("starts_at") || map.contains_key("startDate");
+    if !is_all_day && !has_cal_start {
+        return None;
+    }
+    if is_all_day {
+        return Some(None);
+    }
+    Some(["start", "starts_at", "startDate"].iter().find_map(|k| map.get(*k).and_then(timed_when_ms)).filter(|t| *t > 0))
+}
+
 /// Extract a `YYYY-MM-DD` date prefix from a `due` or `start` field (strings or `{ dateTime | date }` objects).
 fn extract_date(field: &Value) -> Option<String> {
     let raw = match field {
@@ -362,12 +397,15 @@ fn candidate_from_object(object: &Value, ctx: &ExtractCtx<'_>) -> ObjectMatch {
         .find(|s| !s.is_empty() && *s != title)
         .unwrap_or_default();
     let due = ["due", "dueDate", "due_date", "start", "starts_at", "startDate"].iter().find_map(|k| object.get(*k).and_then(extract_date));
-    let at = AT_KEYS
-        .iter()
-        .find_map(|k| object.get(*k).and_then(when_ms))
-        .or_else(|| latest_message_field(object, &["date", "at", "internalDate"]).and_then(when_ms))
-        .or_else(|| header("date").and_then(|d| crate::clock::parse_rfc3339(&d)))
-        .filter(|t| *t > 0);
+    let at = match extract_calendar_timed_ms(map) {
+        Some(cal_at) => cal_at,
+        None => AT_KEYS
+            .iter()
+            .find_map(|k| object.get(*k).and_then(when_ms))
+            .or_else(|| latest_message_field(object, &["date", "at", "internalDate"]).and_then(when_ms))
+            .or_else(|| header("date").and_then(|d| crate::clock::parse_rfc3339(&d)))
+            .filter(|t| *t > 0),
+    };
     let linux_icloud_notes =
         ctx.app == Some("icloud") && ctx.subcommand == Some("notes") && !prefers_native_open_url(ctx.source, ctx.app, ctx.subcommand);
     let raw_id = linux_icloud_notes
@@ -3161,5 +3199,33 @@ mod tests {
             &json!([{ "id": "x-coredata://123/ICNote/p42", "title": "Meeting notes", "from": "Notes" }]).to_string(),
         );
         assert_eq!(mac_notes[0].open, Some(OpenTarget::Url("mobilenotes://showNote?identifier=x-coredata%3A%2F%2F123%2FICNote%2Fp42".into())));
+
+        // 10. Timed calendar events preserve exact start `at` (never clobbered by `updated_at`), while all-day `YYYY-MM-DD` events get `at = 0`.
+        let cal_mix = extract_polled_items(
+            "gcal",
+            &["gwscli", "calendar", "events"].map(str::to_string),
+            None,
+            None,
+            &json!([
+                {
+                    "id": "ev_timed",
+                    "summary": "Board sync",
+                    "updated": "2026-01-01T00:00:00Z",
+                    "start": { "dateTime": "2099-01-02T15:30:00Z" }
+                },
+                {
+                    "id": "ev_allday",
+                    "summary": "Company holiday",
+                    "updated": "2026-01-01T00:00:00Z",
+                    "start": { "date": "2099-01-02" }
+                }
+            ])
+            .to_string(),
+        );
+        assert_eq!(cal_mix.len(), 2);
+        assert_eq!(cal_mix[0].at, crate::clock::parse_rfc3339("2099-01-02T15:30:00Z").unwrap());
+        assert_eq!(cal_mix[0].due.as_deref(), Some("2099-01-02"));
+        assert_eq!(cal_mix[1].at, 0, "date-only all-day event must not synthesize a timed start timestamp");
+        assert_eq!(cal_mix[1].due.as_deref(), Some("2099-01-02"));
     }
 }

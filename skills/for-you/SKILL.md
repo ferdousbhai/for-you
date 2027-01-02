@@ -16,13 +16,14 @@ Local-first attention hub (`for-youd` on `127.0.0.1:7719` + `for-you` CLI + WAL 
 | Open item locally | `for-you open <id>` | Opens native app, deep link, browser, or `Reminders/*.md` |
 | Mark handled | `for-you done <id> [--undo]` | Ticks `Reminders/*.md` checkbox or clears by fingerprint |
 | Snooze / dismiss | `for-you snooze <id> [--hours 24] [--undo]` / `for-you dismiss <id> [--undo]` | `1–720` h snooze; dismiss hides until content changes |
-| Source action & undo | `for-you act <id> <archive\|spam\|trash\|block>` / `for-you undo <action-id>` | Reversible; `undo` reverses action & protects sender |
+| Source action & undo | `for-you act <id> <archive\|spam\|trash\|block\|handle\|urgent\|not_urgent>` / `for-you undo <action-id>` | Reversible; `urgent`/`not_urgent` tune immediate alerts |
 | Wake pollers | `for-you wake [--source S] [--app A] [--subcommand C]` | Wake pollers after mutating mail/chats/issues |
 | Wait for X, do Y | `for-you wait add "<when X>" --do "<do Y>" [--agent agy\|claude\|codex\|ghost] [--model M] [--expires D] [--source S] [--match K] [--cwd D]` | Decision-gated trigger (`-- <cmd...>` for raw argv, `remove <id> [--undo]`, `test <id>`) |
 | Turn context | `for-you context "<prompt>" [--mark-reviewed]` | Bounded `<for-you>` / `<inbox>` block |
 | Health & setup | `for-you status [--json]` / `for-you setup --status --json` | Read-only status; never blocks off a TTY |
 | Classify / batch | `for-you decide --question "..." --choice a="desc" --choice b="desc" --state '{...}'` | Add `--batch --spec spec.json < items.jsonl` for streams |
 | Model & teacher export | `for-you decide model [local\|google/gemini-decision-2]` / `for-you decide audit [--teacher] [--overrides-only] [--export f.jsonl]` | Supports `google/gemini-decision-*` & `--clear` |
+| Personal memory | `for-you learn [--now\|--undo\|--key <sg_live_...>] [--json]` | Updates or rolls back personal `ghost-decision-0.8b` memory |
 | Install skill | `for-you skill install` | Writes `~/.agents/skills/for-you/SKILL.md` + harness symlinks |
 
 ## Read State Directly via SQLite (`~/.local/share/for-you/state.sqlite`)
@@ -32,7 +33,7 @@ Instead of custom read/log/list wrappers, query the WAL database read-only with 
 - **Action ledger (for `for-you undo <id>`):** `SELECT id, source, action, from_who, title, dry_run, undone, at FROM actions ORDER BY pos ASC LIMIT 20`
 - **Raw watcher arrivals:** `SELECT source, id, from_who, line, at FROM inbox ORDER BY pos ASC LIMIT 20`
 - **Wait rules:** `SELECT id, status, when_cond, repeat, fire_count, expires_at FROM waits ORDER BY pos ASC`
-- **Decision audit & overrides:** `SELECT source, outcome, action, keep, title FROM decision_audit WHERE outcome IS NOT NULL ORDER BY seq DESC LIMIT 40`
+- **Decision audit & overrides:** `SELECT source, outcome, from_address, at FROM decision_overrides ORDER BY at DESC LIMIT 40`
 
 ## Review & Safety Workflow
 

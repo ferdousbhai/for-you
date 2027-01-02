@@ -57,6 +57,16 @@ fn manifest_and_i18n_keys_are_valid_and_complete() {
     assert!(widget_qml.contains("maxCliBytes"), "Widget.qml must enforce byte cap on CLI JSON output");
     assert!(widget_qml.contains("formatAgentCommand"), "Widget.qml must substitute {{prompt}} in harness-agnostic agentCommand");
     assert!(!widget_qml.contains(".replace(\"{prompt}\""), "Widget.qml must avoid JS $&-expanding String.replace for prompt substitution");
+    let prefill_start = widget_qml.find("function prefillForYou(").expect("Widget.qml must define prefillForYou");
+    let prefill_end = widget_qml[prefill_start..].find("\n  }\n").map(|i| prefill_start + i).expect("prefillForYou must terminate cleanly");
+    let prefill_body = &widget_qml[prefill_start..prefill_end];
+    assert!(
+        prefill_body.contains("Quickshell.execDetached("),
+        "prefillForYou must launch each Ask agent run detached so separate windows run concurrently"
+    );
+    assert!(prefill_body.contains("MALLOC_CONF: null"), "prefillForYou must unset Quickshell's MALLOC_CONF for launched agents");
+    assert!(!prefill_body.contains(".running = false"), "prefillForYou must never stop a running agent process to launch another");
+    assert!(!widget_qml.contains("launchingAgent"), "Widget.qml must not reuse a single Process for Ask agent launches");
     assert!(
         widget_qml.contains("openForYou") && widget_qml.contains("\"open\", \"-q\", \"--\""),
         "Widget.qml must open items via direct argv `for-you open -q -- <id>`"

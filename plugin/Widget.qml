@@ -601,6 +601,7 @@ BarWidget {
   readonly property bool forYouHandling: handlingForYou.running
   Process {
     id: handlingForYou
+    environment: ({ MALLOC_CONF: null })
     property string lastErr: ""
     stderr: StdioCollector {
       onStreamFinished: {
@@ -642,14 +643,14 @@ BarWidget {
     handlingForYou.running = true
   }
 
-  Process { id: launchingAgent }
   function prefillForYou(id) {
     var cleanId = cleanForYouId(id)
     if (cleanId === "" || agentCommand.length === 0) return
     close()
-    launchingAgent.running = false
-    launchingAgent.command = formatAgentCommand(agentCommand, "Regarding For you item " + cleanId + ": ")
-    launchingAgent.running = true
+    Quickshell.execDetached({
+      command: formatAgentCommand(agentCommand, "Regarding For you item " + cleanId + ": "),
+      environment: ({ MALLOC_CONF: null })
+    })
   }
 
   // Waiting raw inbox events (shown in the settings card when For you is empty).
